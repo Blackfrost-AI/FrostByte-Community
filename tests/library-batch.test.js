@@ -21,6 +21,12 @@ test('remove stops before hiding and reports partial failures without hiding the
   assert.deepEqual(stops, ['a', 'b']); assert.deepEqual(f.calls, [['hide', 'a']]);
   assert.equal(result.results[1].ok, false); assert.match(result.results[1].error, /Offline/);
 });
+test('bulk stop sharing leaves listings and files in place', async () => {
+  const f = fixture();
+  const result = await f.run('stop');
+  assert.deepEqual(f.calls, [['stop', 'a'], ['stop', 'b']]);
+  assert.deepEqual(result.results.map(row => row.ok), [true, true]);
+});
 test('cancelled native review performs no mutations', async () => {
   const f = fixture({ review: async () => ({ response: 0 }) });
   assert.equal((await f.run('remove')).cancelled, true); assert.deepEqual(f.calls, []);

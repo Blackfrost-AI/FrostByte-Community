@@ -6,6 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { TorrentEngine } from '../../src/main/torrent.js';
+import { KuboRuntime } from '../../src/main/ipfs-runtime.js';
+import { TOPIC, multibase, readAnnouncement, unmultibase } from '../../src/main/aeon-index.js';
 
 let app, page, home, model, files, errors, peer;
 const nav = tab => page.locator(`#nav [data-tab="${tab}"]`).click();
@@ -235,4 +237,123 @@ test('active torrents show their transfer state without claiming that peer shari
   await page.locator(`.tor[data-hash="${hash}"]`).getByRole('button', { name: 'Pause', exact: true }).click();
   await nav('catalog'); await expect(item).toContainText('Transfer paused');
   await expect(item.getByRole('switch')).toHaveCount(0);
+});
+
+test('a shared model can also be offered on IPFS after its own review, both stop together, and the setting adds it without a per-item review', async () => {
+  test.skip(!fs.existsSync(path.resolve(`build/ipfs-runtime/${process.platform}-${process.arch}/runtime.json`)), 'needs the staged IPFS runtime');
+  await app.evaluate(({ dialog }) => {
+    const previous = dialog.showMessageBox;
+    globalThis.secondNetworkReviews = [];
+    dialog.showMessageBox = async (window, options) => {
+      for (const button of ['Share on IPFS too', 'Allow changes']) {
+        if (options?.buttons?.includes(button)) { globalThis.secondNetworkReviews.push(structuredClone(options)); return { response: options.buttons.indexOf(button) }; }
+      }
+      return previous(window, options);
+    };
+  });
+  const reviews = () => app.evaluate(() => globalThis.secondNetworkReviews.map(review => review.message));
+  const mirror = async () => (await state()).ipfs.mirrors[0];
+  expect((await state()).settings.seedBothNetworks).toBe(false);
+  await nav('library'); const card = page.locator('#library-downloads .inventory-item'), toggle = card.getByRole('switch');
+  const second = card.getByRole('button', { name: /^Also on IPFS/ });
+  await expect(second).toHaveAttribute('aria-pressed', 'false'); await expect(second).toBeDisabled();
+
+  // Sharing on BitTorrent alone publishes nothing on IPFS.
+  await toggle.click(); await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  await expect(second).toBeEnabled(); expect((await state()).ipfs.mirrors).toEqual([]); expect(await reviews()).toEqual([]);
+
+  await second.click();
+  await expect(second).toHaveAttribute('aria-pressed', 'true', { timeout: 60_000 });
+  expect(await reviews()).toEqual(['Also share this collection over IPFS?']);
+  const shared = await mirror();
+  expect(shared.sharing).toBe(true); expect(shared.shareCid).toMatch(/^bafy[a-z2-7]+$/); expect(shared.fileCount).toBe(2);
+  expect(shared.root).toBe(model);
+  await expect(card.getByRole('button', { name: 'Copy IPFS link' })).toBeVisible();
+
+  // The item's own switch stops both networks.
+  await toggle.click(); await expect(toggle).toHaveAttribute('aria-checked', 'false');
+  await expect.poll(async () => (await mirror()).sharing).toBe(false);
+  await expect(second).toHaveAttribute('aria-pressed', 'false'); await expect(second).toBeDisabled();
+
+  // The setting is reviewed once, then a newly shared collection is mirrored without its own review.
+  const saved = await page.evaluate(() => window.frostbyte.setSettings({ seedBothNetworks: true }));
+  expect(saved.ok).toBe(true); expect((await state()).settings.seedBothNetworks).toBe(true);
+  expect(await reviews()).toEqual(['Also share this collection over IPFS?', 'Allow these system and network changes?']);
+  await toggle.click(); await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  await expect.poll(async () => (await mirror()).sharing, { timeout: 60_000 }).toBe(true);
+  expect((await mirror()).shareCid).toBe(shared.shareCid);
+  expect(await reviews()).toHaveLength(2);
+
+  // The second network can be turned off alone, and stays off after a restart.
+  await second.click(); await expect(second).toHaveAttribute('aria-pressed', 'false', { timeout: 60_000 });
+  await expect(toggle).toHaveAttribute('aria-checked', 'true');
+  await second.click(); await expect(second).toHaveAttribute('aria-pressed', 'true', { timeout: 60_000 });
+  await app.close(); app = null; await launch();
+  expect((await mirror()).sharing).toBe(false);
+});
+
+test('announcing on AEON Model Share is reviewed and says only what is being served, with its torrent', async () => {
+  const binaryDirectory = path.resolve(`build/ipfs-runtime/${process.platform}-${process.arch}`);
+  test.skip(!fs.existsSync(path.join(binaryDirectory, 'runtime.json')), 'needs the staged IPFS runtime');
+  const orb = new KuboRuntime({ directory: path.join(home, 'orb-node'), binaryDirectory, publishing: true, isolated: true, gossip: true });
+  const stop = new AbortController(), heard = [];
+  try {
+    await app.evaluate(({ dialog }) => {
+      const previous = dialog.showMessageBox; globalThis.announceReviews = [];
+      dialog.showMessageBox = async (window, options) => {
+        for (const button of ['Share on IPFS too', 'Allow changes']) {
+          if (options?.buttons?.includes(button)) { globalThis.announceReviews.push(options.detail); return { response: options.buttons.indexOf(button) }; }
+        }
+        return previous(window, options);
+      };
+    });
+    await nav('library'); const card = page.locator('#library-downloads .inventory-item'), toggle = card.getByRole('switch');
+    await toggle.click(); await expect(toggle).toHaveAttribute('aria-checked', 'true');
+    const second = card.getByRole('button', { name: /^Also on IPFS/ });
+    await second.click(); await expect(second).toHaveAttribute('aria-pressed', 'true', { timeout: 60_000 });
+    // Sharing alone announces nothing: the publisher has no pubsub until the user turns announcing on.
+    const publisher = async () => {
+      const config = JSON.parse(fs.readFileSync(path.join(home, 'ipfs/publish/config'), 'utf8'));
+      const port = fs.readFileSync(path.join(home, 'ipfs/publish/api'), 'utf8').trim().split('/').at(-1);
+      return { config, call: route => fetch(`http://127.0.0.1:${port}/api/v0/${route}`, { method: 'POST', headers: { Authorization: 'Bearer ' + config.API.Authorizations.frostbyte.AuthSecret.slice(7) } }) };
+    };
+    expect((await publisher()).config.Pubsub.Enabled).toBe(false);
+    expect((await state()).modelShare.announcing).toBe(false);
+
+    const saved = await page.evaluate(() => window.frostbyte.setSettings({ modelShareAnnounce: true }));
+    expect(saved.ok).toBe(true);
+    const reviews = await app.evaluate(() => globalThis.announceReviews);
+    expect(reviews.at(-1)).toContain('Announce what you share over IPFS'); expect(reviews.at(-1)).toContain('only collections whose sharing is on');
+    await expect.poll(async () => { try { return (await publisher()).config.Pubsub.Enabled; } catch { return false; } }, { timeout: 30_000 }).toBe(true);
+
+    await orb.ensure();
+    (async () => {
+      const subscription = await orb.request('pubsub/sub', { arg: multibase(TOPIC) }, { signal: stop.signal, timeout: 120_000 });
+      const decoder = new TextDecoder(); let pending = '';
+      for await (const chunk of subscription.body) {
+        pending += decoder.decode(chunk, { stream: true });
+        for (let end = pending.indexOf('\n'); end >= 0; end = pending.indexOf('\n')) { heard.push(JSON.parse(pending.slice(0, end))); pending = pending.slice(end + 1); }
+      }
+    })().catch(() => {});
+    await page.waitForTimeout(500);
+    const identity = await (await (await publisher()).call('id')).json();
+    await orb.json('swarm/connect', { arg: identity.Addresses.find(address => address.startsWith('/ip4/127.0.0.1/')) });
+    // The app announces every 60 s and after a change; a second share change triggers one now.
+    await second.click(); await expect(second).toHaveAttribute('aria-pressed', 'false', { timeout: 60_000 });
+    await second.click(); await expect(second).toHaveAttribute('aria-pressed', 'true', { timeout: 60_000 });
+    const current = await (await (await publisher()).call('id')).json();
+    await orb.json('swarm/connect', { arg: current.Addresses.find(address => address.startsWith('/ip4/127.0.0.1/')) });
+    await expect.poll(() => heard.some(message => message.from === current.ID), { timeout: 90_000 }).toBe(true);
+
+    const message = heard.findLast(row => row.from === current.ID), announcement = readAnnouncement(unmultibase(message.data), message.from);
+    const snapshot = await state(), mirror = snapshot.ipfs.mirrors[0], torrent = snapshot.torrents.find(t => t.inventoryId);
+    expect([...announcement.models.keys()]).toEqual([mirror.shareCid]);
+    const said = announcement.models.get(mirror.shareCid).view;
+    expect(said.btih).toBe(torrent.infoHash); expect(said.sizeBytes).toBe(mirror.total); expect(said.file).toBe('model.safetensors');
+    expect(said.sha256).toBe(crypto.createHash('sha256').update(files[1].bytes).digest('hex'));
+    expect(said.publisher.signed).toBe(false); expect(announcement.key).toBe('');
+    expect(announcement.label).toBe('FrostByte');
+    expect(unmultibase(message.data).toString()).not.toContain(home);
+    expect((await state()).modelShare.announced).toBe(1);
+  } finally { stop.abort(); await orb.stop(); }
 });

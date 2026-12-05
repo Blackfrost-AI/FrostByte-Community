@@ -27,6 +27,7 @@ import { originSummary } from '../shared/aeon-origin-status.js';
 import { integritySummary } from '../shared/aeon-integrity-status.js';
 import { createIpfsUi, ipfsRows, ipfsInventory, isIpfsInput } from './ipfs-ui.js';
 import { createFrostnet } from './frostnet.js';
+import { createFrostnetHome } from './frostnet-home.js';
 import { bindLibraryTools } from './library-tools.js';
 import { bindPublishing } from './publishing-ui.js';
 import { bindNetworkDevices } from './network-devices.js';
@@ -41,6 +42,7 @@ const api = window.frostbyte;
 let libraryTools;
 let publishingUi;
 let frostnetUi;
+let frostnetHome;
 
 /* ------------------------------- formatting ------------------------------ */
 
@@ -97,7 +99,7 @@ const LICENSE_NOTE = (lic) => {
 
 // Product identity fallback for the short window before the first IPC state
 // snapshot arrives. app.getVersion() is authoritative once state is available.
-const PACKAGE_VERSION = '2.0.0';
+const PACKAGE_VERSION = '3.0.0';
 let state = {
   version: PACKAGE_VERSION,
   torrents: [], catalog: [], library: [], inventory: [], settings: {},
@@ -148,6 +150,19 @@ const store = {
 
   ipfsUi = createIpfsUi({ api, getState: () => state, openModal, refresh, controlsChanged: () => renderTransfers(), toast, fmtBytes, fmtSpeed, goTransfers: () => { closeModal(); ui.transferDevice = 'all'; goTab('transfers'); } });
   frostnetUi = createFrostnet({ api, getState: () => state, esc, toast, fmtBytes, askModal, goTab });
+  frostnetHome = createFrostnetHome({
+    api,
+    toast,
+    getState: () => state,
+    goTab,
+    openRecipeInSearch: (id) => {
+      goTab('hf');
+      setModelsProvider('frostnet');
+      frostnetUi?.openRecipe(id);
+    },
+    memoryBytes: () => hfTargetMemory(),
+  });
+  frostnetHome.wire();
   bindNav();
   bindDashboardView();
   bindOmni();
@@ -189,6 +204,7 @@ function applyState(next, { render = true } = {}) {
   syncSelectedDevice();
   if (render) {
     refreshLive();
+    if (ui.tab === 'transfers') renderModelShare();
     if (ui.tab === 'settings') renderPublisherSettings();
     if (ui.tab === 'hf') {
       renderPfDhtBanner();
@@ -203,9 +219,36 @@ async function refresh() {
   if (res.ok) applyState(res.data);
 }
 
+let statePollInFlight = false;
+let statePollFailures = 0;
+function noteEngineHealth(ok) {
+  const wrap = $('#sb-engine-wrap');
+  const label = $('#sb-engine');
+  if (!wrap || !label) return;
+  if (ok) {
+    statePollFailures = 0;
+    wrap.hidden = true;
+    return;
+  }
+  statePollFailures += 1;
+  if (statePollFailures < 2) return;
+  wrap.hidden = false;
+  label.textContent = 'retrying…';
+  label.style.color = 'var(--warn)';
+  label.title = 'Lost contact with the local download engine. Retrying.';
+}
 async function pollState() {
-  const res = await api.getState();
-  if (res.ok) applyState(res.data);
+  if (statePollInFlight) return;
+  statePollInFlight = true;
+  try {
+    const res = await api.getState();
+    if (res.ok) { noteEngineHealth(true); applyState(res.data); }
+    else noteEngineHealth(false);
+  } catch {
+    noteEngineHealth(false);
+  } finally {
+    statePollInFlight = false;
+  }
 }
 
 /* -------------------------------- themes --------------------------------- */
@@ -278,8 +321,11 @@ function applyListView(v, { render = true } = {}) {
 function sheetDevice(row) { return row.device === 'spark' ? remoteName(row.deviceId) : localDeviceLabel(); }
 // Same precedence as the card's eta line, condensed to one word for the status column.
 function torrentStatusWord(t) {
-  return t.offline ? 'offline' : t.error ? 'error' : t.paused ? (t.queued ? 'queued' : 'paused')
-    : t.done ? (t.partial ? 'complete' : 'seeding') : t.waitingForPeers ? 'waiting'
+  if (t.offline) return 'offline';
+  if (t.error) return 'error';
+  if (t.diskFull) return 'disk full';
+  if (t.paused) return t.queued ? 'queued' : 'paused';
+  return t.done ? (t.partial ? 'complete' : 'seeding') : t.waitingForPeers ? 'waiting'
     : !t.ready ? 'metadata' : 'downloading';
 }
 function sortForSheet(rows, accessors) {
@@ -475,6 +521,7 @@ async function doPull(model) {
   const source = model.magnet || model.infohash || model.torrent;
   toast(`Pulling ${model.name}…`);
   const res = await api.add(source);
+  if (res.ok && res.data?.cancelled) { closeDrawer(); clearDownloadSearch(); return; }
   if (res.ok) {
     toast(`Started ${res.data.torrent.name}. ${res.data.torrent.numPeers} peer(s) so far.`);
     applyState(res.data.state);
@@ -493,6 +540,9 @@ function renderDrawer() {
   const drawer = $('#drawer');
   const live = findTorrent(m.infohash);
   const hasSource = !!(m.magnet || m.infohash || m.torrent);
+  const focusState = captureFocusState(drawer);
+  const previousBody = drawer.querySelector('.drawer-body');
+  const scrollTop = previousBody ? previousBody.scrollTop : 0;
 
   drawer.innerHTML = `
     <div class="drawer-head">
@@ -547,6 +597,11 @@ function renderDrawer() {
     </div>`;
 
   drawer.hidden = false;
+  // Rendering replaces the whole panel. Keep a long detail view at the same
+  // scroll offset and return keyboard focus to the same control.
+  const nextBody = drawer.querySelector('.drawer-body');
+  if (nextBody) nextBody.scrollTop = scrollTop;
+  restoreFocusState(drawer, focusState);
   drawer.querySelector('[data-close]').addEventListener('click', closeDrawer);
   drawer.querySelector('[data-pull]')?.addEventListener('click', () => { closeDrawer(); requestPull(m); });
   drawer.querySelector('[data-copy]')?.addEventListener('click', () => {
@@ -584,21 +639,25 @@ function bindDrawer() {
 
 /* ============================= CONTEXT MENU ============================== */
 
+let ctxReturnFocus = null;
 function openCtxMenu(x, y, m) {
   if (!m) return;
+  ctxReturnFocus = document.activeElement;
   const menu = $('#ctxmenu');
   const hasSource = !!(m.magnet || m.infohash || m.torrent);
   menu.innerHTML = `
-    <div class="lbl">${esc(m.name.slice(0, 28))}${m.name.length > 28 ? '…' : ''}</div>
+    <div class="lbl" role="presentation">${esc(m.name.slice(0, 28))}${m.name.length > 28 ? '…' : ''}</div>
     ${m.seeding
-      ? '<button data-c="unseed">◼ Stop sharing</button>'
-      : hasSource ? '<button data-c="pull">⇅ Pull</button>' : ''}
-    ${hasSource ? '<button data-c="copy">⧉ Copy magnet link</button>' : ''}
-    <button data-c="details">☰ Details</button>
-    <div class="sep"></div>
-    <button data-c="edit">✎ Edit entry</button>
-    ${m.source === 'local' || m.source === 'user' ? '<button data-c="del" class="danger">✕ Remove from catalog</button>' : ''}
+      ? '<button role="menuitem" tabindex="-1" data-c="unseed">◼ Stop sharing</button>'
+      : hasSource ? '<button role="menuitem" tabindex="-1" data-c="pull">⇅ Pull</button>' : ''}
+    ${hasSource ? '<button role="menuitem" tabindex="-1" data-c="copy">⧉ Copy magnet link</button>' : ''}
+    <button role="menuitem" tabindex="-1" data-c="details">☰ Details</button>
+    <div class="sep" role="separator"></div>
+    <button role="menuitem" tabindex="-1" data-c="edit">✎ Edit entry</button>
+    ${m.source === 'local' || m.source === 'user' ? '<button role="menuitem" tabindex="-1" data-c="del" class="danger">✕ Remove from catalog</button>' : ''}
   `;
+  menu.setAttribute('role', 'menu');
+  menu.setAttribute('aria-label', 'Saved link actions');
   menu.hidden = false;
   const r = menu.getBoundingClientRect();
   menu.style.left = Math.min(x, window.innerWidth - r.width - 8) + 'px';
@@ -617,9 +676,27 @@ function openCtxMenu(x, y, m) {
     if (c === 'unseed') { const r2 = await api.unseed(m.infohash); if (r2.ok) { applyState(r2.data); toast(`Stopped sharing ${m.name}.`); } }
   };
 }
-function closeCtxMenu() { $('#ctxmenu').hidden = true; }
+function closeCtxMenu() {
+  const menu = $('#ctxmenu');
+  const shouldRestore = !menu.hidden && menu.contains(document.activeElement);
+  menu.hidden = true;
+  if (shouldRestore && ctxReturnFocus?.isConnected) ctxReturnFocus.focus({ preventScroll: true });
+  ctxReturnFocus = null;
+}
 document.addEventListener('click', (e) => { if (!e.target.closest('.ctxmenu')) closeCtxMenu(); });
 document.addEventListener('scroll', closeCtxMenu, true);
+document.addEventListener('keydown', (e) => {
+  const menu = $('#ctxmenu');
+  if (menu.hidden || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+  const items = [...menu.querySelectorAll('[role="menuitem"]')];
+  if (!items.length) return;
+  e.preventDefault();
+  const index = items.indexOf(document.activeElement);
+  const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1
+    : e.key === 'ArrowDown' ? (index + 1 + items.length) % items.length
+    : (index - 1 + items.length) % items.length;
+  items[next].focus();
+});
 
 /* ============================== TRANSFERS ================================ */
 
@@ -635,11 +712,16 @@ const deviceById = id => remoteDevices().find(device => device.id === (id || sel
 const remoteName = id => deviceById(id)?.label || deviceById(id)?.name || 'Remote device';
 const deviceOnline = id => deviceById(id)?.connected === true;
 const matchesDevice = (filter, row) => filter === 'all' || filter === row.device || filter === 'device:' + row.deviceId;
-function deviceFilterOptions(select) {
-  if (!select) return;
-  const value = select.value;
+function deviceFilterOptions(select, current) {
+  if (!select) return current;
   const html = `<option value="all">All devices</option><option value="local">${esc(localDeviceLabel())}</option><option value="spark">All remote devices</option>${remoteDevices().map(device => `<option value="device:${esc(device.id)}">${esc(device.label || device.name)}</option>`).join('')}`;
-  if (select._devicesHtml !== html) { select.innerHTML = html; select._devicesHtml = html; select.value = value; }
+  if (select._devicesHtml !== html) { select.innerHTML = html; select._devicesHtml = html; }
+  // A forgotten remote device must not leave a filter pointing at a missing
+  // option, which makes the select look blank while hiding local entries.
+  // Return the resolved value so callers can update their own state too.
+  const value = [...select.options].some(option => option.value === current) ? current : 'all';
+  select.value = value;
+  return value;
 }
 function downloadDeviceOptions() {
   return `<option value="mac">${esc(localDeviceLabel())}</option>` + (remoteDevices().length ? remoteDevices().map(device => `<option value="${esc(device.id)}" ${device.connected ? '' : 'disabled'}>${esc(device.label || device.name)}${device.connected ? '' : ' · offline'}</option>`).join('') : '<option value="spark" disabled>Connect a device in Devices</option>');
@@ -664,23 +746,79 @@ function transferDestination(row, source) {
   const destination = row.dest || row.destination || row.path || row.baseDir || (row.device === 'spark' ? deviceById(row.deviceId)?.status?.downloadDir : state.settings.downloadDir) || '';
   return `<div class="transfer-destination"><span class="chip">${esc(row.device === 'spark' ? remoteName(row.deviceId) : localDeviceLabel())}</span><span>${source}</span><span class="mono" title="${esc(destination)}">${esc(destination)}</span></div>`;
 }
-async function controlTransfer(row, kind, action, options) {
+async function controlTransfer(row, kind, action, options, batch = false) {
   const key = transferKey(row, kind);
-  if (transferBusy.has(key)) return;
-  if (row.device === 'spark' && !deviceOnline(row.deviceId)) { toast('Reconnect to this device before changing its transfers.', 'warn'); return; }
-  transferBusy.add(key); renderTransfers();
+  if (transferBusy.has(key)) return { ok: true, skipped: true };
+  if (row.device === 'spark' && !deviceOnline(row.deviceId)) { toast('Reconnect to this device before changing its transfers.', 'warn'); return { ok: false }; }
+  transferBusy.add(key); if (!batch) renderTransfers();
   try {
     const localActions = kind === 'hf' ? { pause: api.hfPause, resume: api.hfResume, cancel: api.hfCancel } : { pause: api.pause, resume: api.resume };
     const result = row.device === 'spark' ? await api.sparkControl(`${kind}:${action}`, row.id || row.infoHash, undefined, row.deviceId, options) : await localActions[action](row.id || row.infoHash);
     if (result.ok && result.data?.cancelled) return result;
     if (!result.ok) toast(result.error || 'Could not change this transfer.', 'error');
-    if (row.device === 'spark') await refreshSpark(true); else await refresh();
+    if (!batch) { if (row.device === 'spark') await refreshSpark(true); else await refresh(); }
     return result;
   } catch (error) { toast(error.message || 'Could not change this transfer.', 'error'); return { ok: false }; }
-  finally { transferBusy.delete(key); renderTransfers(); }
+  finally { transferBusy.delete(key); if (!batch) renderTransfers(); }
 }
 
+/* Models other nodes announced on AEON Model Share, shown only for a search and
+   only when the user turned listening on. An announcement is a claim: the row
+   says who signed it, and the files are checked after a download as always. */
+const modelShareUi = { query: null, at: 0, results: [], pending: false, requested: null, seq: 0 };
+function modelShareMarkup(row) {
+  const facts = [row.kind, row.params, row.quant, row.format].filter(Boolean).join(' · ');
+  const signer = row.publisher?.signed
+    ? `Announcement signed by ${row.publisher.delegated ? 'identity' : 'key'} ${esc(String(row.publisher.identity).slice(0, 12))}…${row.publisher.name ? ` “${esc(row.publisher.name)}”` : ''}${row.originSeeder ? ' · offered by its publisher' : ''}`
+    : 'Unsigned announcement';
+  const witnesses = row.witnesses ? ` · ${row.witnesses} upstream witness${row.witnesses === 1 ? '' : 'es'}` : '';
+  return `<article class="inventory-item model-share-item" data-ms-cid="${esc(row.cid)}" data-ms-btih="${esc(row.btih || '')}"><div class="inventory-main"><div class="inventory-title"><h4>${esc(row.name)}</h4>${facts ? `<span class="chip">${esc(facts)}</span>` : ''}${row.nsfw ? '<span class="chip inventory-warning">NSFW</span>' : ''}</div><p class="inventory-meta">Announced by ${row.peers} node${row.peers === 1 ? '' : 's'}${row.sizeBytes ? ' · ' + fmtBytes(row.sizeBytes) : ''}${row.license ? ' · ' + esc(row.license) : ''}${witnesses}</p>${row.description ? `<p class="inventory-meta">${esc(row.description)}</p>` : ''}<p class="inventory-origin ${row.publisher?.signed ? 'ok' : ''}"><strong>${signer}</strong> · not verified until downloaded</p><p class="inventory-path">ipfs://${esc(row.cid)}</p></div><div class="inventory-actions"><div class="item-buttons"><button class="btn sm" data-ms-action="ipfs">Download from IPFS…</button>${row.btih ? '<button class="btn sm" data-ms-action="torrent">Download torrent…</button>' : ''}</div></div></article>`;
+}
+function renderModelShare() {
+  const section = $('#model-share-results'); if (!section) return;
+  const query = ui.transferQuery.trim(), on = state.settings?.modelShareListen === true && Boolean(query);
+  section.hidden = !on; if (!on) { modelShareUi.query = null; return; }
+  const show = () => {
+    const status = state.modelShare || {};
+    $('#model-share-note').textContent = modelShareUi.results.length ? '' : status.peers ? 'No announced model matches this search.' : 'No AEON Model Share node has been heard yet.';
+    const html = modelShareUi.results.map(modelShareMarkup).join(''), list = $('#model-share-list');
+    if (list._html !== html) {
+      // A search response may land while keyboard focus is in a result card.
+      // Rebuild the list only through the same focus-preserving path used for
+      // other async list refreshes.
+      const focusState = captureFocusState(list);
+      list.innerHTML = html; list._html = html;
+      restoreFocusState(list, focusState);
+    }
+  };
+  show();
+  // Ask again when the search changed, and every few seconds while it is shown.
+  // A query typed while an older request is still in flight starts its own
+  // request; the sequence number keeps only the newest result.
+  if (modelShareUi.pending && modelShareUi.requested === query) return;
+  if (!modelShareUi.pending && modelShareUi.query === query && Date.now() - modelShareUi.at < 5000) return;
+  const seq = ++modelShareUi.seq;
+  modelShareUi.pending = true;
+  modelShareUi.requested = query;
+  api.modelShareSearch({ query, limit: 20 }).then(result => {
+    if (seq !== modelShareUi.seq) return;
+    if (result.ok) {
+      modelShareUi.results = result.data.results || [];
+      modelShareUi.query = query;
+      modelShareUi.at = Date.now();
+      state.modelShare = { ...state.modelShare, peers: result.data.peers, models: result.data.models };
+      show();
+    }
+  }).catch(() => {}).finally(() => {
+    if (seq === modelShareUi.seq) modelShareUi.pending = false;
+  });
+}
 function renderTransfers() {
+  const focusState = captureFocusState($('#transfers'));
+  // Resolve the device filter before computing any visible rows, otherwise a
+  // forgotten device can leave one render showing an empty list.
+  ui.transferDevice = deviceFilterOptions($('#transfers-device'), ui.transferDevice);
+  renderModelShare();
   const opened = new Set($$('#transfers .tor.open').map(el => `${el.dataset.device}:${el.dataset.connection || ''}:${el.dataset.hash}`));
   const openedTorrentOptions = new Set($$('#transfers .tor .transfer-options[open]').map(el => {
     const card = el.closest('.tor');
@@ -695,7 +833,7 @@ function renderTransfers() {
   torrents = sortForSheet(torrents, { name: t => t.name || '', device: sheetDevice, size: t => t.length, progress: t => t.progress, status: torrentStatusWord });
   const wrap = $('#transfers');
   const groups = sortForSheet(visibleHfGroups(), { name: g => g.repoId || '', device: sheetDevice, size: g => g.sizeKnown ? g.total : 0, progress: g => g.progress, status: g => g.offline ? 'offline' : g.complete ? 'complete' : g.status || '' });
-  const ipfsTransfers = sortForSheet(ipfsRows(state).filter(visibleTransfer).filter(row => !row.cleared),
+  const ipfsTransfers = sortForSheet(ipfsRows(state).filter(visibleTransfer).filter(row => !row.cleared && !row.removed),
     { name: r => r.name || '', device: r => r.deviceName || '', size: r => r.total, progress: r => r.total ? r.downloaded / r.total : r.status === 'done' ? 1 : 0, status: r => r.offline ? 'offline' : r.error ? 'error' : r.status || '' });
   $('#transfers-sheet-head').hidden = !(isSheet() && (torrents.length || groups.length || ipfsTransfers.length));
   syncSheetHead($('#transfers-sheet-head'));
@@ -706,14 +844,12 @@ function renderTransfers() {
       && (t.infoHash === (entry.infoHash || entry.infohash) || t.inventoryId === entry.id || sameItemPath(t.dataPath, entry.path, entry.device)))
     && !groups.some(group => group.device === entry.device && (group.deviceId || '') === (entry.deviceId || '') && sameItemPath(group.dest, entry.path, entry.device))
     && !ipfsTransfers.some(row => row.device === entry.device && row.deviceId === (entry.deviceId || '') && row.id === entry.id)) : [];
-  deviceFilterOptions($('#transfers-device'));
-  $('#transfers-device').value = ui.transferDevice;
   $('#transfers-spark-notice').hidden = !remoteDevices().some(device => !device.connected && matchesDevice(ui.transferDevice, { device: 'spark', deviceId: device.id }));
   $('#transfers-spark-message').textContent = sparkUi.busy ? 'Checking device transfers…' : 'A device is offline or unreachable. Progress is last known; downloads may continue on the device.';
   $('#transfers-refresh').disabled = sparkUi.busy;
   $('#empty-transfers').hidden = torrents.length > 0 || groups.length > 0 || ipfsTransfers.length > 0 || inventory.length > 0;
   $('#empty-transfers h3').textContent = searching ? 'No matching downloads' : 'Nothing moving';
-  $('#empty-transfers p').textContent = searching ? 'Try a model name, file name or folder, or choose a different device.' : 'No transfers for the selected device. Choose a model in HuggingFace, or add a torrent.';
+  $('#empty-transfers p').textContent = searching ? 'Try a model name, file name or folder, or choose a different device.' : 'No transfers for the selected device. Choose a model in Search, or add a torrent.';
   $('#transfer-search-summary').hidden = !searching;
   $('#transfer-search-count').textContent = `${torrents.length + groups.length + ipfsTransfers.length} transfers · ${inventory.length} downloaded items · “${ui.transferQuery.trim()}”`;
   $('#btn-pauseall').textContent = searching ? 'Pause results' : 'Pause all';
@@ -817,6 +953,69 @@ function renderTransfers() {
       if (t?.dataPath || t?.path) api.reveal(t.dataPath || t.path);
     });
   });
+  restoreFocusState($('#transfers'), focusState);
+}
+
+const FOCUSABLE_SELECTOR = 'button, a[href], input:not([type="hidden"]), select, textarea, summary, [tabindex]:not([tabindex="-1"])';
+const focusableWithin = root => [...root.querySelectorAll(FOCUSABLE_SELECTOR)]
+  .filter(el => !el.disabled && el.getClientRects().length > 0);
+function describeCard(card) {
+  if (card.classList.contains('tor')) return { kind: 'tor', device: card.dataset.device, connection: card.dataset.connection || '', hash: card.dataset.hash };
+  if (card.classList.contains('hfdl')) return { kind: 'hfdl', device: card.dataset.device, id: card.dataset.id };
+  if (card.classList.contains('ipfs-transfer')) return { kind: 'ipfs', device: card.dataset.ipfsDevice, id: card.dataset.ipfsId };
+  if (card.classList.contains('drawer')) return { kind: 'drawer' };
+  // Model Share cards also carry the general .inventory-item class, so check
+  // the specific kind first.
+  if (card.classList.contains('model-share-item')) return { kind: 'model-share', cid: card.dataset.msCid || '' };
+  if (card.classList.contains('inventory-item')) return {
+    kind: 'inventory',
+    id: card.dataset.inventoryId || '',
+    device: card.dataset.inventoryDevice || '',
+    connection: card.dataset.inventoryConnection || '',
+  };
+  return { kind: 'root' };
+}
+function findDescribedCard(root, state) {
+  if (!state || state.kind === 'root') return root;
+  const selector = state.kind === 'tor' ? '.tor'
+    : state.kind === 'hfdl' ? '.hfdl'
+    : state.kind === 'ipfs' ? '.ipfs-transfer'
+    : state.kind === 'drawer' ? '.drawer'
+    : state.kind === 'model-share' ? '.model-share-item'
+    : '.inventory-item';
+  const candidates = root.matches?.(selector) ? [root, ...root.querySelectorAll(selector)] : [...root.querySelectorAll(selector)];
+  return candidates.find(card => {
+    if (state.kind === 'tor') return card.dataset.device === state.device && (card.dataset.connection || '') === state.connection && card.dataset.hash === state.hash;
+    if (state.kind === 'hfdl') return card.dataset.device === state.device && card.dataset.id === state.id;
+    if (state.kind === 'ipfs') return card.dataset.ipfsDevice === state.device && card.dataset.ipfsId === state.id;
+    if (state.kind === 'model-share') return card.dataset.msCid === state.cid;
+    if (state.kind === 'inventory') return card.dataset.inventoryId === state.id
+      && (card.dataset.inventoryDevice || '') === state.device
+      && (card.dataset.inventoryConnection || '') === state.connection;
+    return true;
+  }) || null;
+}
+function captureFocusState(root) {
+  const active = document.activeElement;
+  if (!active || !root?.contains(active)) return null;
+  const card = active.closest('.tor, .hfdl, .ipfs-transfer, .model-share-item, .inventory-item, .drawer');
+  const owner = card || root;
+  const items = focusableWithin(owner);
+  // Root-level controls such as the HF clear buttons are recreated outside
+  // card descriptors. Their stable id is safer than a positional index across
+  // all focusable descendants, which changes when transfer cards appear.
+  const id = active.id && /^[A-Za-z][\w:.-]*$/.test(active.id) ? active.id : '';
+  return { card: describeCard(card || root), index: items.indexOf(active), id };
+}
+function restoreFocusState(root, state) {
+  if (!state || state.index < 0 || !root) return;
+  const owner = findDescribedCard(root, state.card);
+  if (!owner) return;
+  const identified = state.id ? [owner, ...owner.querySelectorAll('[id]')].find(el => el.id === state.id) : null;
+  const target = identified && !identified.disabled && identified.getClientRects().length
+    ? identified
+    : focusableWithin(owner)[state.index];
+  if (target && target !== document.activeElement) target.focus({ preventScroll: true });
 }
 
 function announceSheetSort(text) {
@@ -847,6 +1046,12 @@ function bindSheetHeads() {
 function bindTransfersView() {
   $('#btn-add').addEventListener('click', openAddDialog);
   $('#btn-ipfs').addEventListener('click', () => ipfsUi.open());
+  $('#model-share-list').addEventListener('click', event => {
+    const button = event.target.closest('[data-ms-action]'), card = button?.closest('[data-ms-cid]'); if (!card) return;
+    // Both open the existing reviewed download dialogs; nothing starts from this click alone.
+    if (button.dataset.msAction === 'ipfs' && /^[A-Za-z0-9]{10,128}$/.test(card.dataset.msCid)) ipfsUi.open('ipfs://' + card.dataset.msCid);
+    else if (button.dataset.msAction === 'torrent' && /^[a-f0-9]{40}$/.test(card.dataset.msBtih)) openAddDialog({ magnet: 'magnet:?xt=urn:btih:' + card.dataset.msBtih });
+  });
   $('#transfer-search-clear').addEventListener('click', () => { clearDownloadSearch(); $('#omni').focus(); });
   $('#transfer-inventory').addEventListener('click', handleInventoryAction);
   $('#transfers-device').addEventListener('change', event => { ui.transferDevice = event.target.value; renderTransfers(); });
@@ -855,15 +1060,43 @@ function bindTransfersView() {
     const button = event.currentTarget; button.disabled = true;
     const torrents = transferTorrents().filter(visibleTransfer).filter(t => !t.offline && (action === 'pause' ? !t.paused && !t.done : t.paused));
     const groups = visibleHfGroups().filter(group => !group.offline);
+    let changed = 0, failed = 0, cancelled = false, remoteTouched = false;
     try {
       for (const t of torrents) {
-        const result = await controlTransfer(t, 'torrent', action);
-        if (result?.data?.cancelled || result?.ok === false) return;
+        const result = await controlTransfer(t, 'torrent', action, undefined, true);
+        if (t.device === 'spark' && result?.ok !== false && !result?.skipped) remoteTouched = true;
+        if (result?.data?.cancelled) { cancelled = true; break; }
+        if (result?.ok === false) failed++;
+        else if (!result?.skipped) changed++;
       }
-      for (const row of ipfsRows(state).filter(visibleTransfer).filter(r => !r.offline && !r.cleared && !r.removed && r.status !== 'done' && (action === 'pause' ? r.status === 'active' : r.status !== 'active'))) { if (!await ipfsUi.control(row, action)) return; }
-      for (const group of groups) {
-        const result = await controlHfGroup(group, action);
-        if (result?.data?.cancelled || result?.ok === false) return;
+      if (!cancelled) {
+        for (const row of ipfsRows(state).filter(visibleTransfer).filter(r => !r.offline && !r.cleared && !r.removed && r.status !== 'done' && (action === 'pause' ? r.status === 'active' : r.status !== 'active'))) {
+          const result = await ipfsUi.control(row, action);
+          if (row.device === 'spark' && result?.ok && !result?.skipped) remoteTouched = true;
+          if (result?.cancelled) { cancelled = true; break; }
+          if (result?.ok === false) { failed++; continue; }
+          if (!result?.skipped) changed++;
+        }
+      }
+      if (!cancelled) {
+        for (const group of groups) {
+          const result = await controlHfGroup(group, action, true);
+          if (group.device === 'spark' && result?.ok !== false && !result?.skipped) remoteTouched = true;
+          if (result?.data?.cancelled) { cancelled = true; break; }
+          if (result?.ok === false) failed++;
+          else if (!result?.skipped) changed++;
+        }
+      }
+      if (changed || cancelled) {
+        // Batch mode suppressed each action's refresh. app:state only contains
+        // the cached device list, so explicitly pull fresh device state before
+        // the final render when any remote row was touched.
+        if (remoteTouched) await refreshSpark(true);
+        await refresh();
+        const verb = action === 'pause' ? 'Paused' : 'Resumed';
+        if (cancelled && changed) toast(`${verb} ${changed} transfer${changed === 1 ? '' : 's'} before the remaining changes were cancelled.`);
+        else if (failed) toast(`${verb} ${changed} transfer${changed === 1 ? '' : 's'}; ${failed} could not be changed.`, 'warn');
+        else if (changed) toast(`${verb} ${changed} transfer${changed === 1 ? '' : 's'}.`);
       }
     } finally { button.disabled = false; }
   });
@@ -969,6 +1202,18 @@ function inventorySharing(entry) {
   const live = torrents.filter(t => t.inventoryId === entry.id || t.infoHash === (entry.infoHash || entry.infohash) || (!t.inventoryId && sameItemPath(t.dataPath, entry.path, entry.device)));
   return { online, live, on: online && live.some(t => !t.paused && (t.done || t.explicitShare)), capable: !remote || entry.source === 'scan' || deviceById(entry.deviceId)?.status?.inventoryControls === true };
 }
+/** The other network for a local collection: IPFS for a torrent or Hugging
+ * Face copy, BitTorrent for an IPFS collection. Null where it does not apply. */
+function secondNetwork(entry) {
+  if (entry.device !== 'local' || entry.pending) return null;
+  if (entry.source === 'ipfs') {
+    const twins = (state.torrents || []).filter(t => t.inventoryId === entry.id);
+    return { label: 'BitTorrent', on: twins.some(t => !t.paused && (t.done || t.explicitShare)), link: twins.find(t => t.magnetURI)?.magnetURI || '', linkLabel: 'Copy magnet link' };
+  }
+  if (!['torrent', 'hf'].includes(entry.source) || !/^(?:torrent|hf):/.test(entry.id) || !entry.shareable) return null;
+  const mirror = (state.ipfs?.mirrors || []).find(row => row.id === entry.id);
+  return { label: 'IPFS', on: Boolean(mirror?.sharing), link: mirror?.shareCid ? 'ipfs://' + mirror.shareCid : '', linkLabel: 'Copy IPFS link' };
+}
 function inventoryMarkup(entry) {
   const remote = entry.device === 'spark', sharing = inventorySharing(entry), offline = !sharing.online;
   const missing = Number(entry.missingFiles) || 0, busy = inventoryBusy.has(inventoryKey(entry));
@@ -984,6 +1229,9 @@ function inventoryMarkup(entry) {
   const integrity = integritySummary(entry.device === 'local' ? state.aeonIntegrity?.[entry.id] : null);
   const magnet = entry.source === 'ipfs' && entry.shareCid ? 'ipfs://' + entry.shareCid : sharing.live.find(t => t.magnetURI)?.magnetURI || entry.magnet;
   const sharingControl = entry.pending ? `<div class="item-sharing">${entry.paused ? 'Transfer paused' : 'Transfer active'}</div>` : `<div class="item-sharing"><span>Sharing</span><button class="share-switch" role="switch" aria-label="Sharing ${esc(entry.name)}" aria-checked="${sharing.on}" data-inventory-action="sharing" ${disabled ? 'disabled' : ''}><span class="share-track"><span></span></span><span>${busy ? 'Working…' : offline ? 'Offline' : sharing.on ? 'On' : 'Off'}</span></button></div>`;
+  // Second network: it can be added only while the collection is shared, and turned off at any time.
+  const second = secondNetwork(entry);
+  const secondControl = second ? `<div class="item-sharing item-second"><span>Also on ${second.label}</span><button class="share-switch" aria-label="Also on ${esc(second.label)}: ${esc(entry.name)}" aria-pressed="${second.on}" data-inventory-action="mirror" ${busy || (!second.on && !sharing.on) ? 'disabled' : ''}><span class="share-track"><span></span></span><span>${second.on ? 'On' : 'Off'}</span></button>${second.on && second.link ? `<button class="hf-link" data-inventory-action="mirror-link">${second.linkLabel}</button>` : ''}</div>` : '';
   const canDelete = (!remote || sharing.online && deviceById(entry.deviceId)?.status?.capabilities?.inventoryFileDeletion) && !['ipfs', 'scan'].includes(entry.source) && !entry.pending && !entry.id.startsWith('shared:');
   const repairRepo = entry.source === 'hf' ? (entry.repoId || (/^[^/\s]+\/[^/\s]+$/.test(entry.name || '') ? entry.name : '')) : '';
   const repairBtn = repairRepo && (missing || completeness || entry.available === false) ? `<button class="btn sm" data-inventory-action="repair" data-repair-repo="${esc(repairRepo)}" data-repair-rev="${esc(entry.revision || 'main')}">Repair on HF</button>` : '';
@@ -994,7 +1242,7 @@ function inventoryMarkup(entry) {
   // and .cell-share/.cell-acts are display:contents there, so children flow exactly as
   // before. Sheet mode turns .sheet-row into the one-line grid and reveals
   // .sheet-detail as a full-width expanded block under the row.
-  return `<article class="inventory-item" data-inventory-id="${esc(entry.id)}" data-inventory-device="${entry.device}" data-inventory-connection="${esc(entry.deviceId || '')}"><div class="sheet-row"><div class="inventory-main"><div class="inventory-title sheet-cell cell-name"><button class="row-expand" data-inventory-action="expand" aria-expanded="false" aria-label="Show details for ${esc(entry.name || entry.repoId || entry.path)}">▸</button><h4>${esc(entry.name || entry.repoId || entry.path)}</h4><span class="chip card-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}">${esc(label)}</span></div><span class="sheet-cell cell-dev inv-dev"><span class="chip" title="${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}</span></span><span class="sheet-cell cell-size inv-size">${fmtBytes(entry.size)}</span><span class="sheet-cell cell-status"><span class="chip inv-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}" title="${esc(label)}">${esc(statusWord)}</span></span><div class="sheet-detail"><p class="inventory-meta">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())} · ${entry.source === 'hf' ? 'HuggingFace' : entry.source === 'ipfs' ? 'IPFS' : contentType(entry)} · ${count} ${entry.pending ? 'selected' : entry.source === 'scan' ? 'discovered' : 'downloaded'} file${count === 1 ? '' : 's'} · ${fmtBytes(entry.size)}</p><p class="inventory-path" title="${esc(entry.path)}">${esc(entry.path)}</p>${origin ? `<p class="inventory-origin ${origin.tone}" title="${esc(origin.key)}"><strong>${esc(origin.label)}</strong> · ${esc(origin.detail)}</p>` : ''}${integrity ? `<p class="inventory-origin ${integrity.tone}"><strong>${esc(integrity.label)}</strong> · ${esc(integrity.detail)}</p>` : ''}${entry.error && !offline ? `<p class="inventory-error">${esc(entry.error)}</p>` : ''}<div class="item-share-stats" ${sharing.on ? '' : 'hidden'}><span data-share-up></span><span data-share-peers></span><span data-share-total></span><button class="hf-link" data-inventory-action="magnet" ${magnet ? '' : 'disabled'}>${entry.source === 'ipfs' ? 'Copy IPFS link' : 'Copy magnet link'}</button></div>${remote && sharing.online && !sharing.capable ? '<p class="hint item-control-hint">Run device setup and choose Update companion to enable sharing controls.</p>' : ''}${error ? `<p class="inventory-error" role="alert">${esc(error)}</p>` : ''}</div></div><div class="inventory-actions"><div class="sheet-cell cell-share">${sharingControl}</div><div class="sheet-cell cell-acts"><div class="item-buttons">${repairBtn}<button class="btn sm" data-inventory-action="browse" aria-label="${browseLabel}" ${browseUnavailable ? 'disabled' : ''}><span class="lab">${browseLabel}</span><span class="ico" aria-hidden="true">📂</span></button><details class="item-options"><summary class="btn sm" aria-label="Options for ${esc(entry.name)}"><span class="lab">Options ▾</span><span class="ico" aria-hidden="true">⋯</span></summary><div class="item-options-menu"><button data-inventory-action="copy">Copy path</button>${!remote && !entry.pending && entry.available !== false ? `<button data-inventory-action="integrity">${integrity ? 'Re-scan integrity' : 'Scan integrity'}</button>` : ''}<button data-inventory-action="kind" ${busy || offline || !sharing.capable || entry.pending ? 'disabled' : ''}>Move to ${kind === 'model' ? 'Torrents' : 'My Models'}</button>${removal}</div></details></div></div></div></div></article>`;
+  return `<article class="inventory-item" data-inventory-id="${esc(entry.id)}" data-inventory-device="${entry.device}" data-inventory-connection="${esc(entry.deviceId || '')}"><div class="sheet-row"><div class="inventory-main"><div class="inventory-title sheet-cell cell-name"><button class="row-expand" data-inventory-action="expand" aria-expanded="false" aria-label="Show details for ${esc(entry.name || entry.repoId || entry.path)}">▸</button><h4>${esc(entry.name || entry.repoId || entry.path)}</h4><span class="chip card-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}">${esc(label)}</span></div><span class="sheet-cell cell-dev inv-dev"><span class="chip" title="${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}</span></span><span class="sheet-cell cell-size inv-size">${fmtBytes(entry.size)}</span><span class="sheet-cell cell-status"><span class="chip inv-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}" title="${esc(label)}">${esc(statusWord)}</span></span><div class="sheet-detail"><p class="inventory-meta">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())} · ${entry.source === 'hf' ? 'HuggingFace' : entry.source === 'ipfs' ? 'IPFS' : contentType(entry)} · ${count} ${entry.pending ? 'selected' : entry.source === 'scan' ? 'discovered' : 'downloaded'} file${count === 1 ? '' : 's'} · ${fmtBytes(entry.size)}</p><p class="inventory-path" title="${esc(entry.path)}">${esc(entry.path)}</p>${origin ? `<p class="inventory-origin ${origin.tone}" title="${esc(origin.key)}"><strong>${esc(origin.label)}</strong> · ${esc(origin.detail)}</p>` : ''}${integrity ? `<p class="inventory-origin ${integrity.tone}"><strong>${esc(integrity.label)}</strong> · ${esc(integrity.detail)}</p>` : ''}${entry.error && !offline ? `<p class="inventory-error">${esc(entry.error)}</p>` : ''}<div class="item-share-stats" ${sharing.on ? '' : 'hidden'}><span data-share-up></span><span data-share-peers></span><span data-share-total></span><button class="hf-link" data-inventory-action="magnet" ${magnet ? '' : 'disabled'}>${entry.source === 'ipfs' ? 'Copy IPFS link' : 'Copy magnet link'}</button></div>${remote && sharing.online && !sharing.capable ? '<p class="hint item-control-hint">Run device setup and choose Update companion to enable sharing controls.</p>' : ''}${error ? `<p class="inventory-error" role="alert">${esc(error)}</p>` : ''}</div></div><div class="inventory-actions"><div class="sheet-cell cell-share">${sharingControl}${secondControl}</div><div class="sheet-cell cell-acts"><div class="item-buttons">${repairBtn}<button class="btn sm" data-inventory-action="browse" aria-label="${browseLabel}" ${browseUnavailable ? 'disabled' : ''}><span class="lab">${browseLabel}</span><span class="ico" aria-hidden="true">📂</span></button><details class="item-options"><summary class="btn sm" aria-label="Options for ${esc(entry.name)}"><span class="lab">Options ▾</span><span class="ico" aria-hidden="true">⋯</span></summary><div class="item-options-menu"><button data-inventory-action="copy">Copy path</button>${!remote && !entry.pending && entry.available !== false ? `<button data-inventory-action="integrity">${integrity ? 'Re-scan integrity' : 'Scan integrity'}</button>` : ''}<button data-inventory-action="kind" ${busy || offline || !sharing.capable || entry.pending ? 'disabled' : ''}>Move to ${kind === 'model' ? 'Torrents' : 'My Models'}</button>${removal}</div></details></div></div></div></div></article>`;
 }
 function renderInventoryInto(container, entries, empty = '') {
   if (!entries.length) {
@@ -1071,6 +1319,19 @@ async function handleInventoryAction(event) {
     finally { inventoryBusy.delete(key); renderLibrary(); renderTorrents(); renderSpark(); }
     return;
   }
+  if (action === 'mirror' || action === 'mirror-link') {
+    const second = secondNetwork(entry); if (!second) return;
+    if (action === 'mirror-link') { try { if (second.link && await api.copyText(second.link)) toast(second.label + ' link copied.'); } catch { toast('Could not copy. Try again.', 'error'); } return; }
+    const key = inventoryKey(entry); if (inventoryBusy.has(key)) return;
+    inventoryBusy.add(key); inventoryErrors.delete(key); renderLibrary(); renderTorrents();
+    try {
+      const result = await api.setItemMirror({ id: entry.id, enabled: !second.on });
+      if (!result.ok) throw new Error(result.error);
+      if (!result.data.cancelled) { applyState(result.data.state); toast(second.on ? `${second.label} sharing off for ${entry.name}.` : `Also sharing ${entry.name} on ${second.label}.`); }
+    } catch (error) { inventoryErrors.set(key, error.message || 'Could not change sharing on the second network.'); }
+    finally { inventoryBusy.delete(key); renderLibrary(); renderTorrents(); if (ui.tab === 'transfers') renderTransfers(); }
+    return;
+  }
   if (entry.source === 'ipfs' && ['sharing', 'kind', 'magnet'].includes(action)) {
     const key = inventoryKey(entry); if (inventoryBusy.has(key)) return; inventoryBusy.add(key);
     try {
@@ -1136,13 +1397,14 @@ function applySparkBrowse() {
 }
 function renderOwnedView(kind) {
   const models = kind === 'model', prefix = models ? 'library' : 'torrents';
-  const device = models ? ui.libraryDevice : ui.torrentsDevice;
+  // Resolve a possibly forgotten device before deriving the rows, so the
+  // filter and the visible entries cannot disagree for a render.
+  const device = deviceFilterOptions($('#' + prefix + '-device'), models ? ui.libraryDevice : ui.torrentsDevice);
+  if (models) ui.libraryDevice = device; else ui.torrentsDevice = device;
   const query = $('#' + prefix + '-query').value.trim().toLowerCase(), sort = $('#' + prefix + '-sort').value;
   const type = models ? '' : $('#torrents-type').value;
   const entries = downloadedInventory().filter(entry => contentKind(entry) === kind && matchesDevice(device, entry) && (!query || `${entry.name} ${entry.path}`.toLowerCase().includes(query)) && (!type || contentType(entry) === type));
   entries.sort((a, b) => (sort === 'size' ? b.size - a.size : sort === 'device' ? String(a.device === 'spark' ? remoteName(a.deviceId) : localDeviceLabel()).localeCompare(String(b.device === 'spark' ? remoteName(b.deviceId) : localDeviceLabel()), undefined, { numeric: true }) : sort === 'recent' ? (b.updatedAt || 0) - (a.updatedAt || 0) : 0) || String(a.name).localeCompare(String(b.name), undefined, { numeric: true }));
-  deviceFilterOptions($('#' + prefix + '-device'));
-  $('#' + prefix + '-device').value = device;
   $('#' + prefix + '-device option[value="local"]').textContent = localDeviceLabel();
   $('#' + prefix + '-summary').textContent = `${entries.length} ${models ? entries.length === 1 ? 'model' : 'models' : entries.length === 1 ? 'item' : 'items'}`;
   const message = $('#' + prefix + '-spark-message');
@@ -1254,31 +1516,32 @@ function bindLibraryView() {
 
 const hfGroupBusy = new Set();
 const hfClearBusy = new Set();
-async function controlHfGroup(group, action) {
-  if (hfGroupBusy.has(group.id)) return;
+async function controlHfGroup(group, action, batch = false) {
+  if (hfGroupBusy.has(group.id)) return { ok: true, skipped: true };
   const files = group.files.filter(file => action === 'pause' ? ['active', 'queued'].includes(file.status)
     : action === 'cancel' ? ['active', 'queued', 'paused', 'error'].includes(file.status)
     : ['paused', 'error'].includes(file.status));
-  if (!files.length) return;
+  if (!files.length) return { ok: true, skipped: true };
   if (group.device === 'spark' && !deviceOnline(group.deviceId)) {
     toast('Reconnect to this device before changing its transfers.', 'warn'); return { ok: false };
   }
-  hfGroupBusy.add(group.id); renderTransfers();
+  hfGroupBusy.add(group.id); if (!batch) renderTransfers();
   try {
     if (action === 'resume') {
       const result = await api.hfResumeGroup({ ids: files.map(file => file.id), device: group.device,
         deviceId: group.device === 'spark' ? group.deviceId || selectedDeviceId() : undefined });
       if (result.ok && result.data?.cancelled) return result;
       if (!result.ok) toast(result.error || 'Could not resume this model.', 'error');
-      if (group.device === 'spark') await refreshSpark(true); else await refresh();
+      if (!batch) { if (group.device === 'spark') await refreshSpark(true); else await refresh(); }
       return result;
     }
     for (const file of files) {
-      const result = await controlTransfer(file, 'hf', action);
+      const result = await controlTransfer(file, 'hf', action, undefined, batch);
       if (result?.data?.cancelled || result?.ok === false) return result;
     }
+    return { ok: true };
   } catch (error) { toast(error.message || 'Could not change this model.', 'error'); return { ok: false }; }
-  finally { hfGroupBusy.delete(group.id); renderTransfers(); }
+  finally { hfGroupBusy.delete(group.id); if (!batch) renderTransfers(); }
 }
 function hfFileControls(file, disabled) {
   return `${['active', 'queued'].includes(file.status) ? `<button class="btn sm" data-hf-pause ${disabled}>Pause</button>${file.device === 'local' ? `<button class="btn sm" data-cancel ${disabled}>Cancel</button>` : ''}` : ''}
@@ -1447,6 +1710,10 @@ async function shareHfFile(id) {
 function renderCatalog() {
   const rows = state.catalog ?? [];
   const tb = $('#grid-catalog tbody');
+  // Polling can replace the catalog while a user is tabbing through it.
+  // Preserve keyboard focus (and the row/control it belonged to) across the
+  // rebuild, just like the transfer and inventory renderers do.
+  const focusState = captureFocusState(tb);
   tb.innerHTML = rows.map((m) => `
     <tr data-id="${esc(m.id)}" class="${ui.selId === m.id ? 'selrow' : ''}">
       <td><span class="nm">${esc(m.name)}</span>${m.seeding ? ' <span class="chip mine">sharing</span>' : ''}</td>
@@ -1473,15 +1740,76 @@ function renderCatalog() {
     const m = findModel(b.dataset.edit);
     if (m) openCatalogEntryDialog(m);
   }));
-  tb.querySelectorAll('tr').forEach((tr) => tr.addEventListener('click', () => {
+  const openRow = tr => {
     ui.selId = tr.dataset.id;
     $$('#grid-catalog tbody tr').forEach((o) => o.classList.toggle('selrow', o === tr));
     renderDrawer();
-  }));
+  };
+  tb.querySelectorAll('tr').forEach((tr) => {
+    tr.tabIndex = 0;
+    tr.setAttribute('role', 'row');
+    tr.setAttribute('aria-selected', String(tr.classList.contains('selrow')));
+    tr.addEventListener('click', () => openRow(tr));
+    tr.addEventListener('keydown', event => {
+      if (event.shiftKey && event.key === 'F10') {
+        event.preventDefault();
+        const entry = findModel(tr.dataset.id);
+        if (!entry) return;
+        const rect = tr.getBoundingClientRect();
+        openCtxMenu(rect.left + Math.min(80, rect.width / 2), rect.bottom, entry);
+        return;
+      }
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      // Let a focused checkbox/button activate itself natively. Handling the
+      // bubbled key on the row would also open the drawer and suppress toggles.
+      if (event.target !== event.currentTarget) return;
+      event.preventDefault();
+      openRow(tr);
+    });
+  });
   libraryTools?.decorate();
+  restoreFocusState(tb, focusState);
+}
+
+let generatedLabelId = 0;
+function labelControl(label) {
+  const inside = label.querySelector('input, select, textarea');
+  if (inside) return inside;
+  const sibling = label.nextElementSibling;
+  if (sibling?.matches('input, select, textarea')) return sibling;
+  if (sibling?.matches('.setting, .field')) return sibling.querySelector('input, select, textarea');
+  const group = label.parentElement?.closest('.setting, .field');
+  return group?.querySelector('input, select, textarea') || null;
+}
+function associateFieldLabels(root = document) {
+  for (const label of root.querySelectorAll('label:not([for])')) {
+    const control = labelControl(label);
+    if (!control || control.getAttribute('aria-label') || control.getAttribute('aria-labelledby')) continue;
+    if (!control.id) control.id = `field-${++generatedLabelId}`;
+    label.htmlFor = control.id;
+  }
+}
+function associateTableHeaderScope(root = document) {
+  for (const th of root.querySelectorAll('table.grid th:not([scope])')) th.setAttribute('scope', 'col');
+}
+function associateViewLabels(root = document) {
+  for (const section of root.querySelectorAll('section.view:not([aria-label]):not([aria-labelledby])')) {
+    const heading = section.querySelector('h1, h2, h3');
+    if (!heading) continue;
+    if (!heading.id) heading.id = `view-heading-${++generatedLabelId}`;
+    section.setAttribute('aria-labelledby', heading.id);
+  }
 }
 
 function bindCatalogView() {
+  $('#grid-catalog tbody').addEventListener('contextmenu', event => {
+    const tr = event.target.closest('tr[data-id]');
+    if (!tr) return;
+    const entry = findModel(tr.dataset.id);
+    if (!entry) return;
+    event.preventDefault();
+    openCtxMenu(event.clientX, event.clientY, entry);
+  });
   $('#btn-newentry').addEventListener('click', () => openCatalogEntryDialog(null));
   $('#btn-import').addEventListener('click', () => {
     openModal({
@@ -1551,7 +1879,17 @@ function openCatalogEntryDialog(prefill) {
 /* =============================== SETTINGS ================================ */
 
 const DAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
-let settingsSection = 'connection';
+const SETTINGS_SECTIONS = new Set(['connection', 'network', 'bandwidth', 'queue', 'folders', 'archive', 'hftoken', 'publisher', 'hub', 'interface', 'updates', 'privacy', 'about']);
+const storedSettingsSection = store.get('settingsSection', 'connection');
+let settingsSection = SETTINGS_SECTIONS.has(storedSettingsSection) ? storedSettingsSection : 'connection';
+
+function showSettingsSection(section) {
+  if (settingsSection === 'publisher' && section !== 'publisher') concealPublisher();
+  settingsSection = SETTINGS_SECTIONS.has(section) ? section : 'connection';
+  $$('#settings-nav .snav').forEach(button => button.classList.toggle('on', button.dataset.sec === settingsSection));
+  $$('.ssec').forEach(panel => { panel.hidden = panel.id !== 'sec-' + settingsSection; });
+  if (settingsSection === 'hub') renderHubProfile();
+}
 
 function renderConfirmations() {
   const count = state.confirmations?.remembered || 0;
@@ -1574,6 +1912,8 @@ function renderUpdates() {
 }
 
 function renderSettings() {
+  showSettingsSection(settingsSection);
+  associateFieldLabels(document.querySelector('.settings-wrap'));
   renderUpdates();
   const st = state.settings ?? {};
   const num = (id, v) => { const el = $(id); if (el) el.value = v ?? 0; };
@@ -1605,6 +1945,9 @@ function renderSettings() {
   num('#set-ratio', st.seedRatioStop);
   num('#set-seedmin', st.seedMinutesStop);
   chk('#set-seed', st.seedOnComplete);
+  chk('#set-both', st.seedBothNetworks);
+  chk('#set-ms-listen', st.modelShareListen);
+  chk('#set-ms-announce', st.modelShareAnnounce);
 
   // folders
   const dir = $('#set-dir'); if (dir) dir.value = st.downloadDir ?? '';
@@ -1621,6 +1964,9 @@ function renderSettings() {
   renderConfirmations();
   chk('#set-login', st.openAtLogin);
   const appdir = $('#set-appdir'); if (appdir) appdir.value = state.appDir ?? '';
+  chk('#set-modelark', st.modelarkEnabled);
+  const maSock = $('#set-modelark-sock');
+  if (maSock && document.activeElement !== maSock) maSock.value = st.modelarkSocket ?? '';
 
   if (typeof renderPublisherSettings === 'function') renderPublisherSettings();
 
@@ -1700,11 +2046,8 @@ function bindSettingsView() {
   api.onUpdates(value => { state.updates = value; renderUpdates(); });
   // section nav
   $$('#settings-nav .snav').forEach((b) => b.addEventListener('click', () => {
-    if (settingsSection === 'publisher' && b.dataset.sec !== 'publisher') concealPublisher();
-    settingsSection = b.dataset.sec;
-    $$('#settings-nav .snav').forEach((o) => o.classList.toggle('on', o === b));
-    $$('.ssec').forEach((sec) => { sec.hidden = sec.id !== 'sec-' + settingsSection; });
-    if (settingsSection === 'hub') renderHubProfile();
+    showSettingsSection(b.dataset.sec);
+    store.set('settingsSection', settingsSection);
   }));
 
   const n = (v) => Math.max(0, Number(v) || 0);
@@ -1737,6 +2080,23 @@ function bindSettingsView() {
   bindSettingInput('#set-maxdl', 'maxActiveDownloads', { transform: n });
   bindSettingInput('#set-ratio', 'seedRatioStop', { transform: (v) => Math.max(0, Number(v) || 0) });
   bindSettingInput('#set-seedmin', 'seedMinutesStop', { transform: n });
+  for (const [selector, key, on, off] of [
+    ['#set-ms-listen', 'modelShareListen', 'Models announced on AEON Model Share will appear when you search Transfers.', 'Left the AEON Model Share announcement topic.'],
+    ['#set-ms-announce', 'modelShareAnnounce', 'Collections you share over IPFS will be announced on AEON Model Share.', 'Stopped announcing on AEON Model Share.']]) {
+    $(selector).addEventListener('change', async (e) => {
+      // Turning either on is reviewed natively; a cancelled or refused change leaves it as it was.
+      if (await saveSettings({ [key]: e.target.checked })) toast(e.target.checked ? on : off);
+      e.target.checked = state.settings[key] === true;
+      renderTransfers();
+    });
+  }
+  $('#set-both').addEventListener('change', async (e) => {
+    // Turning this on is reviewed natively; a cancelled review leaves it off.
+    if (await saveSettings({ seedBothNetworks: e.target.checked })) {
+      toast(e.target.checked ? 'Shared collections will be offered on both BitTorrent and IPFS.' : 'New shares stay on their own network. Collections already on both are unchanged.');
+    }
+    e.target.checked = state.settings.seedBothNetworks === true;
+  });
   $('#set-seed').addEventListener('change', async (e) => {
     if (await saveSettings({ seedOnComplete: e.target.checked })) {
       toast(e.target.checked
@@ -1805,6 +2165,331 @@ function bindSettingsView() {
     }
   });
   $('#btn-openappdir').addEventListener('click', () => api.reveal(state.appDir ?? '.'));
+  $('#set-modelark')?.addEventListener('change', async (e) => {
+    if (await saveSettings({ modelarkEnabled: e.target.checked })) {
+      toast(e.target.checked ? 'Local ModelArk archive enabled.' : 'Local ModelArk archive off.');
+      const status = $('#modelark-status');
+      if (status) status.textContent = e.target.checked ? 'Archive on. Probe to confirm ModelArk is listening.' : 'Archive is off.';
+    }
+  });
+  bindSettingInput('#set-modelark-sock', 'modelarkSocket');
+  let modelarkHolds = [];
+  let modelarkSelectedHoldId = null;
+  let modelarkSelected = null;
+  let modelarkActiveJobId = null;
+  let modelarkActiveArtifact = '';
+  let modelarkPrepareBusy = false;
+  let modelarkShareBusy = false;
+  let modelarkPollError = false;
+  const setModelarkButtons = () => {
+    const prep = $('#btn-modelark-prepare');
+    const retry = $('#btn-modelark-retry');
+    const cancel = $('#btn-modelark-cancel');
+    const share = $('#btn-modelark-share');
+    const release = $('#btn-modelark-release');
+    if (prep) prep.disabled = !modelarkSelected || modelarkPrepareBusy || Boolean(modelarkActiveJobId);
+    if (retry) {
+      retry.hidden = !(modelarkPollError && modelarkActiveJobId);
+      retry.disabled = modelarkPrepareBusy || !modelarkActiveJobId;
+    }
+    if (cancel) cancel.disabled = !modelarkActiveJobId;
+    if (share) share.disabled = !modelarkSelectedHoldId || modelarkShareBusy;
+    if (release) release.disabled = !modelarkSelectedHoldId || modelarkShareBusy;
+  };
+  const renderModelarkHolds = () => {
+    const box = $('#modelark-holds');
+    if (!box) return;
+    if (!modelarkHolds.length) {
+      box.hidden = true;
+      box.textContent = '';
+      modelarkSelectedHoldId = null;
+      setModelarkButtons();
+      return;
+    }
+    if (!modelarkHolds.some(h => h.id === modelarkSelectedHoldId)) {
+      modelarkSelectedHoldId = modelarkHolds[modelarkHolds.length - 1].id;
+    }
+    box.hidden = false;
+    box.innerHTML = '<b>Prepared holds:</b><br>' + modelarkHolds.map(h => {
+      const checked = h.id === modelarkSelectedHoldId ? ' checked' : '';
+      return `<label class="check"><input type="radio" name="ma-hold" value="${esc(h.id)}"${checked}> ${esc(h.artifactId || h.id)} (${esc(String(h.fileCount || 0))} files)</label>`;
+    }).join('');
+    box.querySelectorAll('input').forEach(input => input.addEventListener('change', () => {
+      modelarkSelectedHoldId = input.value;
+      setModelarkButtons();
+    }));
+    setModelarkButtons();
+  };
+  const refreshModelarkHolds = async () => {
+    const r = await api.modelarkHolds();
+    if (r.ok && Array.isArray(r.data)) {
+      modelarkHolds = r.data;
+      renderModelarkHolds();
+    }
+  };
+  $('#btn-modelark-probe')?.addEventListener('click', async () => {
+    const r = await api.modelarkProbe();
+    const status = $('#modelark-status');
+    if (!r.ok) { if (status) status.textContent = r.error; toast(r.error, 'error'); return; }
+    if (status) status.textContent = `Archive ready · ${(r.data?.purpose || []).join(', ') || 'verified-export'}`;
+    toast('ModelArk is listening.');
+    await refreshModelarkHolds();
+  });
+  $('#btn-modelark-search')?.addEventListener('click', async () => {
+    const r = await api.modelarkArtifacts({ q: $('#modelark-q')?.value || '' });
+    const box = $('#modelark-list');
+    if (!r.ok) { toast(r.error, 'error'); return; }
+    const rows = r.data?.artifacts || [];
+    modelarkSelected = null;
+    setModelarkButtons();
+    if (!rows.length) { box.textContent = 'No archived holdings matched.'; return; }
+    box.innerHTML = rows.map(item =>
+      `<label class="check"><input type="radio" name="ma-art" value="${esc(item.id)}"> ${esc(item.id)} · ${esc(item.availability || '')}${item.awaitingDrive ? ` (${esc(item.awaitingDrive)})` : ''}</label>`
+    ).join('');
+    box.querySelectorAll('input').forEach(input => input.addEventListener('change', () => {
+      modelarkSelected = input.value;
+      setModelarkButtons();
+    }));
+    await refreshModelarkHolds();
+  });
+  const updateModelarkProgress = (snap) => {
+    const progEl = $('#modelark-progress');
+    if (!progEl) return;
+    if (!snap || !['queued', 'preparing'].includes(snap.status)) {
+      progEl.hidden = true;
+      return;
+    }
+    progEl.hidden = false;
+    const totalBytes = finiteNumber(snap.totalBytes, 0);
+    const completedBytes = finiteNumber(snap.completedBytes, 0);
+    const totalFiles = finiteNumber(snap.totalFiles, 0);
+    const completedFiles = finiteNumber(snap.completedFiles, 0);
+    if (totalBytes > 0) {
+      progEl.max = totalBytes;
+      progEl.value = Math.min(totalBytes, Math.max(0, completedBytes));
+    } else if (totalFiles > 0) {
+      progEl.max = totalFiles;
+      progEl.value = Math.min(totalFiles, Math.max(0, completedFiles));
+    } else {
+      progEl.removeAttribute('value');
+    }
+  };
+  const finalizeModelarkSnap = async (snap, targetArtifact) => {
+    const jobEl = $('#modelark-job');
+    updateModelarkProgress(null);
+    modelarkActiveJobId = null;
+    modelarkActiveArtifact = '';
+    modelarkPollError = false;
+    if (snap.status === 'needs-media') {
+      if (jobEl) jobEl.textContent = `Needs media · insert ${snap.awaitingDrive}`;
+      toast(`Attach ${snap.awaitingDrive} and prepare again.`, 'error');
+      return;
+    }
+    if (snap.status === 'cancelled') {
+      if (jobEl) jobEl.textContent = 'Prepare cancelled.';
+      toast('Prepare cancelled.');
+      return;
+    }
+    if (snap.status !== 'done' || !snap.envelope?.hold?.id) {
+      if (jobEl) jobEl.textContent = snap.error || 'Prepare did not finish.';
+      toast(snap.error || 'Prepare did not finish.', 'error');
+      return;
+    }
+    const label = snap.envelope.artifactId || targetArtifact;
+    modelarkSelectedHoldId = snap.envelope.hold.id;
+    await refreshModelarkHolds();
+    if (jobEl) jobEl.textContent = `Hold ready · ${label} (${(snap.envelope.files || []).length} verified files)`;
+    toast('Files are ready. Sharing runs format-safety screening and still requires your confirm.');
+  };
+  const formatModelarkJobStatus = (snap, targetArtifact, rateBps = 0) => {
+    const label = snap.status === 'queued'
+      ? 'Queued'
+      : snap.status === 'preparing'
+        ? 'Preparing'
+        : `Prepare ${snap.status}`;
+    const parts = [label];
+    if (targetArtifact) parts.push(targetArtifact);
+    const totalFiles = finiteNumber(snap.totalFiles, 0);
+    const completedFiles = finiteNumber(snap.completedFiles, 0);
+    if (totalFiles > 0) parts.push(`${completedFiles}/${totalFiles} files`);
+    const totalBytes = finiteNumber(snap.totalBytes, 0);
+    const completedBytes = finiteNumber(snap.completedBytes, 0);
+    if (totalBytes > 0) {
+      const ratio = Math.min(1, Math.max(0, completedBytes / totalBytes));
+      parts.push(`${fmtBytes(completedBytes)} / ${fmtBytes(totalBytes)} (${fmtPct(ratio)})`);
+    } else if (completedBytes > 0) {
+      parts.push(fmtBytes(completedBytes));
+    }
+    if (rateBps > 0) {
+      parts.push(fmtSpeed(rateBps));
+      if (totalBytes > completedBytes) {
+        parts.push(`ETA ${fmtEta(((totalBytes - completedBytes) / rateBps) * 1000)}`);
+      }
+    }
+    if (snap.currentFile) parts.push(snap.currentFile);
+    if (snap.awaitingDrive) parts.push(`insert ${snap.awaitingDrive}`);
+    return parts.join(' · ');
+  };
+  const pollModelarkJob = async (jobId, targetArtifact) => {
+    const jobEl = $('#modelark-job');
+    modelarkPollError = false;
+    setModelarkButtons();
+    let snap = { id: jobId, status: 'preparing' };
+    const samples = [];
+    let startedAt = Date.now();
+    while (snap && ['queued', 'preparing'].includes(snap.status)) {
+      await new Promise(ok => setTimeout(ok, 400));
+      const next = await api.modelarkJob({ id: jobId });
+      if (!next.ok) {
+        modelarkPollError = true;
+        if (jobEl) jobEl.textContent = `Prepare status unknown (${next.error}). Job ${jobId} may still be running — Retry status or Cancel.`;
+        toast(next.error, 'error');
+        setModelarkButtons();
+        return;
+      }
+      snap = next.data;
+      const now = Date.now();
+      if (finiteNumber(snap.startedAt, 0) > 0) startedAt = snap.startedAt;
+      const doneBytes = Math.max(0, finiteNumber(snap.completedBytes, 0));
+      samples.push({ t: now, bytes: doneBytes });
+      while (samples.length > 2 && now - samples[0].t > 12000) samples.shift();
+      let rateBps = 0;
+      const windowMs = samples.length >= 2 ? now - samples[0].t : 0;
+      const windowBytes = samples.length >= 2 ? doneBytes - samples[0].bytes : 0;
+      if (windowMs >= 800 && windowBytes > 0) {
+        rateBps = (windowBytes * 1000) / windowMs;
+      } else if (doneBytes > 0 && now - startedAt >= 1000) {
+        rateBps = (doneBytes * 1000) / (now - startedAt);
+      }
+      updateModelarkProgress(snap);
+      if (jobEl) jobEl.textContent = formatModelarkJobStatus(snap, targetArtifact, rateBps);
+    }
+    await finalizeModelarkSnap(snap, targetArtifact);
+  };
+  $('#btn-modelark-prepare')?.addEventListener('click', async () => {
+    if (!modelarkSelected || modelarkPrepareBusy || modelarkActiveJobId) return;
+    const targetArtifact = modelarkSelected;
+    modelarkPrepareBusy = true;
+    modelarkPollError = false;
+    setModelarkButtons();
+    const jobEl = $('#modelark-job');
+    try {
+      const r = await api.modelarkPrepare({ id: targetArtifact });
+      if (!r.ok) { toast(r.error, 'error'); return; }
+      if (jobEl) jobEl.hidden = false;
+      const snap = r.data;
+      if (!['queued', 'preparing'].includes(snap.status)) {
+        await finalizeModelarkSnap(snap, targetArtifact);
+        return;
+      }
+      modelarkActiveJobId = snap?.id || null;
+      modelarkActiveArtifact = targetArtifact;
+      setModelarkButtons();
+      updateModelarkProgress(snap);
+      if (jobEl) jobEl.textContent = formatModelarkJobStatus(snap, targetArtifact);
+      if (modelarkActiveJobId) {
+        await pollModelarkJob(modelarkActiveJobId, targetArtifact);
+      }
+    } finally {
+      modelarkPrepareBusy = false;
+      setModelarkButtons();
+    }
+  });
+  $('#btn-modelark-retry')?.addEventListener('click', async () => {
+    if (!modelarkActiveJobId || modelarkPrepareBusy) return;
+    const jobId = modelarkActiveJobId;
+    const targetArtifact = modelarkActiveArtifact;
+    modelarkPrepareBusy = true;
+    setModelarkButtons();
+    try {
+      await pollModelarkJob(jobId, targetArtifact);
+    } finally {
+      modelarkPrepareBusy = false;
+      setModelarkButtons();
+    }
+  });
+  $('#btn-modelark-cancel')?.addEventListener('click', async () => {
+    if (!modelarkActiveJobId) return;
+    const jobId = modelarkActiveJobId;
+    const targetArtifact = modelarkActiveArtifact;
+    const r = await api.modelarkCancel({ id: jobId });
+    if (!r.ok) {
+      modelarkPollError = true;
+      toast(r.error, 'error');
+      setModelarkButtons();
+      return;
+    }
+    toast('Cancelling prepare…');
+    if (!modelarkPrepareBusy) {
+      modelarkPrepareBusy = true;
+      setModelarkButtons();
+      try { await pollModelarkJob(jobId, targetArtifact); }
+      finally {
+        modelarkPrepareBusy = false;
+        setModelarkButtons();
+      }
+    }
+  });
+  $('#btn-modelark-share')?.addEventListener('click', async () => {
+    if (!modelarkSelectedHoldId || modelarkShareBusy) return;
+    const holdId = modelarkSelectedHoldId;
+    const hold = modelarkHolds.find(h => h.id === holdId);
+    const label = hold?.artifactId || holdId;
+    const jobEl = $('#modelark-job');
+    const progEl = $('#modelark-progress');
+    modelarkShareBusy = true;
+    setModelarkButtons();
+    if (jobEl) {
+      jobEl.hidden = false;
+      jobEl.textContent = `Sharing ${label} — running format-safety check and hashing BitTorrent pieces… (large models can take a few minutes)`;
+    }
+    if (progEl) {
+      progEl.hidden = false;
+      progEl.removeAttribute('value');
+    }
+    toast('Hashing and starting to share…');
+    try {
+      const r = await api.modelarkShareHold({ id: holdId });
+      if (progEl) progEl.hidden = true;
+      if (!r.ok) {
+        if (jobEl) jobEl.textContent = r.error || 'Could not share prepared files.';
+        toast(r.error, 'error');
+        return;
+      }
+      if (r.data?.cancelled) {
+        if (jobEl) jobEl.textContent = `Hold ready · ${label}`;
+        return;
+      }
+      if (r.data?.state) applyState(r.data.state);
+      const t = r.data?.torrent;
+      if (jobEl) jobEl.textContent = `Now sharing ${t?.name || label}. Check My Models.`;
+      toast(`Now sharing ${t?.name || label}.`);
+      if (t?.magnetURI) {
+        openModal({
+          title: `Now sharing ${t.name}`,
+          sub: 'This box keeps handing this out to anyone with the link, and comes back up sharing after a restart.',
+          body: `<div class="field"><label>Magnet link</label><textarea readonly id="shareMagnet">${esc(t.magnetURI)}</textarea></div>`,
+          actions: [
+            { label: 'Copy link', kind: 'btn primary', onClick: () => copyLink(t.magnetURI) },
+            { label: 'Done', kind: 'btn', onClick: closeModal },
+          ],
+        });
+      }
+    } finally {
+      modelarkShareBusy = false;
+      setModelarkButtons();
+    }
+  });
+  $('#btn-modelark-release')?.addEventListener('click', async () => {
+    if (!modelarkSelectedHoldId) return;
+    const holdId = modelarkSelectedHoldId;
+    const r = await api.modelarkRelease({ id: holdId });
+    if (!r.ok) { toast(r.error, 'error'); return; }
+    await refreshModelarkHolds();
+    const jobEl = $('#modelark-job');
+    if (jobEl) jobEl.textContent = 'Hold released.';
+    toast('ModelArk hold released.');
+  });
   $('#btn-hftoken').addEventListener('click', async () => {
     const tok = $('#set-hftoken').value.trim();
     if (!tok) return toast('Paste a token first.', 'error');
@@ -2099,9 +2784,11 @@ async function hfDoSearch(more = false) {
     return hfSelect(reference.repo, reference.revision || 'main');
   }
   const request = ++hfUi.request;
+  const selectionAtStart = hfSelectionRequest;
   const q = more ? hfUi.query : $('#hf-q').value.trim();
   const options = more ? { ...hfUi.searchOptions, cursor: hfUi.cursor } : hfSearchOptions();
   hfUi.searching = true;
+  hfUi.searchError = '';
   $('#hf-go').textContent = 'Searching…';
   $('#hf-more').disabled = true;
   $('#hf-more').textContent = more ? 'Loading…' : 'Load more';
@@ -2114,7 +2801,9 @@ async function hfDoSearch(more = false) {
       hfUi.results = [...new Map([...(more ? hfUi.results : []), ...models].map(m => [m.id, m])).values()];
       hfUi.cursor = r.data.cursor || null;
       hfUi.query = q; hfUi.searchOptions = options; hfUi.searched = true;
-      if (!more) {
+      // If the user opened a model while this search was in flight, keep that
+      // detail instead of letting the response close it out from under them.
+      if (!more && hfSelectionRequest === selectionAtStart) {
         ++hfSelectionRequest;
         hfUi.sortKey = null;
         hfUi.selected = null;
@@ -2123,8 +2812,17 @@ async function hfDoSearch(more = false) {
         $('#grid-hf').closest('.gridwrap').scrollTop = 0;
       }
       renderHfResults();
-    } else toast(r.error, 'error');
-  } catch (error) { if (request === hfUi.request) toast(error.message, 'error');
+    } else {
+      hfUi.searchError = r.error || 'Search failed.';
+      hfUi.query = q; hfUi.searchOptions = options; hfUi.searched = true;
+      renderHfResults();
+    }
+  } catch (error) {
+    if (request === hfUi.request) {
+      hfUi.searchError = error.message || 'Search failed.';
+      hfUi.query = q; hfUi.searchOptions = options; hfUi.searched = true;
+      renderHfResults();
+    }
   } finally {
     if (request === hfUi.request) {
       hfUi.searching = false;
@@ -2143,7 +2841,9 @@ function renderHfResults() {
     if (hfUi.sortKey === 'lastModified') { x = Date.parse(x) || 0; y = Date.parse(y) || 0; }
     return hfUi.sortDir * (Number(x || 0) - Number(y || 0));
   });
-  $('#hf-count').textContent = `${rows.length} result${rows.length === 1 ? '' : 's'} loaded${hfUi.cursor ? ' · more available' : ''}`;
+  $('#hf-count').textContent = hfUi.searchError
+    ? `${rows.length} previous result${rows.length === 1 ? '' : 's'} for “${hfUi.query}” · ${hfUi.searchError}`
+    : `${rows.length} result${rows.length === 1 ? '' : 's'} loaded${hfUi.cursor ? ' · more available' : ''}`;
   $('#hf-pagination').hidden = !hfUi.cursor;
   $('#hf-sort-scope').textContent = hfUi.sortKey ? 'Column sort · loaded results only' : 'Sorted across the Hub';
   $$('#grid-hf th[data-k]').forEach(th => {
@@ -2175,10 +2875,13 @@ function renderHfResults() {
   const emptyHf = $('#empty-hf');
   emptyHf.hidden = rows.length > 0;
   if (!rows.length) {
-    emptyHf.innerHTML = hfUi.searched
-      ? `<h3>No matching models</h3><p>Try a shorter query or clear some filters.</p>`
-      : HF_EMPTY_DEFAULT;
+    emptyHf.innerHTML = hfUi.searchError
+      ? `<h3>Search failed</h3><p>${esc(hfUi.searchError)}</p><button class="btn primary" data-search-retry>Try again</button>`
+      : hfUi.searched
+        ? `<h3>No matching models</h3><p>Try a shorter query or clear some filters.</p>`
+        : HF_EMPTY_DEFAULT;
   }
+  emptyHf.querySelector('[data-search-retry]')?.addEventListener('click', () => hfDoSearch());
   tb.querySelectorAll('tr').forEach((tr) => {
     tr.addEventListener('click', () => hfSelect(tr.dataset.id));
     tr.addEventListener('keydown', e => {
@@ -2362,6 +3065,7 @@ async function showCardImage(slot, image) {
   img.src = objectUrl;
   slot.textContent = '';
   slot.classList.add('loaded');
+  slot.setAttribute('role', 'img');
   slot.append(img);
 }
 
@@ -2395,6 +3099,10 @@ function wireCardImages(host, images) {
     button.textContent = `Load image from ${hostname}`;
     button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); showCardImage(slot, image); }, { once: true });
     slot.classList.add('external');
+    // role="img" flattens descendants for assistive technology, which would
+    // hide this explicit load button. Switch to a group while it is present;
+    // showCardImage restores role="img" once only the image remains.
+    slot.setAttribute('role', 'group');
     slot.textContent = image.alt ? `${image.alt} ` : '';
     slot.append(button);
   }
@@ -2868,14 +3576,21 @@ async function pfDoSearch(overrideQuery) {
   closeHfDetail();
 
   if (!q) {
+    // Invalidate any in-flight request and restore its busy state here; the
+    // stale request's finally block will not run for this newer sequence.
     hfUi.pfQuery = '';
     hfUi.pfResults = [];
     hfUi.pfSearched = false;
+    hfUi.pfSearchError = '';
+    hfUi.pfSearching = false;
+    $('#hf-go').disabled = false;
+    $('#hf-go').textContent = 'Search';
     renderPfResults();
     return;
   }
 
   hfUi.pfSearching = true;
+  hfUi.pfSearchError = '';
   $('#hf-go').textContent = 'Searching…';
   try {
     const r = await api.pirateFaceSearch(q, { limit: 60 });
@@ -2888,11 +3603,15 @@ async function pfDoSearch(overrideQuery) {
       $('#grid-hf').closest('.gridwrap').scrollTop = 0;
       renderPfResults();
     } else {
-      toast(r.error || 'Pirate Face search failed.', 'error');
+      hfUi.pfSearchError = r.error || 'Pirate Face search failed.';
+      hfUi.pfQuery = q; hfUi.pfSearched = true;
+      renderPfResults();
     }
   } catch (error) {
     if (seq === hfUi.pfSearchSeq && hfUi.provider === 'pirateface') {
-      toast(error.message || 'Pirate Face search failed.', 'error');
+      hfUi.pfSearchError = error.message || 'Pirate Face search failed.';
+      hfUi.pfQuery = q; hfUi.pfSearched = true;
+      renderPfResults();
     }
   } finally {
     if (seq === hfUi.pfSearchSeq && hfUi.provider === 'pirateface') {
@@ -2912,9 +3631,11 @@ function renderPfResults() {
 
   const note = $('#pf-provenance-note');
   if (note) {
-    note.textContent = hfUi.pfSearched
-      ? `${hfUi.pfResults.length} torrent${hfUi.pfResults.length === 1 ? '' : 's'} for "${hfUi.pfQuery}" · pirateface.co (index-reported seeders)`
-      : 'External index · pirateface.co · Peer discovery uses local DHT & trackers';
+    note.textContent = hfUi.pfSearchError
+      ? `Search failed for "${hfUi.pfQuery}" · ${hfUi.pfSearchError}`
+      : hfUi.pfSearched
+        ? `${hfUi.pfResults.length} torrent${hfUi.pfResults.length === 1 ? '' : 's'} for "${hfUi.pfQuery}" · pirateface.co (index-reported seeders)`
+        : 'External index · pirateface.co · Peer discovery uses local DHT & trackers';
   }
 
   $$('#grid-hf thead th[data-k]').forEach(th => {
@@ -2925,10 +3646,13 @@ function renderPfResults() {
 
   if (!hfUi.pfResults.length) {
     tb.innerHTML = '';
-    empty.innerHTML = hfUi.pfSearched
-      ? '<h3>No Pirate Face torrents matched</h3><p>Try another model family, or switch to HuggingFace above to browse all upstream repositories.</p>'
-      : PF_EMPTY_DEFAULT;
+    empty.innerHTML = hfUi.pfSearchError
+      ? `<h3>Search failed</h3><p>${esc(hfUi.pfSearchError)}</p><button class="btn primary" data-search-retry>Try again</button>`
+      : hfUi.pfSearched
+        ? '<h3>No Pirate Face torrents matched</h3><p>Try another model family, or switch to HuggingFace above to browse all upstream repositories.</p>'
+        : PF_EMPTY_DEFAULT;
     empty.hidden = false;
+    empty.querySelector('[data-search-retry]')?.addEventListener('click', () => pfDoSearch());
     return;
   }
   empty.hidden = true;
@@ -3405,7 +4129,7 @@ function renderDeviceCards() {
     telemetryError: cache.error, busy: cache.busy, modelBusy: devicesUi.modelBusy,
     rows: devicesUi.history.get(selected.id), summary, storage, picture: devicePicture(hardware, selected.artwork),
     cpu: deviceCpu(hardware), gpu: deviceGpu(hardware), downloadDir: isLocal ? state.settings.downloadDir : selected.defaultDir || selected.status?.downloadDir || '', localLabel: localDeviceLabel(),
-    inventory: isLocal ? state.inventory || [] : selected.status?.inventory || [],
+    inventory: isLocal ? downloadedInventory().filter(entry => entry.device === 'local') : selected.status?.inventory || [],
     width: $('#device-details .dashboard-traffic')?.clientWidth - 40 || Math.max(280, $('#device-details').clientWidth * .6 - 40) });
   const aeon = deviceAeonTools(selected);
   const panel = $('#aeon-device-panel');
@@ -4010,6 +4734,9 @@ function bindNav() {
     n.addEventListener('click', () => goTab(n.dataset.tab));
     n.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goTab(n.dataset.tab); } });
   });
+  associateFieldLabels();
+  associateTableHeaderScope();
+  associateViewLabels();
   bindHubView();
   bindHubSettings();
 }
@@ -4042,6 +4769,7 @@ function goTab(tab) {
   if (tab === 'hf') renderHfTokenState();
   if (tab === 'spark') { renderSpark(); if (state.settings.sparkHost) refreshSpark(); }
   if (tab === 'settings') renderSettings();
+  if (tab === 'discover') void frostnetHome?.load();
 }
 
 const isDownloadSource = value => isIpfsInput(value) || /^magnet:/i.test(value) || /^[a-fA-F0-9]{40}$/.test(value) || /^[a-z2-7]{32}$/i.test(value);
@@ -4086,13 +4814,6 @@ function bindGlobalKeys() {
       if (!$('#drawer').hidden) return closeDrawer();
       if (document.activeElement === $('#omni') && ui.transferQuery) { e.preventDefault(); clearDownloadSearch(); return; }
       if (ui.tab === 'hf' && !$('#hf-detail').hidden) return closeHfDetail();
-      return;
-    }
-    if (!$('#modal').hidden && e.key === 'Tab') {
-      const focusable = [...$('#modal').querySelectorAll('button:not(:disabled), input, textarea, select')];
-      const first = focusable[0], last = focusable.at(-1);
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last?.focus(); }
-      if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus(); }
       return;
     }
     if (inField || !$('#modal').hidden) return;
@@ -4324,6 +5045,8 @@ function openModal({ title, sub, body = '', actions = [], onMount, onDismiss }) 
   closeModal();
   modalFocus = document.activeElement;
   modalDismiss = onDismiss || null;
+  const appShell = $('.app');
+  if (appShell) appShell.inert = true;
   const scrim = $('#modal');
   $('#modal-body').innerHTML = `
     <h3 id="modal-title">${esc(title)}</h3>
@@ -4348,7 +5071,11 @@ function openModal({ title, sub, body = '', actions = [], onMount, onDismiss }) 
   scrim.hidden = false;
   scrim.onclick = (e) => { if (e.target === scrim) closeModal(); };
   onMount?.();
-  if (!scrim.contains(document.activeElement)) scrim.querySelector('input, textarea, button')?.focus();
+  associateFieldLabels(scrim);
+  if (!scrim.contains(document.activeElement)) {
+    const focusables = focusableWithin(scrim);
+    (focusables[0] || scrim.querySelector('input, textarea, button'))?.focus();
+  }
 }
 
 /** Promise-based yes/no dialog. Resolves true on the primary button. */
@@ -4381,12 +5108,32 @@ function closeModal() {
   const dismissed = modalDismiss;
   modalDismiss = null;
   dismissed?.();
-  modalFocus?.focus?.();
+  const restore = modalFocus;
   modalFocus = null;
   $('#modal').hidden = true;
   $('#modal-body').innerHTML = '';
+  const appShell = $('.app');
+  if (appShell) appShell.inert = false;
+  // The shell has to be interactive again before focus can be restored. A
+  // background poll may have replaced the opener while the modal was open, so
+  // only restore focus to a node that is still attached to the document.
+  if (restore?.isConnected) restore.focus({ preventScroll: true });
   setTimeout(showNextDrop, 0);
 }
+
+// The dialog is aria-modal, so keyboard focus must stay inside it even though
+// the scrim is not the document root.
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Tab') return;
+  const scrim = $('#modal');
+  if (!scrim || scrim.hidden) return;
+  const items = focusableWithin(scrim);
+  if (!items.length) return;
+  const first = items[0], last = items[items.length - 1];
+  if (!scrim.contains(document.activeElement)) { event.preventDefault(); first.focus(); return; }
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+});
 
 function toast(message, level = 'ok') {
   const wrap = $('#toasts');
@@ -4399,11 +5146,35 @@ function toast(message, level = 'ok') {
   }
   wrap.appendChild(el);
   while (wrap.children.length > 4) wrap.firstChild.remove();
-  setTimeout(() => {
+  let timer = null;
+  const dismiss = () => {
+    if (!el.isConnected) return;
     el.style.opacity = '0';
     el.style.transition = 'opacity 200ms';
     setTimeout(() => el.remove(), 220);
-  }, 4200);
+  };
+  const schedule = (ms) => { clearTimeout(timer); timer = setTimeout(dismiss, ms); };
+  // Errors may carry the only explanation of a failed action, so give them
+  // a little longer and a visible close button. Success toasts get out of
+  // the way sooner.
+  if (level === 'error') {
+    const close = document.createElement('button');
+    close.className = 'hf-link toast-close';
+    close.type = 'button';
+    close.setAttribute('aria-label', 'Dismiss notification');
+    close.textContent = '✕';
+    close.addEventListener('click', dismiss);
+    el.append(' ', close);
+  }
+  // Even an error should not cover the page forever. Keep it long enough to
+  // read and act on, then let it go; hover/focus pauses the timer.
+  schedule(level === 'error' ? 15000 : 4200);
+  // Hover/focus should give the user time to read or use the notification,
+  // not leave a toast stuck forever when the pointer then moves elsewhere.
+  el.addEventListener('mouseenter', () => schedule(level === 'error' ? 15000 : 4200));
+  el.addEventListener('mouseleave', () => schedule(level === 'error' ? 15000 : 1800));
+  el.addEventListener('focusin', () => schedule(level === 'error' ? 15000 : 4200));
+  el.addEventListener('focusout', () => schedule(level === 'error' ? 15000 : 1800));
 }
 
 async function copyLink(value) {
@@ -4455,7 +5226,7 @@ function renderHubTier() {
   // Free uses Search (Hugging Face); offline is a bundle SEED, not browsing.
   // Update nudges surface only in Settings (paid tiers); the placeholder stays clean.
   const updatesNote = $('#hub-updates-note-settings'); if (updatesNote && hubState.updateNudges != null) updatesNote.textContent = hubState.updateNudges ? `${hubState.updateNudges} update(s) available — see Transfers.` : '';
-  const ent = $('#hub-entitlement-note'); if (ent) ent.textContent = `Tier: ${hubState.tier} · ${hubState.tier === 'free' ? 'Free — Search (Hugging Face); FrostNet community home coming soon' : hubState.tier === 'offline' ? 'Offline — bundle seed recorded; offline browsing arrives with FrostNet' : hubState.tier === 'plus' ? 'Plus — live updates' : hubState.tier === 'pro' ? 'Pro — live updates and assist' : 'Unrecognized tier — treated as Free'}`;
+  const ent = $('#hub-entitlement-note'); if (ent) ent.textContent = `Tier: ${hubState.tier} · ${hubState.tier === 'free' ? 'Free — Search (Hugging Face) and the FrostNet community home' : hubState.tier === 'offline' ? 'Offline — bundle seed recorded; offline browsing arrives with FrostNet' : hubState.tier === 'plus' ? 'Plus — live updates' : hubState.tier === 'pro' ? 'Pro — live updates and assist' : 'Unrecognized tier — treated as Free'}`;
   const followsEl = $('#hub-follows'); if (followsEl) followsEl.innerHTML = hubState.follows.length ? hubState.follows.map(k => `<span class="hub-badge">${esc(k.slice(0, 12))}…</span>`).join('') + ` <button class="hf-link" id="hub-clear-follows">Clear all</button>` : '<span class="hf-help">No follows</span>';
   // textContent below — no esc() needed (digests are hex64 anyway).
   const bundleText = hubState.bundleDigest ? `Bundle seed recorded: ${hubState.bundleDigest.slice(0, 16)}… — offline browsing arrives with FrostNet.` : 'No bundle imported. A bundle is a signed catalog seed for NAS/air-gap machines — importing it stores the seed reference; offline browsing arrives with FrostNet.';
@@ -4463,9 +5234,7 @@ function renderHubTier() {
   const bundleNoteSettings = $('#hub-bundle-note-settings'); if (bundleNoteSettings) bundleNoteSettings.textContent = bundleText;
 }
 function bindHubView() {
-  // FrostNet is a coming-soon placeholder (P0): no search UI and no hubSearch
-  // call from this view. The community home arrives with the sharing backend.
-  $('#hub-coming-search')?.addEventListener('click', () => goTab('hf'));
+  // FrostNet's home controller owns the Refresh and Open Search buttons.
   $('#hub-bundle-import')?.addEventListener('click', () => {
     openModal({ title: 'Import bundle seed', sub: 'Record a signed bundle digest (hex64). This stores the seed reference only — offline browsing arrives with FrostNet.',
       body: '<div class="field"><label for="hub-bundle-digest">Bundle digest</label><input id="hub-bundle-digest" placeholder="64 hex characters" spellcheck="false" /></div>',

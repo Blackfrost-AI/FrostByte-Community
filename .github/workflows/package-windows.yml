@@ -24,8 +24,8 @@ concurrency:
 jobs:
   package:
     if: github.event.repository.private == true
-    # FrostByte ships a single edition (Founders Edition retired; private
-    # retirement handoff). Produces private Actions artifacts.
+    # FrostByte ships a single edition (Founders Edition retired — see
+    # docs/FOUNDERS-EDITION-RETIRED.md). Produces private Actions artifacts.
     runs-on: windows-2025
     timeout-minutes: 40
     env:
@@ -36,11 +36,17 @@ jobs:
       # electron-builder 26.15.x's bundled NSIS decoder cannot decode BCJ2.
       ELECTRON_BUILDER_7Z_FILTER: BCJ
     steps:
-      - name: Check out frozen source
+      - name: Check out immutable release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_commit }}
           persist-credentials: false
+      # The website is versioned in a separate PRIVATE repository and is
+      # git-ignored here. The workflow GITHUB_TOKEN cannot clone it, so the
+      # release identity checks run hermetically over the app's own release
+      # surfaces and explicitly skip the cross-repository assertions when
+      # site/ is absent. Developer checkouts that have the site still verify
+      # the full site release manifest.
       - name: Verify frozen source identity
         shell: bash
         env:
@@ -61,6 +67,9 @@ jobs:
         run: npm install --global npm@11.17.0 --ignore-scripts --no-audit --no-fund
       - name: Install native Windows dependencies
         run: npm ci --no-audit --no-fund
+      # Electron 44+ no longer runs its binary bootstrap from a lifecycle script.
+      - name: Bootstrap Electron runtime
+        run: npm run build:electron
       - name: Enforce production dependency advisory policy
         run: npm run audit:production
       - name: Verify Windows runtime paths and arguments

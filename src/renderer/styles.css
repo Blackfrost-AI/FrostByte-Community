@@ -464,6 +464,9 @@ table.grid tbody tr{animation:rowin 120ms ease-out both}
 .bar > i{display:block;height:100%;background:var(--lime);border-radius:2px;transition:width 240ms ease-out}
 .bar.paused > i{background:var(--text-faint)}
 .tor-meta{display:flex;align-items:center;gap:12px;font-size:10.5px;color:var(--text-faint);flex-wrap:nowrap;overflow:hidden;white-space:nowrap}
+/* Card mode lets diagnostics reflow instead of clipping at narrow widths.
+   Sheet mode keeps the deliberate one-line row. */
+html:not([data-listview="sheet"]) .tor-meta{flex-wrap:wrap;overflow:visible;white-space:normal;row-gap:4px}
 .tor-meta .sep{opacity:.4}
 .tor-acts{display:flex;gap:6px;margin-left:8px;flex:none}
 .tor-files{margin-top:9px;border-top:1px solid var(--border);padding-top:8px;display:none}
@@ -508,12 +511,14 @@ table.grid tbody tr{animation:rowin 120ms ease-out both}
 .inventory-actions{display:flex;flex-direction:column;align-items:stretch;gap:12px;flex-shrink:0}
 .view-description{font-size:11px;color:var(--text-dim);margin-top:5px}
 .item-sharing{display:flex;align-items:center;justify-content:flex-end;gap:12px;font-size:11px;color:var(--text-dim)}
+.item-second{margin-top:6px}
+html[data-listview="sheet"] .item-second{display:none}
 .share-switch{display:inline-flex;align-items:center;gap:7px;background:none;border:0;color:var(--text-dim);font:12px var(--mono);padding:3px 0;cursor:pointer;min-width:78px}
 .share-track{display:inline-flex;align-items:center;width:34px;height:19px;padding:2px;border-radius:20px;background:var(--surface);border:1px solid var(--border);transition:background .15s}
 .share-track>span{width:13px;height:13px;border-radius:50%;background:var(--text-dim);transition:transform .15s}
-.share-switch[aria-checked="true"]{color:var(--lime)}
-.share-switch[aria-checked="true"] .share-track{background:var(--lime);border-color:var(--lime)}
-.share-switch[aria-checked="true"] .share-track>span{background:#10200e;transform:translateX(14px)}
+.share-switch[aria-checked="true"],.share-switch[aria-pressed="true"]{color:var(--lime)}
+.share-switch[aria-checked="true"] .share-track,.share-switch[aria-pressed="true"] .share-track{background:var(--lime);border-color:var(--lime)}
+.share-switch[aria-checked="true"] .share-track>span,.share-switch[aria-pressed="true"] .share-track>span{background:#10200e;transform:translateX(14px)}
 .share-switch:disabled{cursor:default;opacity:.5}
 .share-switch:focus-visible,.item-options summary:focus-visible{outline:2px solid var(--lime);outline-offset:4px;border-radius:4px}
 .item-share-stats{display:flex;flex-wrap:wrap;align-items:center;gap:8px 18px;margin-top:10px;color:var(--text-dim);font:11px/1.6 var(--mono)}
@@ -607,12 +612,15 @@ table.grid tbody tr{animation:rowin 120ms ease-out both}
 
 /* -------------------------------- toasts ------------------------------- */
 body:has(#view-hf:not([hidden])) .toasts{right:auto;left:210px;max-width:calc(100vw - 620px)}
-.toasts{position:fixed;right:14px;bottom:38px;z-index:100;display:flex;flex-direction:column;gap:7px;max-width:380px}
+.toasts{position:fixed;right:14px;bottom:38px;z-index:100;display:flex;flex-direction:column;gap:7px;max-width:380px;pointer-events:none}
 .toast{background:var(--surface-hi);border:1px solid var(--border-strong);border-left:3px solid var(--lime);
   border-radius:6px;padding:9px 11px;font-size:11.5px;color:var(--text);line-height:1.5;
-  animation:tin 200ms ease-out both;box-shadow:0 8px 24px #00000070}
+  animation:tin 200ms ease-out both;box-shadow:0 8px 24px #00000070;pointer-events:none}
+.toast button,.toast a{pointer-events:auto}
 .toast.warn{border-left-color:var(--warn)}
 .toast.error{border-left-color:var(--danger)}
+.toast .toast-close{display:inline-block;margin-left:6px;color:var(--text-faint);font-size:11px}
+.toast .toast-close:hover{color:var(--text)}
 @keyframes tin{from{opacity:0;transform:translateX(10px)}to{opacity:1;transform:none}}
 
 @media (prefers-reduced-motion:reduce){
@@ -624,7 +632,19 @@ body:has(#view-hf:not([hidden])) .toasts{right:auto;left:210px;max-width:calc(10
    ========================================================================== */
 
 /* ------------------------------- density -------------------------------- */
-/* Classic LimeWire let you crank the grid density; so do we. */
+/* Classic LimeWire let you crank the grid density; so do we. Card mode and
+   table mode both honor the setting. */
+[data-density="comfortable"] .inventory-item,
+[data-density="comfortable"] .tor,
+[data-density="comfortable"] .hfdl{padding-top:16px;padding-bottom:16px}
+[data-density="comfortable"] table.grid tbody td{height:44px;font-size:13px}
+[data-density="comfortable"] .mname .nm{max-width:380px}
+[data-density="compact"] .inventory-item,
+[data-density="compact"] .tor,
+[data-density="compact"] .hfdl{padding-top:8px;padding-bottom:8px}
+[data-density="ultra"] .inventory-item,
+[data-density="ultra"] .tor,
+[data-density="ultra"] .hfdl{padding-top:5px;padding-bottom:5px}
 [data-density="compact"] table.grid tbody td{height:26px;font-size:11px}
 [data-density="compact"] .mname .nm{max-width:340px}
 [data-density="ultra"] table.grid tbody td{height:21px;font-size:10.5px;padding:0 8px}

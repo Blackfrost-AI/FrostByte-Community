@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { secondNetworkReview } from '../src/main/native-review.js';
 import { authenticatedHfRequestReview, catalogImportReview, clipboardWriteReview, deviceAccessRemovalReview, exactReviewText, externalUrlReview, hfCredentialChangeReview, hfDownloadReview, hfTokenValidationReview, localTorrentFileReview, pairedPeerEndpointsReview, pirateFaceBrowseReview, pirateFaceTermsReview, privacyAcceptanceReview, remoteHfCredentialReview, remoteHfDownloadReview, sensitiveSettingsReview, torrentDiscoveryReview } from '../src/main/native-review.js';
 
 test('exact review text preserves leading and trailing spaces in approved values', () => {
@@ -125,4 +126,35 @@ test('outbound native reviews cancel by default and display exact destinations',
   assert.ok(pfTerms.detail.includes('accept_terms=llama3.3'));
   assert.ok(pfTerms.detail.includes('https://llama.meta.com/llama3_3/license/'));
   assert.ok(!pfTerms.detail.includes('javascript:'));
+});
+
+test('adding a second network is reviewed per collection, cancels by default and is never remembered', () => {
+  const location = ' /Users/person/Models/Example model ';
+  for (const [network, action, already] of [['ipfs', 'Share on IPFS too', 'BitTorrent'], ['bittorrent', 'Seed on BitTorrent too', 'IPFS']]) {
+    const review = secondNetworkReview({ network, name: 'Example model', location, fileCount: 3, totalBytes: 2048 });
+    assert.equal(review.defaultId, 0); assert.equal(review.cancelId, 0); assert.deepEqual(review.buttons, ['Cancel', action]);
+    assert.equal(review.remember, undefined, 'a publication choice is asked every time');
+    assert.ok(review.detail.includes(JSON.stringify(location)), 'the exact folder is shown');
+    assert.match(review.detail, new RegExp(`already shared on ${already}`)); assert.match(review.detail, /Sharing switch off stops both/);
+    assert.match(review.summary, /3 files/); assert.match(review.summary, /allowed to redistribute/);
+  }
+  assert.match(secondNetworkReview({ network: 'ipfs', name: 'x', location: '/x', fileCount: 1, totalBytes: 1 }).summary, /extra disk space/);
+  for (const bad of [{ network: 'http' }, { network: 'ipfs', fileCount: 0 }, { network: 'ipfs', fileCount: 1, totalBytes: -1 }]) assert.throws(() => secondNetworkReview({ name: 'x', location: '/x', fileCount: 1, totalBytes: 1, ...bad }));
+});
+
+test('sharing on both networks is a reviewed setting that names what it changes', () => {
+  const review = sensitiveSettingsReview({ seedBothNetworks: true });
+  assert.equal(review.defaultId, 0); assert.equal(review.cancelId, 0); assert.equal(review.remember, undefined);
+  assert.match(review.detail, /both BitTorrent and IPFS/); assert.match(review.detail, /without asking again for each collection/);
+  assert.match(review.detail, /second copy/); assert.match(review.detail, /until that collection’s sharing is turned off/);
+  assert.throws(() => sensitiveSettingsReview({ seedBothNetworks: false }));
+});
+
+test('joining the AEON Model Share index is two separate reviewed choices', () => {
+  const listen = sensitiveSettingsReview({ modelShareListen: true }), announce = sensitiveSettingsReview({ modelShareAnnounce: true });
+  for (const review of [listen, announce]) { assert.equal(review.defaultId, 0); assert.equal(review.cancelId, 0); assert.equal(review.remember, undefined); }
+  assert.match(listen.detail, /public announcement topic/); assert.match(listen.detail, /network address/); assert.match(listen.detail, /each time FrostByte starts/);
+  assert.match(listen.detail, /Nothing is downloaded or shared/); assert.doesNotMatch(listen.detail, /Announce what you share/);
+  assert.match(announce.detail, /name, size, primary file hash, IPFS link and BitTorrent hash/); assert.match(announce.detail, /IPFS peer ID/); assert.match(announce.detail, /publisher identity, its display name and public key/);
+  assert.match(announce.detail, /only collections whose sharing is on/); assert.doesNotMatch(announce.detail, /Find models/);
 });

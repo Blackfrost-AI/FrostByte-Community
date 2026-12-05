@@ -1,3 +1,67 @@
+# FrostByte 3.0.0 — Recovery, Accessibility, and Transfer Reliability
+
+FrostByte 3.0.0 focuses on making the everyday app more resilient and easier to
+use: interrupted Hugging Face publications recover cleanly, disk and hard-link
+edges no longer produce false errors, batched remote controls refresh the right
+state, and keyboard/screen-reader behavior is more predictable. Model cards also
+render common entities and raw HTML more faithfully while keeping the reviewed
+external-link boundary.
+
+## Added
+
+- Recovery for the final Hugging Face publication steps, including crash-created
+  sidecar links and verified copies on filesystems without hard links.
+- A finalization disk-space check before the copy fallback, so a completed
+  partial is preserved with a clear retry path instead of failing with ENOSPC.
+- Stable focus handling for root transfer controls, asynchronous Model Share
+  results, and catalog rows.
+- Accessibility and keyboard coverage for catalog rows, toolbar selection,
+  saved-links export, and third-party model-card image loading.
+
+## Changed
+
+- Completed IPFS files remain usable after users create hard links; inventory
+  and sharing now distinguish a hard-linked copy of verified bytes from a
+  replaced file.
+- An explicit torrent resume now overrides an earlier automatic low-space pause
+  without immediately re-pausing or emitting a contradictory notification.
+- Batched pause/resume operations refresh device state before the final render,
+  and cancellation still refreshes work that completed earlier in the batch.
+- Model-card links are emitted only when the reviewed external-link opener can
+  accept them. Raw HTML links with nested inline formatting and table cell
+  boundaries now retain their content.
+- Saved-links export only offers “Create missing local links…” when that action
+  can succeed, and library/sheet views keep selection state consistent.
+
+## Fixed
+
+- Hugging Face sidecars left between hard-link publication and temporary-name
+  cleanup are recognized without weakening the ordinary hard-link policy.
+- Markdown entities such as `&copy;`, `&nbsp;`, and `&rarr;` render as intended
+  instead of being double-escaped, while code spans remain literal.
+- Raw HTML anchors such as `<a><strong>label</strong></a>` keep their links, and
+  raw table cells no longer run together.
+- The third-party image load button is exposed as a real control instead of
+  being flattened inside an image role.
+- Catalog checkbox keyboard activation no longer double-triggers row actions.
+
+## Legal and public source
+
+This public source tree preserves the owner-approved legal revision with terms
+`frostbyte-terms-2026-11-23-v1` and privacy notice
+`frostbyte-privacy-2026-10-12-v1`. Those versioned notices are independent of the
+product version. The v3.0.0 public artifacts are built from this public source
+tree after the November 23 legal revision; the older v2.0.0 installers remain
+immutable and embed their original notice text.
+
+## Verification
+
+- Full unit and integration suite, production dependency audit, complete
+  Playwright desktop suite, release tests, and `release:check` pass.
+- Packaged macOS, Windows, and Linux artifacts are built from one frozen public
+  source commit and verified against `SHA256SUMS-3.0.0` and its detached
+  publisher signature before the website is updated.
+
 # FrostByte 2.0.0 — Local AI Assistant, Model Integrity Gates, and Honest Version Tracking
 
 FrostByte 2.0.0 adds a device-local AI assistant sidebar, cryptographic integrity

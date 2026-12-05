@@ -1,21 +1,23 @@
-# Private development and releases
+# Community development and releases
 
-Current Community version: **2.0.0**, licensed under Apache-2.0. The default
+Current Community version: **3.0.0**, licensed under Apache-2.0. The default
 checkout and packaging identity are Community. Founders is retired and private.
 See [VERSIONING.md](VERSIONING.md) for provenance and immutable artifacts and
 [RELEASE-NOTES.md](RELEASE-NOTES.md) for the current product release.
 
 Repository: https://github.com/Blackfrost-AI/FrostByte-Community
 
-Keep this repository private until the owner explicitly authorizes Community
-source publication. Do not expose private history, Founders
-artifacts, workflow logs, credentials, local profiles or unrestricted build
-directories on the product website. Public downloads consist only of the six
-approved, tested Community artifacts and public verification files.
+This is the public Community source tree. Keep private planning notes, release
+receipts, credentials, local profiles and unrestricted build directories in the
+maintainer's workspace, not in the public repository or on the product website.
+Public downloads consist only of the six approved, tested Community artifacts
+and public verification files. The site is maintained in the separate private
+`Blackfrost-AI/frostbyte-site` repository; a source checkout without `site/`
+skips website-only checks.
 
 ## Licensing
 
-FrostByte Community 2.0.0 uses Apache-2.0 in `LICENSE`.
+FrostByte Community 3.0.0 uses Apache-2.0 in `LICENSE`.
 `NOTICE` records attribution and historical-release boundaries. The npm metadata
 is `Apache-2.0` with `private: true` to prevent accidental package publication.
 Historical private Founders releases retain their original supplied license;
@@ -59,7 +61,7 @@ Community packaging uses `npm run dist:mac:community`,
 must match the target OS and architecture. Never commit `dist/`, installed
 dependencies, local state, tokens, private keys or signing credentials.
 
-For the owner-approved 2.0.0 release, reuse the existing signing
+For the owner-approved 3.0.0 release, reuse the existing signing
 approach: Developer ID signed Mac app/DMG without Apple notarization, unsigned
 Windows Authenticode, and Blackfrost OpenPGP-signed SHA-256 sums for all six files.
 This is a disclosed release-specific exception, not a claim that the strict
@@ -74,17 +76,16 @@ Keep sandbox enforcement enabled in shipped Linux packages.
 
 ## Product page
 
-The product website is maintained in a separate private repository (domain
-migration in progress; the previous canonical host was
-`blackfrostai.com/frostbyte`). Official installers are published on this
-repository's GitHub Releases page. Frostnet remains shelved and is not a
-deployment target.
+The canonical website is `frostbyte.si`, maintained in the separate
+`Blackfrost-AI/frostbyte-site` repository. Official installers are published on
+this repository's GitHub Releases page. FrostNet community work is part of the
+product direction, not a separate deployment target.
 
-FrostByte Community 2.0.0 downloads require no invite, account, acceptance form or browser
+FrostByte Community 3.0.0 downloads require no invite, account, acceptance form or browser
 session. Keep the artifact bucket private: allowlisted files receive short-lived,
 generation-pinned URLs only after byte count and checksum metadata match.
 Publish the checksum list, detached signature and public key alongside the
 release. Never publish credentials or embed expiring storage URLs in HTML.
 
-Promote both sites only after platform QA and uploaded-byte verification.
+Promote the website only after platform QA and uploaded-byte verification.
 Existing release objects and historical installers remain immutable.

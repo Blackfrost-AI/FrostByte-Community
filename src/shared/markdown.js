@@ -15,6 +15,21 @@ const HF = 'https://huggingface.co';
 const ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (value) => String(value).replace(/[&<>"']/g, ch => ESC[ch]);
 
+// Model cards routinely use entities such as &copy;, &nbsp; and &rarr;. Escaping
+// every '&' turns those into the literal text "&copy;". Preserve syntactically
+// valid named/numeric references while still escaping everything else, so the
+// browser decodes them as text and they can never become markup. Code spans use
+// esc() directly and therefore remain literal.
+const ENTITY_REFERENCE = /&(?:#[0-9]{1,7}|#x[0-9a-f]{1,6}|[a-z][a-z0-9]{1,31});/gi;
+const escText = (value) => {
+  const entities = [];
+  const text = String(value).replace(ENTITY_REFERENCE, entity => {
+    entities.push(entity);
+    return `\u0004${entities.length - 1}\u0004`;
+  });
+  return esc(text).replace(/\u0004(\d+)\u0004/g, (_, index) => entities[Number(index)] ?? '');
+};
+
 // Hosts operated by Hugging Face. With card images on, these load automatically; other hosts need a click because
 // loading them reveals the user's IP address to a third party.
 const HF_IMAGE_HOSTS = /^(?:huggingface\.co|hf\.co|[a-z0-9-]{1,63}\.huggingface\.co|[a-z0-9-]{1,63}\.hf\.co|[a-z0-9-]{1,63}\.xethub\.hf\.co)$/;
@@ -44,26 +59,71 @@ function resolveRepoUrl(value, ctx, kind) {
   const pathPart = value.split(/[?#]/)[0].replace(/^\.\//, '');
   if (!pathPart || pathPart.split('/').some(segment => segment === '..' || segment === '.')) return null;
   if (pathPart.startsWith('/')) return absoluteUrl(`${HF}${pathPart}`, ['https:']);
-  const revision = encodeURIComponent(ctx.revision || 'main');
-  const base = `${HF}/${ctx.repo}/${kind}/${revision}/`;
+  const revision = String(ctx.revision || 'main').split('/').filter(Boolean).map(encodeURIComponent).join('/');
+  const base = `${HF}/${ctx.repo}/${kind}/${revision || 'main'}/`;
   const url = absoluteUrl(base + pathPart, ['https:']);
   return url && url.startsWith(base) ? url : null;
 }
 
-function absoluteUrl(value, protocols) {
+function absoluteUrl(value, protocols, { handoff = false } = {}) {
   let url;
   try { url = new URL(value); } catch { return null; }
   if (!protocols.includes(url.protocol) || url.username || url.password || !url.hostname) return null;
+  // The main-process opener accepts generic HTTPS destinations only on the
+  // default port with a DNS-style hostname. Mirror that contract here so a
+  // rendered link never fails later when handed to openExternal.
+  if (handoff && (url.port && url.port !== '443' || !url.hostname.includes('.'))) return null;
   const href = url.href;
   return href.length <= 2048 ? href : null;
 }
 
 const hasScheme = (value) => /^[a-z][a-z0-9+.-]*:/i.test(value);
 
+// Mirror the main-process external handoff policy for absolute links. Keeping
+// this check beside the renderer means a card never advertises a link that the
+// opener will reject. Generic HTTPS sites need a DNS-style host on the default
+// port; first-party hosts have enumerated paths.
+const HF_PATH_SEGMENT = /^[A-Za-z0-9_.-]+$/;
+const HANDOFF_EXACT = new Map([
+  ['blackfrostai.com', new Set([
+    'https://blackfrostai.com/frostbyte/terms',
+    'https://blackfrostai.com/frostbyte/privacy',
+    'https://blackfrostai.com/frostbyte/downloads',
+  ])],
+  ['frostbyte.si', new Set([
+    'https://frostbyte.si/admin',
+    'https://frostbyte.si/dashboard',
+    'https://frostbyte.si/account',
+    'https://frostbyte.si/frostnet',
+    'https://frostbyte.si/pricing',
+  ])],
+]);
+const HANDOFF_STRICT = new Set([...HANDOFF_EXACT.keys(), 'huggingface.co', 'frostnet.si', 'frostnet-si.web.app']);
+function approvedHandoffUrl(value) {
+  const href = absoluteUrl(value, ['https:'], { handoff: true });
+  if (!href) return null;
+  const url = new URL(href);
+  if (url.hostname === 'huggingface.co') {
+    const parts = url.pathname.split('/');
+    const safePart = part => HF_PATH_SEGMENT.test(part) && part !== '.' && part !== '..';
+    const root = !url.search && !url.hash && parts.length === 3 && parts[0] === '' && parts.slice(1).every(safePart);
+    const deep = parts.length >= 6 && parts[0] === '' && safePart(parts[1]) && safePart(parts[2])
+      && ['blob', 'resolve'].includes(parts[3]) && parts.slice(4).every(safePart);
+    const docs = /^\/docs(?:\/[A-Za-z0-9_.-]+)*\/?$/.test(url.pathname);
+    return root || deep || docs ? href : null;
+  }
+  if (HANDOFF_EXACT.has(url.hostname)) return HANDOFF_EXACT.get(url.hostname).has(href) ? href : null;
+  if (url.hostname === 'frostnet.si' || url.hostname === 'frostnet-si.web.app') {
+    return !url.search && !url.hash && /^\/releases\/[a-f0-9]{64}$/.test(url.pathname) ? href : null;
+  }
+  if (HANDOFF_STRICT.has(url.hostname)) return null;
+  return href;
+}
+
 function safeLink(raw, ctx) {
   const value = cleanPath(raw);
   if (!value || value.startsWith('#')) return null;
-  if (hasScheme(value)) return absoluteUrl(value, ['https:', 'http:']);
+  if (hasScheme(value)) return approvedHandoffUrl(value);
   if (value.startsWith('//')) return null;
   return resolveRepoUrl(value, ctx, 'blob');
 }
@@ -91,13 +151,41 @@ function removeBlocks(text, open, close) {
   }
 }
 
+const ATTRIBUTE_ENTITIES = Object.freeze({
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', copy: '©', reg: '®', trade: '™',
+  hellip: '…', mdash: '—', ndash: '–', laquo: '«', raquo: '»', larr: '←', rarr: '→', uarr: '↑', darr: '↓',
+  harr: '↔', times: '×', divide: '÷', plusmn: '±', deg: '°', micro: 'µ', para: '¶', sect: '§', middot: '·',
+  bull: '•', euro: '€', pound: '£', yen: '¥', cent: '¢', shy: '\u00ad',
+});
+function decodeAttributeEntities(value) {
+  // A single pass so "&amp;lt;" becomes the literal text "&lt;" (not "<"),
+  // matching how an HTML attribute value is decoded by the browser.
+  return String(value).replace(/&(?:#([0-9]{1,7})|#x([0-9a-f]{1,6})|([a-z][a-z0-9]{1,31}));/gi, (entity, decimal, hex, named) => {
+    try {
+      if (decimal) {
+        const code = Number.parseInt(decimal, 10);
+        if (code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) return String.fromCodePoint(code);
+      } else if (hex) {
+        const code = Number.parseInt(hex, 16);
+        if (code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) return String.fromCodePoint(code);
+      } else if (Object.hasOwn(ATTRIBUTE_ENTITIES, named.toLowerCase())) {
+        return ATTRIBUTE_ENTITIES[named.toLowerCase()];
+      }
+    } catch {}
+    return entity;
+  });
+}
 function attr(tag, name) {
   const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]{0,2048})"|'([^']{0,2048})'|([^\\s"'>]{1,2048}))`, 'i').exec(tag);
-  return match ? (match[1] ?? match[2] ?? match[3] ?? '') : '';
+  return match ? decodeAttributeEntities(match[1] ?? match[2] ?? match[3] ?? '') : '';
 }
 
 const mdUrl = (url) => url.replace(/\s/g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29');
 const mdLabel = (label) => label.replace(/[[\]\n]/g, ' ').trim();
+const imageMarkdown = (tag) => {
+  const src = attr(tag, 'src');
+  return src ? `![${mdLabel(attr(tag, 'alt'))}](${mdUrl(src)})` : '';
+};
 
 function htmlToText(text) {
   const spans = [];
@@ -108,16 +196,31 @@ function htmlToText(text) {
   out = removeBlocks(out, '<style', '</style>');
   out = out.replace(/<https?:\/\/[^\s<>]{1,2048}>/g, (link) => `\u0003${link.slice(1, -1)}\u0003`);
   // Links first, so a badge (<a><img></a>) keeps its image as the link label.
-  out = out.replace(/<a\b([^<>]{0,4096})>\s*([^<]{0,2000}|<img\b[^<>]{0,4096}>)\s*<\/a\s*>/gi, (_, attrs, label) => {
+  // Inline formatting and other wrappers inside the anchor are stripped to
+  // their text; dropping them previously discarded the whole link.
+  out = out.replace(/<a\b([^<>]{0,4096})>([\s\S]{0,4096}?)<\/a\s*>/gi, (_, attrs, label) => {
     const href = attr(` ${attrs}`, 'href');
-    const text = label.startsWith('<') ? label : mdLabel(label);
-    return href ? `[${text}](${mdUrl(href)})` : text;
+    const images = [];
+    let content = label.replace(/<img\b[^<>]{0,4096}>/gi, tag => {
+      const markdown = imageMarkdown(tag);
+      if (!markdown) return '';
+      images.push(markdown);
+      return `\u0005${images.length - 1}\u0005`;
+    });
+    content = content
+      .replace(/<br\s*\/?>/gi, ' ')
+      .replace(/<[^<>]{0,4096}>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    content = mdLabel(content).replace(/\u0005(\d+)\u0005/g, (_, index) => images[Number(index)] ?? '');
+    return href ? `[${content}](${mdUrl(href)})` : content;
   });
-  out = out.replace(/<img\b[^<>]{0,4096}>/gi, (tag) => {
-    const src = attr(tag, 'src');
-    return src ? `![${mdLabel(attr(tag, 'alt'))}](${mdUrl(src)})` : '';
-  });
+  out = out.replace(/<img\b[^<>]{0,4096}>/gi, imageMarkdown);
   out = out.replace(/<br\s*\/?>/gi, '\u0001');
+  // Keep table cell boundaries as visible separators. Without this a raw HTML
+  // row becomes "AB" even though both cell values were present.
+  out = out.replace(/<\s*(td|th)\b[^<>]{0,4096}>/gi, ' | ');
+  out = out.replace(/<\/\s*(td|th)\s*>/gi, ' ');
   out = out.replace(/<\/?(p|div|h[1-6]|table|tr|li|ul|ol|section|center|details|summary)\b[^<>]{0,4096}>/gi, '\n');
   out = out.replace(/<\/?[a-z][a-z0-9-]{0,40}\b[^<>]{0,4096}>/gi, '');
   out = out.replace(/<\/?[a-z][a-z0-9-]{0,40}>/gi, '');
@@ -145,21 +248,21 @@ function inline(source, state) {
   text = text.replace(/`([^`\n]{1,2000})`/g, (_, code) => put(`<code>${esc(code)}</code>`));
   text = text.replace(/<(https?:\/\/[^\s<>]{1,2048})>/g, (_, url) => {
     const href = safeLink(url, ctx);
-    return href ? put(`<a href="#" class="md-link" data-href="${esc(href)}">${esc(url)}</a>`) : put(esc(url));
+    return href ? put(`<a href="#" class="md-link" data-href="${esc(href)}">${escText(url)}</a>`) : put(escText(url));
   });
   text = text.replace(IMAGE, (_, alt, url) => {
     const resolved = safeImage(url, ctx);
-    if (!resolved || state.images.length >= MAX_IMAGES) return put(esc(alt));
+    if (!resolved || state.images.length >= MAX_IMAGES) return put(escText(alt));
     state.images.push({ url: resolved, alt });
     const label = alt || 'image';
-    return put(`<span class="md-img" data-image="${state.images.length - 1}" role="img" aria-label="${esc(label)}">${esc(label)}</span>`);
+    return put(`<span class="md-img" data-image="${state.images.length - 1}" role="img" aria-label="${escText(label)}">${escText(label)}</span>`);
   });
   text = text.replace(LINK, (_, label, url) => {
     const href = safeLink(url, ctx);
-    const inner = emphasis(esc(label));
+    const inner = emphasis(escText(label));
     return put(href ? `<a href="#" class="md-link" data-href="${esc(href)}">${inner}</a>` : inner);
   });
-  text = emphasis(esc(text)).replace(/\u0001/g, '<br>');
+  text = emphasis(escText(text)).replace(/\u0001/g, '<br>');
   for (let pass = 0; pass < 4 && text.includes('\u0000'); pass++) {
     text = text.replace(/\u0000(\d+)\u0000/g, (_, n) => tokens[Number(n)] ?? '');
   }

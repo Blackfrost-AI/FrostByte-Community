@@ -98,8 +98,10 @@ test.describe.serial('Model card', () => {
     // The hostile <img src="x" onerror=…> survives only as an inert repo-relative image, its handler removed.
     expect(images.sort()).toEqual([`https://huggingface.co/${model.id}/resolve/${sha}/figures/bench.png`, `https://huggingface.co/${model.id}/resolve/${sha}/x`]);
     const partner = page.locator('#hf-pane-card .md-img.external');
+    await expect(partner).toHaveAttribute('role', 'group');
     await expect(partner.locator('button')).toHaveText('Load image from third-party.example');
     await partner.locator('button').click();
+    await expect(partner).toHaveAttribute('role', 'img');
     await expect(partner.locator('img')).toBeVisible();
     expect(await app.evaluate(() => globalThis.cardCalls.images.at(-1))).toBe('https://third-party.example/logo.png');
     expect(remoteRequests).toEqual([]);

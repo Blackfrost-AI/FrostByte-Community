@@ -10,7 +10,7 @@ const permission = (kind, target, destination) => ({ kind,
   label: destination ? 'Never show again for IPFS downloads to this device folder' : 'Never show again for IPFS lookups on this device',
 });
 
-export function registerIpfsHandlers({ handle, local, devices, requestRemote, store, pathCapabilities, confirm, currentState, integrity = null }) {
+export function registerIpfsHandlers({ handle, local, devices, requestRemote, store, pathCapabilities, confirm, currentState, integrity = null, afterLocalSharing = null }) {
   const previews = new Map();
   const remote = async deviceId => {
     const result = await devices.refresh(deviceId, { force: true });
@@ -86,9 +86,9 @@ export function registerIpfsHandlers({ handle, local, devices, requestRemote, st
     }
     check(target);
     if (target) await requestRemote(target.profile, { action: share ? 'ipfs:sharing' : 'ipfs:control', id, operation: action, enabled, kind: options.kind });
-    else if (share) await local.sharing(id, enabled);
+    else if (share) { await local.sharing(id, enabled); await afterLocalSharing?.(id, enabled); }
     else if (action === 'kind') { if (!['model', 'torrent'].includes(options.kind)) throw new Error('Choose a download category.'); row.kind = options.kind; local.persist(); }
-    else await local.control(action, id);
+    else { await local.control(action, id); if (action === 'remove') await afterLocalSharing?.(id, false); }
     if (target) await devices.refresh(deviceId, { force: true });
     return { state: currentState() };
   };

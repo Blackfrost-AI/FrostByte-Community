@@ -37,6 +37,16 @@ import SafeTorrentStore, {
 } from './safe-torrent-store.js';
 import { acquireTorrentDescriptor, MAX_TORRENT_OPEN_DESCRIPTORS } from './torrent-descriptor-budget.js';
 
+export function planTorrentDiskCapacity({ total = 0, downloaded = 0, free = 0, reserve = 16 * 1024 * 1024 } = {}) {
+  const complete = Number.isSafeInteger(total) && total >= 0 ? total : 0;
+  const received = Math.min(complete, Number.isSafeInteger(downloaded) && downloaded >= 0 ? downloaded : 0);
+  const available = Number.isSafeInteger(free) && free >= 0 ? free : 0;
+  const headroom = Number.isSafeInteger(reserve) && reserve >= 0 ? reserve : 0;
+  const required = Math.max(0, complete - received);
+  const missing = Math.max(0, required + headroom - available);
+  return { free: available, required, reserve: headroom, sufficient: missing === 0, missing };
+}
+
 const PEER_ADDRESS_GUARD = Symbol('frostbyte.peerAddressGuard');
 const DHT_QUERY_GUARD = Symbol('frostbyte.dhtQueryGuard');
 const PAIRED_DISCOVERY = Symbol('frostbyte.pairedDiscovery');
@@ -1226,6 +1236,7 @@ export class TorrentEngine extends EventEmitter {
       })),
       createdBy: t.createdBy ?? null,
       comment: t.comment ?? null,
+      diskFull: !!t._diskFull,
       path: t.path ?? null,
       dataPath: torrentDataPath(t),
       addedAt: this.addedAt.get(hash) ?? 0,
@@ -1514,6 +1525,31 @@ export class TorrentEngine extends EventEmitter {
     });
   }
 
+  _checkDiskCapacity(t, { notify = false, enforce = true } = {}) {
+    if (!t || t.destroyed || t.done) { if (t) t._diskFull = false; return true; }
+    let free;
+    try {
+      const stat = fs.statfsSync(t.path || this._downloadPath);
+      free = Number(stat.bavail) * Number(stat.bsize || 4096);
+    } catch { return true; }
+    if (!Number.isSafeInteger(free) || free < 0) return true;
+    const shape = this._shape(t);
+    const plan = planTorrentDiskCapacity({ total: shape.length, downloaded: shape.downloaded, free });
+    t._diskFull = !plan.sufficient;
+    if (plan.sufficient) return true;
+    if (!enforce || t.paused) return false;
+    this._pause(t);
+    this.emit('updated', this._shape(t));
+    if (notify) {
+      const mib = bytes => Math.max(1, Math.ceil(bytes / (1024 * 1024)));
+      this.emit('torrent-error', {
+        infoHash: t.infoHash,
+        message: `Paused ${t.name || 'download'}: the destination needs ${mib(plan.required + plan.reserve)} MiB more free space, but only ${mib(plan.free)} MiB is available on ${t.path || this._downloadPath}. Free space and resume.`,
+      });
+    }
+    return false;
+  }
+
   _pause(t) {
     t.pause();
     // WebTorrent pause prevents new peers but leaves established wires alive.
@@ -1607,6 +1643,13 @@ export class TorrentEngine extends EventEmitter {
   async resume(infoHash) {
     const t = await this.client.get(infoHash);
     if (!t) return false;
+    if (t._diskFull) {
+      // The automatic guard may have paused this transfer when space ran low.
+      // Clicking Resume is an explicit user override after that warning: refresh
+      // the `disk full` status, but do not pause again or emit a contradictory
+      // "Paused …" notification while carrying out the requested resume.
+      this._checkDiskCapacity(t, { notify: false, enforce: false });
+    }
     return this.setSessionIntent(infoHash, { paused: false, explicitShare: !!t._explicitShare });
   }
 
@@ -1776,6 +1819,7 @@ export class TorrentEngine extends EventEmitter {
           if (file.length) file.select();
         }
       }
+      this._checkDiskCapacity(t, { notify: true });
       this.emit('ready', this._shape(t));
       checkSelection();
     });
@@ -1786,7 +1830,10 @@ export class TorrentEngine extends EventEmitter {
       this.emit('no-peers', { infoHash: t.infoHash, announceType });
       this.emit('progress', this._shape(t));
     });
-    t.on('error', (err) => this.emit('torrent-error', { infoHash: t.infoHash, message: String(err?.message ?? err) }));
+    t.on('error', (err) => {
+      if (err?.code === 'ENOSPC') t._diskFull = true;
+      this.emit('torrent-error', { infoHash: t.infoHash, message: String(err?.message ?? err) });
+    });
   }
 
   destroy() {

@@ -367,3 +367,24 @@ test('N4: mirror refuses failed/absent sources and unsafe ids', async t => {
   assert.equal(ok.mirror('m2', ['__proto__', '', 'm2']), 0);
   assert.equal(ok.get('__proto__'), null);
 });
+
+test('a failed persistence write is retried on the next cache read', async t => {
+  const item = await lib(t, { 'model.gguf': Buffer.from('weights') });
+  let failure = true;
+  const store = {
+    state: {},
+    _commitStateFields(patch) {
+      if (failure) { failure = false; throw Object.assign(new Error('simulated disk full'), { code: 'ENOSPC' }); }
+      Object.assign(this.state, patch);
+    },
+  };
+  const registry = new IntegrityRegistry(store, { analyzeFileSafety: safeAnalysis });
+  const result = await registry.ensure('scan:retry', { item });
+  assert.equal(result.format.verdict, 'safe-format');
+  assert.equal(store.state.aeonIntegrity, undefined, 'the first commit failed and must not be invented');
+  // A cache read must retry the dirty entry; then it must survive reload.
+  assert.equal(registry.get('scan:retry').format.verdict, 'safe-format');
+  assert.equal(store.state.aeonIntegrity['scan:retry'].format.verdict, 'safe-format');
+  const reloaded = new IntegrityRegistry(store, { analyzeFileSafety: async () => { throw new Error('should not rescan'); } });
+  assert.equal(reloaded.get('scan:retry').format.verdict, 'safe-format');
+});

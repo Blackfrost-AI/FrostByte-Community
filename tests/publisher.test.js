@@ -15,6 +15,8 @@ import {
   unlockPublisherAccount,
   verifyPublication,
 } from '../src/main/publisher.js';
+import { signPeerBinding } from '../src/main/publisher.js';
+import { verifyPeerBinding } from '../src/shared/aeon-origin.js';
 import { canonicalDigest, verifyRecipeSignature } from '../src/shared/recipe-manifest.js';
 
 const SPKI_ED25519 = '302a300506032b6570032100';
@@ -180,4 +182,16 @@ test('aeon-publish/1 matches the shared Model Share vector byte for byte', () =>
   const privateKey = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(shared.keys.orb_secret, 'hex')]), format: 'der', type: 'pkcs8' });
   const signed = signPublication({ privateKey, pubKey: shared.keys.orb_key, username: 'orb' }, entry);
   assert.equal(signed.pubSig, p.sig); assert.equal(signed.pubKey, p.signer);
+});
+
+test('aeon-peer/1 binding matches the shared vector and signs only a peer id', () => {
+  const modelShare = JSON.parse(fs.readFileSync(new URL('./fixtures/model-share-vectors.json', import.meta.url)));
+  const b = modelShare.peer_binding;
+  const privateKey = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(modelShare.keys.orb_secret, 'hex')]), format: 'der', type: 'pkcs8' });
+  const bound = signPeerBinding({ privateKey, pubKey: b.orb_key }, b.peer_id);
+  assert.deepEqual(bound, { orbKey: b.orb_key, peerId: b.peer_id, orbSig: b.sig });
+  assert.equal(verifyPeerBinding(bound), true);
+  assert.equal(verifyPeerBinding({ ...bound, peerId: b.peer_id.slice(0, -1) + '2' }), false);
+  for (const bad of ['', 'short', 'has space in the peer id value 0000000000', b.peer_id + '\naeon-publish/1', 5]) assert.throws(() => signPeerBinding({ privateKey, pubKey: b.orb_key }, bad), /Invalid peer ID/);
+  assert.throws(() => signPeerBinding({}, b.peer_id), /Unlock/);
 });

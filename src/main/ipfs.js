@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
@@ -7,7 +8,7 @@ import { parseIpfsSource } from '../shared/ipfs-source.js';
 import { validatePortableRelativePath, validatePortablePathSet, filesystemPathKey } from './portable-path.js';
 import { contentKind } from '../shared/content-kind.js';
 import { writeJson } from './store.js';
-import { checkOrigin } from './aeon-origin-check.js';
+import { checkOrigin, recordedFile } from './aeon-origin-check.js';
 import { normalizeOriginResult, originBlocksSharing, ORIGIN_SHARE_BLOCKED } from '../shared/aeon-origin-status.js';
 import { integrityBlocksSharing, INTEGRITY_SHARE_BLOCKED } from './integrity-service.js';
 
@@ -23,14 +24,27 @@ const same = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
 const key = value => filesystemPathKey(value, 'portable');
 const digest = value => createHash('sha256').update(value).digest('hex');
 function relative(value) { return validatePortableRelativePath(value, { platform: 'portable', label: 'IPFS file' }); }
+const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'ENOSYS', 'EOPNOTSUPP', 'EXDEV']);
+// Hardlink publication proves identity; filesystems without hardlinks (exFAT,
+// FAT32, many network mounts) publish by a no-replace byte-verified copy.
+async function publishNoReplace(source, target) {
+  try { await fs.link(source, target); return { linked: true }; }
+  catch (error) { if (!NO_HARDLINK_CODES.has(error?.code)) throw error; }
+  await fs.copyFile(source, target, fsSync.constants.COPYFILE_EXCL);
+  return { linked: false };
+}
 async function directory(target, expected) {
   const stat = await fs.lstat(target);
   if (!stat.isDirectory() || stat.isSymbolicLink() || expected && !same(stat, expected) || await fs.realpath(target) !== target) throw new Error('The selected IPFS storage folder changed or is unavailable.');
   return identity(stat);
 }
+// `links` normally insists on one name so an in-progress publication cannot
+// be swapped underneath us. Completed files that the user later hard-linked
+// are still the same verified bytes, so callers may pass `links: null`.
 async function regular(target, expected, links = 1) {
   const stat = await fs.lstat(target);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== links || expected && !same(stat, expected)) throw new Error('The IPFS file changed or is linked.');
+  const validLinks = links === null ? stat.nlink >= 1 : stat.nlink === links;
+  if (!stat.isFile() || stat.isSymbolicLink() || !validLinks || expected && !same(stat, expected)) throw new Error('The IPFS file changed or is linked.');
   return stat;
 }
 async function fileHash(target, length, { signal, expected, links = 1 } = {}) {
@@ -82,12 +96,34 @@ function normalizedJob(raw) {
     sharing: false, shareCid: raw.shareCid ? parseIpfsSource(raw.shareCid).cid : '', origin: normalizeOriginResult(raw.origin) };
 }
 
+/** A local copy (not an IPFS download) that was imported for sharing. Its
+ * files are exact paths under `root`; hashes are taken during each import. */
+function normalizedMirror(raw) {
+  if (!raw || !/^(?:torrent|hf):[a-f0-9]{40,64}$/.test(raw.id || '') || !path.isAbsolute(raw.root || '') || path.resolve(raw.root) !== raw.root) throw new Error('Invalid saved IPFS mirror.');
+  if (typeof raw.name !== 'string' || raw.name.length > 500 || /[\x00-\x1f\x7f]/.test(raw.name)) throw new Error('Invalid IPFS mirror name.');
+  if (!Array.isArray(raw.files) || !raw.files.length || raw.files.length > MAX_FILES) throw new Error('Invalid IPFS mirror file list.');
+  const files = raw.files.map(file => {
+    if (!integer(file.size)) throw new Error('Invalid IPFS mirror file size.');
+    return { path: relative(file.path), size: file.size, hash: /^[a-f0-9]{64}$/.test(file.hash || '') ? file.hash : '' };
+  });
+  validatePortablePathSet(files.map(f => f.path), { platform: 'portable' });
+  const total = files.reduce((sum, f) => sum + f.size, 0); if (!integer(total)) throw new Error('IPFS mirror exceeds the size limit.');
+  return { id: raw.id, root: raw.root, name: raw.name, files, total, sharing: false,
+    shareCid: raw.shareCid ? parseIpfsSource(raw.shareCid).cid : '', updatedAt: integer(raw.updatedAt) ? raw.updatedAt : 0 };
+}
+
 export class IpfsTransfers extends EventEmitter {
   constructor({ directory: home, binaryDirectory, isolated = false, requireDestination = async value => value }) {
     super(); this.home = home; this.stateFile = path.join(home, 'transfers.json');
     this.reader = new KuboRuntime({ directory: path.join(home, 'receive'), binaryDirectory, isolated });
     this.publisher = new KuboRuntime({ directory: path.join(home, 'publish'), binaryDirectory, isolated });
     this.jobs = new Map(); this.previews = new Map(); this.running = new Map(); this.inspections = new Map(); this.requireDestination = requireDestination;
+    // Local copies shared over IPFS in addition to their own network. Like
+    // downloads, none is served after a restart until it is turned on again.
+    this.mirrors = new Map(); this.mirrorFile = path.join(home, 'mirrors.json'); this.mirrorsSaved = '[]';
+    // CIDs the publisher keeps pinned besides shared collections. Empty unless the
+    // user joined the AEON Model Share index; never a reason to keep the node running.
+    this.keepPins = new Set();
     // Assigned by the app after construction; null in standalone/test use.
     this.integrity = null;
     this.shareTail = Promise.resolve(); this.stopping = false; this.stats = { uploadSpeed: 0, uploaded: 0, peers: 0 }; this.polling = false;
@@ -97,6 +133,12 @@ export class IpfsTransfers extends EventEmitter {
     const data = await readPrivateJson(this.stateFile);
     if (data !== null && (!Array.isArray(data) || data.length > MAX_JOBS)) throw new Error('Invalid saved IPFS transfer state.');
     for (const raw of data || []) { const job = normalizedJob(raw); this.jobs.set(job.id, job); }
+    // A mirror record only remembers a CID; an unreadable one is dropped, never trusted.
+    try {
+      const saved = await readPrivateJson(this.mirrorFile, 4 * 1024 * 1024);
+      for (const raw of Array.isArray(saved) ? saved.slice(0, MAX_JOBS) : []) { try { const mirror = normalizedMirror(raw); this.mirrors.set(mirror.id, mirror); } catch { /* skip one bad record */ } }
+    } catch { this.mirrors.clear(); }
+    this.mirrorsSaved = JSON.stringify([...this.mirrors.values()]);
     // Restored shares require an explicit On action. No cached block is served
     // merely because a previous process or image left it behind.
     } catch (error) { this.loadError = 'IPFS transfer state needs recovery: ' + error.message; throw error; }
@@ -111,13 +153,18 @@ export class IpfsTransfers extends EventEmitter {
     if (Buffer.byteLength(JSON.stringify(rows)) > 16 * 1024 * 1024) throw new Error('IPFS transfer records exceed the storage limit.');
     if (this.loadError) throw new Error(this.loadError);
     writeJson(this.stateFile, rows, { maxBytes: 16 * 1024 * 1024 });
+    const mirrors = JSON.stringify([...this.mirrors.values()]);
+    if (mirrors !== this.mirrorsSaved) { writeJson(this.mirrorFile, [...this.mirrors.values()], { maxBytes: 4 * 1024 * 1024 }); this.mirrorsSaved = mirrors; }
     this.emit('change', this.snapshot());
   }
   snapshot() {
     return { available: !this.loadError, error: this.loadError || '', downloads: [...this.jobs.values()].map(job => ({ ...job, controller: undefined,
       dest: path.join(job.destination, job.folder), downloaded: job.files.reduce((sum, f) => sum + f.downloaded, 0),
       sharing: job.sharing === true && this.publisher.publishing && !!this.publisher.url,
-      speedBps: job.speedBps || 0 })), stats: { ...this.stats, ...(!this.publisher.publishing || !this.publisher.url ? { uploadSpeed: 0, peers: 0 } : {}) } };
+      speedBps: job.speedBps || 0 })),
+      mirrors: [...this.mirrors.values()].map(mirror => ({ id: mirror.id, name: mirror.name, root: mirror.root, shareCid: mirror.shareCid, fileCount: mirror.files.length, total: mirror.total,
+        sharing: mirror.sharing === true && this.publisher.publishing && !!this.publisher.url })),
+      stats: { ...this.stats, ...(!this.publisher.publishing || !this.publisher.url ? { uploadSpeed: 0, peers: 0 } : {}) } };
   }
   inspect(source) {
     if (this.loadError) return Promise.reject(new Error(this.loadError));
@@ -219,8 +266,16 @@ export class IpfsTransfers extends EventEmitter {
   }
   start(job) {
     if (this.running.has(job.id) || this.stopping) throw new Error('This IPFS transfer is already changing.');
+    const previous = { status: job.status, error: job.error, cleared: job.cleared, updatedAt: job.updatedAt };
     job.controller = new AbortController(); job.status = 'active'; job.error = ''; job.cleared = false;
-    this.persist();
+    try { this.persist(); }
+    catch (error) {
+      // Do not leave an "active" row with no worker attached. Restore the
+      // previous state so the renderer can present the failed start honestly.
+      job.status = previous.status; job.error = previous.error; job.cleared = previous.cleared; job.updatedAt = previous.updatedAt;
+      job.controller = null;
+      throw error;
+    }
     const work = this.download(job).catch(error => {
       if (job.status === 'active') { job.status = job.controller.signal.aborted ? 'paused' : 'error'; job.error = job.controller.signal.aborted ? '' : error.message; }
     }).finally(() => { delete job.controller; job.speedBps = 0; this.running.delete(job.id); job.updatedAt = Date.now(); this.persist(); });
@@ -231,7 +286,7 @@ export class IpfsTransfers extends EventEmitter {
     for (const file of job.files) {
       const signal = job.controller.signal; signal.throwIfAborted();
       const target = await this.checkFolders(job, file.path), part = target + '.frostipfs';
-      if (file.done) { if (await fileHash(target, undefined, { signal }) !== file.hash) throw new Error('A completed IPFS file changed. Your file was preserved.'); continue; }
+      if (file.done) { if (await fileHash(target, undefined, { signal, links: null }) !== file.hash) throw new Error('A completed IPFS file changed. Your file was preserved.'); continue; }
       if (await this.recoverPublication(job, file, target, part, signal)) continue;
       let before;
       try { before = await regular(part, file.identity); } catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -273,10 +328,18 @@ export class IpfsTransfers extends EventEmitter {
       }
       job.controller.signal.throwIfAborted();
       await this.checkFolders(job, file.path); await regular(part, file.identity);
-      await fs.link(part, target); // atomic no-replace publication
+      const publication = await publishNoReplace(part, target);
       const published = await fs.lstat(target), original = await fs.lstat(part);
-      if (!published.isFile() || published.isSymbolicLink() || published.nlink !== 2 || !same(published, file.identity) || !same(original, file.identity) || original.isSymbolicLink()) throw new Error('The IPFS destination changed during publication. Files were preserved.');
-      await fs.unlink(part); await regular(target, file.identity);
+      if (publication.linked) {
+        if (!published.isFile() || published.isSymbolicLink() || published.nlink !== 2 || !same(published, file.identity) || !same(original, file.identity) || original.isSymbolicLink()) throw new Error('The IPFS destination changed during publication. Files were preserved.');
+      } else {
+        // A copy has a distinct inode. Prove the copied bytes equal the
+        // verified partial before making it the completed file.
+        if (!published.isFile() || published.isSymbolicLink() || published.nlink !== 1 || published.size !== file.size || !same(original, file.identity) || original.isSymbolicLink()) throw new Error('The IPFS destination changed during publication. Files were preserved.');
+        if (await fileHash(target, undefined, { signal, expected: identity(published), links: 1 }) !== file.partialHash) throw new Error('The IPFS destination did not match the downloaded bytes. Files were preserved.');
+      }
+      await fs.unlink(part);
+      await regular(target, publication.linked ? file.identity : identity(published));
       file.done = true; file.hash = file.partialHash; file.partialHash = ''; delete file.identity;
       this.persist();
     }
@@ -295,11 +358,13 @@ export class IpfsTransfers extends EventEmitter {
   sharedCid(files) {
     const list = rows => rows.map(file => `${file.sha256} ${file.size} ${file.path}`).sort().join('\n');
     const wanted = list(files);
-    for (const job of this.jobs.values()) {
-      if (job.sharing === true && job.shareCid && this.publisher.publishing && this.publisher.url && list(job.files.map(file => ({ ...file, sha256: file.hash }))) === wanted) return job.shareCid;
+    for (const record of [...this.jobs.values(), ...(this.mirrors?.values() ?? [])]) {
+      if (record.sharing === true && record.shareCid && this.publisher.publishing && this.publisher.url && list(record.files.map(file => ({ ...file, sha256: file.hash }))) === wanted) return record.shareCid;
     }
     return '';
   }
+  /** Every record the publisher may serve: IPFS downloads and local mirrors. */
+  shared() { return [...this.jobs.values(), ...this.mirrors.values()].filter(record => record.sharing === true); }
   async recoverPublication(job, file, target, part, signal) {
     let published;
     try { published = await fs.lstat(target); } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
@@ -307,15 +372,21 @@ export class IpfsTransfers extends EventEmitter {
     // no-replace publication. Never adopt an unrelated existing file.
     const conflict = () => new Error('A file already exists at the IPFS destination. It was preserved.');
     if (!file.identity || file.downloaded !== file.size || !file.partialHash || !published.isFile()
-      || published.isSymbolicLink() || !same(published, file.identity) || published.size !== file.size || ![1, 2].includes(published.nlink)) throw conflict();
+      || published.isSymbolicLink() || published.size !== file.size || ![1, 2].includes(published.nlink)) throw conflict();
     let original;
     try { original = await fs.lstat(part); } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    if (published.nlink === 2 ? !original || !original.isFile() || original.isSymbolicLink() || !same(original, file.identity) || original.nlink !== 2 : !!original) throw conflict();
-    if (await fileHash(target, undefined, { signal, expected: file.identity, links: published.nlink }) !== file.partialHash) throw conflict();
+    if (published.nlink === 2) {
+      if (!original || !original.isFile() || original.isSymbolicLink() || !same(original, file.identity) || original.nlink !== 2) throw conflict();
+    } else if (original) {
+      // Copy fallback may have completed before the partial was removed.
+      if (!original.isFile() || original.isSymbolicLink() || !same(original, file.identity) || original.nlink !== 1) throw conflict();
+    }
+    const publishedIdentity = identity(published);
+    if (await fileHash(target, undefined, { signal, expected: publishedIdentity, links: published.nlink }) !== file.partialHash) throw conflict();
     await this.checkFolders(job, file.path);
-    await regular(target, file.identity, published.nlink);
-    if (original) { await regular(part, file.identity, 2); await fs.unlink(part); }
-    await regular(target, file.identity);
+    await regular(target, publishedIdentity, published.nlink);
+    if (original) { await regular(part, file.identity, original.nlink); await fs.unlink(part); }
+    await regular(target, publishedIdentity);
     file.done = true; file.hash = file.partialHash; file.partialHash = ''; delete file.identity;
     this.persist(); return true;
   }
@@ -363,48 +434,117 @@ export class IpfsTransfers extends EventEmitter {
         signal,
       }))) throw new Error(INTEGRITY_SHARE_BLOCKED);
     }
-    // Take the serving node offline before altering its allowed content set.
+    await this.applySharing(job, enabled, () => job.files.map(file => ({ path: file.path,
+      resolve: async () => {
+        const target = await this.checkFolders(job, file.path);
+        if (await fileHash(target, undefined, { signal, links: null }) !== file.hash) throw new Error('An IPFS file changed. Download it again before sharing.');
+        return target;
+      },
+      done: hash => { if (hash !== file.hash) throw new Error('The shared file changed during import.'); } })), signal);
+  }
+  /** Share, or stop sharing, exact local files that were not downloaded over
+   * IPFS: a finished torrent or Hugging Face copy. `spec` is
+   * `{ root, name, files: [{ path, size }] }` with paths relative to `root`.
+   * The caller has already applied the origin and integrity gates. */
+  mirror(id, enabled, spec) {
+    if (typeof enabled !== 'boolean') throw new Error('Choose an IPFS sharing state.');
+    const work = this.shareTail.then(() => this.changeMirror(id, enabled, spec));
+    this.shareTail = work.catch(() => {}); return work;
+  }
+  async changeMirror(id, enabled, spec) {
+    if (this.stopping || this.loadError) throw new Error(this.loadError || 'IPFS is stopping.');
+    this.shareController = new AbortController();
+    const signal = this.shareController.signal, previous = this.mirrors.get(id);
+    if (!enabled) { if (previous?.sharing) await this.applySharing(previous, false, null, signal); return; }
+    // Hashes are taken again on every import, so a stale record is never trusted.
+    const record = normalizedMirror({ id, root: spec?.root, name: spec?.name, files: spec?.files, shareCid: previous?.shareCid, updatedAt: Date.now() });
+    if (!previous && this.mirrors.size >= MAX_JOBS) throw new Error('The IPFS sharing list is full.');
+    await fs.mkdir(this.home, { recursive: true, mode: 0o700 });
+    const cache = await fs.statfs(this.home);
+    if (cache.bavail * cache.bsize < record.total + 128 * 1024 * 1024) throw new Error('Not enough space for a second copy in the IPFS publishing cache. Free space or clear the cache.');
+    this.mirrors.set(id, record);
+    try {
+      await this.applySharing(record, true, () => record.files.map(file => ({ path: file.path,
+        resolve: async () => {
+          const found = await recordedFile(record.root, file.path);
+          if (found.stat.size !== file.size) throw new Error('A file changed since it was downloaded. It was not shared.');
+          return found.target;
+        },
+        done: hash => { file.hash = hash; } })), signal);
+    } catch (error) {
+      if (previous) this.mirrors.set(id, { ...previous, sharing: false }); else this.mirrors.delete(id);
+      this.persist(); throw error;
+    }
+  }
+  /** Restart the serving node so a changed setting takes effect. It comes
+   * back only if something is shared; nothing is added to what it serves. */
+  restartPublisher() {
+    const work = this.shareTail.then(async () => {
+      if (this.stopping || !this.publisher.child) return;
+      await this.publisher.stop();
+      if (this.shared().length && !this.stopping) { this.publisher.publishing = true; await this.publisher.ensure(); }
+      this.emit('change', this.snapshot());
+    });
+    this.shareTail = work.catch(() => {}); return work;
+  }
+  /** Forget a mirror whose item is gone. Its sharing is stopped first. */
+  async forgetMirror(id) {
+    if (!this.mirrors.has(id)) return;
+    await this.mirror(id, false);
+    this.mirrors.delete(id); this.persist();
+  }
+  /** Import exact files as one directory with the protocol's fixed
+   * parameters and return its CID. Each entry resolves its own verified path
+   * as its turn comes and is told the SHA-256 of the bytes that were sent. */
+  async importCollection(entries, signal) {
+    const boundary = 'frostbyte-' + randomUUID();
+    let failure;
+    async function* body() {
+      try { yield* parts(); } catch (error) { failure = error; throw error; }
+    }
+    async function* parts() {
+      for (const entry of entries) {
+        signal.throwIfAborted();
+        const target = await entry.resolve();
+        const stat = await regular(target, undefined, null), handle = await fs.open(target, 'r');
+        try {
+          if (!same(stat, await handle.stat())) throw new Error('The shared file changed while opening.');
+          yield Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${encodeURIComponent(entry.path)}"\r\nContent-Type: application/octet-stream\r\n\r\n`);
+          const sum = createHash('sha256');
+          for await (const chunk of handle.createReadStream({ autoClose: false })) { signal.throwIfAborted(); sum.update(chunk); yield chunk; }
+          entry.done(sum.digest('hex'));
+          yield Buffer.from('\r\n');
+        } finally { await handle.close(); }
+      }
+      yield Buffer.from(`--${boundary}--\r\n`);
+    }
+    // A file refused while streaming reaches fetch as a generic failure; report the real reason.
+    const response = await this.publisher.request('add', { pin: true, 'wrap-with-directory': true, ...SHARE_IMPORT, progress: false }, { signal, body: body(), headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary }, timeout: 24 * 60 * 60_000 })
+      .catch(error => { throw failure || error; });
+    let text = '';
+    for await (const chunk of response.body) { text += Buffer.from(chunk).toString(); if (text.length > 4 * 1024 * 1024) throw new Error('IPFS publish response exceeds the limit.'); }
+    const rows = text.trim().split('\n').map(line => JSON.parse(line));
+    return parseIpfsSource(rows.at(-1)?.Hash).cid;
+  }
+  /** Change one record's sharing and rebuild what the publisher may serve.
+   * The serving node is offline while its allowed content set changes, and
+   * any failure leaves it stopped. */
+  async applySharing(record, enabled, entries, signal) {
     await this.publisher.stop(); this.publisher.publishing = false; this.stats.uploadSpeed = 0;
-    if (!enabled) { job.sharing = false; this.persist(); }
+    if (!enabled) { record.sharing = false; this.persist(); }
     try {
       await this.publisher.ensure();
-      if (enabled) {
-        const boundary = 'frostbyte-' + randomUUID();
-        const files = job.files;
-        const self = this;
-        async function* body() {
-          for (const file of files) {
-            signal.throwIfAborted();
-            const target = await self.checkFolders(job, file.path);
-            if (await fileHash(target, undefined, { signal }) !== file.hash) throw new Error('An IPFS file changed. Download it again before sharing.');
-            const stat = await regular(target), handle = await fs.open(target, 'r');
-            try {
-              if (!same(stat, await handle.stat())) throw new Error('The shared file changed while opening.');
-              yield Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${encodeURIComponent(file.path)}"\r\nContent-Type: application/octet-stream\r\n\r\n`);
-              const sum = createHash('sha256');
-              for await (const chunk of handle.createReadStream({ autoClose: false })) { signal.throwIfAborted(); sum.update(chunk); yield chunk; }
-              if (sum.digest('hex') !== file.hash) throw new Error('The shared file changed during import.');
-              yield Buffer.from('\r\n');
-            } finally { await handle.close(); }
-          }
-          yield Buffer.from(`--${boundary}--\r\n`);
-        }
-        const response = await this.publisher.request('add', { pin: true, 'wrap-with-directory': true, ...SHARE_IMPORT, progress: false }, { signal, body: body(), headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary }, timeout: 24 * 60 * 60_000 });
-        let text = '';
-        for await (const chunk of response.body) { text += Buffer.from(chunk).toString(); if (text.length > 4 * 1024 * 1024) throw new Error('IPFS publish response exceeds the limit.'); }
-        const rows = text.trim().split('\n').map(line => JSON.parse(line));
-        job.shareCid = parseIpfsSource(rows.at(-1)?.Hash).cid;
-      }
-      job.sharing = enabled;
-      const permitted = new Set([...this.jobs.values()].filter(j => j.sharing).map(j => j.shareCid));
+      if (enabled) record.shareCid = await this.importCollection(entries(), signal);
+      record.sharing = enabled;
+      const permitted = new Set(this.shared().map(row => row.shareCid));
       const pins = await this.publisher.json('pin/ls', { type: 'recursive' });
-      for (const cid of Object.keys(pins.Keys || {})) if (!permitted.has(cid)) await this.publisher.json('pin/rm', { arg: cid });
-      if (enabled) await this.publisher.json('pin/add', { arg: job.shareCid });
+      for (const cid of Object.keys(pins.Keys || {})) if (!permitted.has(cid) && !this.keepPins.has(cid)) await this.publisher.json('pin/rm', { arg: cid });
+      if (enabled) await this.publisher.json('pin/add', { arg: record.shareCid });
       const gc = await this.publisher.request('repo/gc', {}, { signal, timeout: 30 * 60_000 });
       await drainGc(gc);
       this.persist(); await this.publisher.stop();
       if (permitted.size && !this.stopping) { this.publisher.publishing = true; await this.publisher.ensure(); }
-    } catch (error) { job.sharing = false; await this.publisher.stop(); this.publisher.publishing = false; this.persist(); throw error; }
+    } catch (error) { record.sharing = false; await this.publisher.stop(); this.publisher.publishing = false; this.persist(); throw error; }
     this.emit('change', this.snapshot());
   }
   async clearCache() {
@@ -423,11 +563,27 @@ export class IpfsTransfers extends EventEmitter {
           await this.requireDestination(job.destination); await directory(job.destination, job.rootIdentity);
           await directory(path.join(job.destination, job.folder), job.folderIdentity);
           let missing = 0;
-          for (const file of job.files) { try { const stat = await regular(path.join(job.destination, job.folder, file.path)); if (stat.size !== file.size) missing++; } catch { missing++; } }
+          for (const file of job.files) {
+            try {
+              // A user may hard-link a completed file into another folder.
+              // Its bytes are still the ones we verified; count it present.
+              const stat = await regular(path.join(job.destination, job.folder, file.path), undefined, null);
+              if (stat.size !== file.size) missing++;
+            } catch { missing++; }
+          }
           job.available = missing === 0; job.missingFiles = missing;
         } catch { job.available = false; job.missingFiles = job.files.length; }
       }
     } finally { this.checkingInventory = false; }
+  }
+  // Background polling uses this throttled wrapper; callers that explicitly
+  // refresh (including tests and the inventory probe) stay authoritative.
+  async sampleInventoryLazy() {
+    if (this.checkingInventory || this.stopping) return;
+    const now = Date.now();
+    if (now - (this.lastInventorySample || 0) < 30_000) return;
+    this.lastInventorySample = now;
+    await this.sampleInventory();
   }
   async sampleStats() {
     if (!this.publisher.url || !this.publisher.publishing || this.polling) return;

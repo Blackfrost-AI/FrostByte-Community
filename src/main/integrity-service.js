@@ -56,7 +56,7 @@ function validResult(value) {
 }
 
 export class IntegrityRegistry {
-  #store; #cache = new Map(); #inflight = new Map();
+  #store; #cache = new Map(); #inflight = new Map(); #dirty = new Set();
   #analyze; #verify; #resolve;
 
   constructor(store, { analyzeFileSafety = analyzeSafety, verifyAgainstUpstream = verifyUpstream, resolveItem } = {}) {
@@ -72,7 +72,21 @@ export class IntegrityRegistry {
     }
   }
 
-  get(id) { return this.#cache.get(id) ?? null; }
+  get(id) {
+    this.#flushDirty();
+    return this.#cache.get(id) ?? null;
+  }
+
+  // A failed store write must not silently strand a confirmed risky verdict in
+  // RAM only — the restart re-seed gate is cache-only and would miss it. Retry
+  // on the next read/snapshot so a transient disk-full/permission error heals.
+  #flushDirty() {
+    if (!this.#dirty.size || !this.#store?._commitStateFields) return;
+    try {
+      this.#store._commitStateFields({ aeonIntegrity: Object.fromEntries(this.#cache) });
+      this.#dirty.clear();
+    } catch { /* remains dirty for the next read */ }
+  }
 
   /** Copy a confirmed (done) verdict to sibling ids that name the same bytes
    * (e.g. scan: → shared: / inventory id). The restart re-seed gate is
@@ -92,6 +106,7 @@ export class IntegrityRegistry {
 
   /** Compact summaries for every scanned id, for the renderer state snapshot. */
   snapshot() {
+    this.#flushDirty();
     const rows = Object.create(null);
     for (const id of this.#cache.keys()) { const summary = this.summary(id); if (summary) rows[id] = summary; }
     return rows;
@@ -205,8 +220,8 @@ export class IntegrityRegistry {
   #persist(id, result) {
     this.#cache.set(id, result);
     const all = Object.fromEntries(this.#cache);
-    try { this.#store?._commitStateFields({ aeonIntegrity: all }); }
-    catch { /* cache still valid in memory; persistence retried on next scan */ }
+    try { this.#store?._commitStateFields({ aeonIntegrity: all }); this.#dirty.clear(); }
+    catch { this.#dirty.add(id); }
   }
 }
 
@@ -242,7 +257,16 @@ async function readCard(root) {
       const stat = await handle.stat();
       if (!stat.isFile() || stat.size > 1024 * 1024) return null;
       const buffer = Buffer.alloc(stat.size);
-      await handle.read(buffer, 0, stat.size, 0);
+      // A single read is not guaranteed to return the whole file, even for a
+      // small regular file. Read until the buffer is full so a short read
+      // cannot silently turn into malformed JSON and a missing anchor.
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+      if (offset !== buffer.length) return null;
       const card = JSON.parse(buffer.toString('utf8'));
       return card && typeof card === 'object' && !Array.isArray(card) ? card : null;
     } finally { await handle.close().catch(() => {}); }

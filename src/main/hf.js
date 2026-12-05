@@ -95,6 +95,30 @@ export class HfNotFoundError extends Error {
   }
 }
 
+const HF_RETRY_DELAYS_MS = Object.freeze([5000, 30000, 120000]);
+
+/** Decide whether a failed HuggingFace transfer should resume automatically.
+ * Bounded (3 attempts), never for user cancellation, auth prompts, path
+ * boundary refusals, or deterministic local failures (ENOSPC/permissions). */
+export function planHfRetry(error, attempt = 0) {
+  if (!Number.isSafeInteger(attempt) || attempt < 0 || attempt >= HF_RETRY_DELAYS_MS.length) return null;
+  if (error?.name === 'AbortError' || error?.code === 'FROSTBYTE_HF_PATH_BOUNDARY') return null;
+  if (error instanceof HfAuthError) return null;
+  const status = Number(error?.status);
+  if (Number.isInteger(status) && status >= 400 && status < 500 && status !== 408 && status !== 429) return null;
+  const code = String(error?.code || '');
+  if (/^(?:EACCES|EPERM|EROFS|ENOSPC|EDQUOT|EISDIR|ENOTDIR|EMFILE|ENFILE)$/.test(code)) return null;
+  const message = String(error?.message ?? error ?? '');
+  if (/not enough free space|path boundary|approved download folder|already exists at the HuggingFace destination/i.test(message)) return null;
+  const transientCode = /^(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|EPIPE)$/.test(code);
+  const transientStatus = Number.isInteger(status)
+    && (status === 408 || status === 429 || status >= 500);
+  const transientMessage = /\b(?:HTTP|API|returned)\s+(?:408|429|5\d\d)\b/i.test(message)
+    || /timed out|timeout|stalled|fetch failed|network|socket|connection|temporary failure/i.test(message);
+  if (!transientCode && !transientMessage && !transientStatus) return null;
+  return { attempt: attempt + 1, delayMs: HF_RETRY_DELAYS_MS[attempt] };
+}
+
 const enc = (p) => String(p ?? '').split('/').filter(Boolean).map(encodeURIComponent).join('/');
 
 async function responseJson(response, maxBytes = MAX_HF_JSON_BYTES) {
@@ -247,15 +271,109 @@ function pathBoundaryError(message) {
   return Object.assign(new Error(message), { code: 'FROSTBYTE_HF_PATH_BOUNDARY' });
 }
 
+const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'ENOSYS', 'EOPNOTSUPP', 'EXDEV']);
+
+/** Atomic no-replace publication. Hardlinks are preferred because they prove
+ * identity; filesystems that do not support them (exFAT/FAT32, many network
+ * mounts) get a copy that still must never overwrite an existing target.
+ * `reserveBytes` is checked only after hardlink support is known to be absent,
+ * because the copy needs a second full allocation while the source still exists. */
+async function publishNoReplace(source, target, { reserveBytes = 0 } = {}) {
+  try {
+    await fs.promises.link(source, target);
+    return { linked: true };
+  }
+  catch (error) {
+    if (!NO_HARDLINK_CODES.has(error?.code)) throw error;
+  }
+  if (Number.isSafeInteger(reserveBytes) && reserveBytes > 0) {
+    try {
+      const space = await fs.promises.statfs(path.dirname(target));
+      const available = BigInt(space.bavail) * BigInt(space.bsize);
+      if (BigInt(reserveBytes) > available) throw new Error('There is not enough free space to finalize this HuggingFace file. Free disk space and retry.');
+    } catch (error) {
+      if (/not enough free space/.test(error.message)) throw error;
+      // Some network filesystems do not expose statfs; the copy still enforces
+      // its own no-replace behavior and the OS reports a real ENOSPC.
+    }
+  }
+  await fs.promises.copyFile(source, target, fs.constants.COPYFILE_EXCL);
+  return { linked: false };
+}
+
+async function hashFileAtPath(target, algorithm, prefix = '') {
+  const handle = await fs.promises.open(target, 'r');
+  try {
+    const hash = crypto.createHash(algorithm);
+    if (prefix) hash.update(prefix);
+    const stream = handle.createReadStream({ start: 0, autoClose: false });
+    for await (const chunk of stream) hash.update(chunk);
+    return hash.digest('hex');
+  } finally { await handle.close(); }
+}
+
 function validateRegularFile(stat, label, { links = 1 } = {}) {
   const wrongLinks = links === 1 ? stat?.nlink > 1 : stat?.nlink !== links;
   if (!stat?.isFile() || stat.isSymbolicLink?.() || wrongLinks) throw pathBoundaryError(`${label} must be a regular, unlinked file.`);
   return stat;
 }
 
-async function optionalSafeFile(target, label) {
-  try { return validateRegularFile(await fs.promises.lstat(target), label); }
+async function optionalSafeFile(target, label, { allowHardlink = false } = {}) {
+  try {
+    const stat = await fs.promises.lstat(target);
+    if (allowHardlink && stat.isFile() && !stat.isSymbolicLink() && (stat.nlink === 1 || stat.nlink === 2)) return stat;
+    return validateRegularFile(stat, label);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+// A completed publish can leave both names present: a normal partial is
+// unlinked (nlink 1), while the crash window after link() has nlink 2.
+async function optionalPartialFile(target, label) {
+  try {
+    const stat = await fs.promises.lstat(target);
+    if (!stat.isFile() || stat.isSymbolicLink() || (stat.nlink !== 1 && stat.nlink !== 2)) {
+      throw pathBoundaryError(`${label} must be a regular, unlinked file.`);
+    }
+    return stat;
+  } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+// writeSidecar publishes its temporary name with a hard link before it
+// unlinks that temporary name. A crash in that window leaves two links with
+// the exact generated `.tmp-<pid>-<uuid>` alias. Recognize only that shape
+// here; an arbitrary hard link must still fail the ordinary sidecar policy.
+const SIDECAR_TEMP_SUFFIX = /^\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+async function validateSidecarFile(target, stat, label) {
+  if (!stat?.isFile() || stat.isSymbolicLink?.() || (stat.nlink !== 1 && stat.nlink !== 2)) {
+    throw pathBoundaryError(`${label} must be a regular, unlinked file.`);
+  }
+  if (stat.nlink === 1) return stat;
+  const parent = path.dirname(target);
+  const prefix = `${path.basename(target)}.tmp-`;
+  let names;
+  try { names = await fs.promises.readdir(parent); }
   catch (error) {
+    if (error.code === 'ENOENT') throw pathBoundaryError(`${label} must be a regular, unlinked file.`);
+    throw error;
+  }
+  let aliases = 0;
+  for (const name of names) {
+    if (!name.startsWith(prefix) || !SIDECAR_TEMP_SUFFIX.test(name.slice(prefix.length))) continue;
+    let alias;
+    try { alias = await fs.promises.lstat(path.join(parent, name)); }
+    catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    if (alias.isFile() && !alias.isSymbolicLink() && alias.nlink === 2 && sameObject(stat, alias)) aliases++;
+  }
+  if (aliases !== 1) throw pathBoundaryError(`${label} must be a regular, unlinked file.`);
+  return stat;
+}
+async function optionalSidecarFile(target, label) {
+  try {
+    return await validateSidecarFile(target, await fs.promises.lstat(target), label);
+  } catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
@@ -336,14 +454,14 @@ async function verifyParent(boundary) {
 }
 
 async function readSidecar(target, boundary) {
-  const before = await optionalSafeFile(target, 'The HuggingFace resume sidecar');
+  const before = await optionalSidecarFile(target, 'The HuggingFace resume sidecar');
   if (!before) return null;
   if (before.size > MAX_HF_SIDECAR_BYTES) throw pathBoundaryError('The HuggingFace resume sidecar is unexpectedly large.');
   await verifyParent(boundary);
   const handle = await fs.promises.open(target, fs.constants.O_RDONLY | NOFOLLOW | CLOEXEC);
   try {
-    const opened = validateRegularFile(await handle.stat(), 'The HuggingFace resume sidecar');
-    const linked = validateRegularFile(await fs.promises.lstat(target), 'The HuggingFace resume sidecar');
+    const opened = await validateSidecarFile(target, await handle.stat(), 'The HuggingFace resume sidecar');
+    const linked = await validateSidecarFile(target, await fs.promises.lstat(target), 'The HuggingFace resume sidecar');
     if (!sameObject(before, opened) || !sameObject(opened, linked)) throw pathBoundaryError('The HuggingFace resume sidecar changed while it was opened.');
     if (opened.size > MAX_HF_SIDECAR_BYTES) throw pathBoundaryError('The HuggingFace resume sidecar is unexpectedly large.');
     await verifyParent(boundary);
@@ -357,8 +475,8 @@ async function readSidecar(target, boundary) {
       position += bytesRead;
     }
     if (position > MAX_HF_SIDECAR_BYTES) throw pathBoundaryError('The HuggingFace resume sidecar is unexpectedly large.');
-    const after = validateRegularFile(await handle.stat(), 'The HuggingFace resume sidecar');
-    const afterLink = validateRegularFile(await fs.promises.lstat(target), 'The HuggingFace resume sidecar');
+    const after = await validateSidecarFile(target, await handle.stat(), 'The HuggingFace resume sidecar');
+    const afterLink = await validateSidecarFile(target, await fs.promises.lstat(target), 'The HuggingFace resume sidecar');
     if (!sameObject(opened, after) || !sameObject(after, afterLink)) throw pathBoundaryError('The HuggingFace resume sidecar changed while it was read.');
     await verifyParent(boundary);
     return { text: Buffer.concat(chunks, position).toString('utf8'), identity: after };
@@ -386,7 +504,7 @@ function parseSidecar(saved) {
 
 async function writeSidecar(target, value, boundary, existing) {
   if (existing) {
-    const current = await optionalSafeFile(target, 'The HuggingFace resume sidecar');
+    const current = await optionalSidecarFile(target, 'The HuggingFace resume sidecar');
     if (!sameObject(existing, current)) throw pathBoundaryError('The HuggingFace resume sidecar changed before the download resumed.');
     await verifyParent(boundary);
     return current;
@@ -409,16 +527,18 @@ async function writeSidecar(target, value, boundary, existing) {
     }
     opened = completed;
     await verifyParent(boundary);
-    await fs.promises.link(temporary, target); // atomic no-replace publication
-    linked = true;
-    const written = validateRegularFile(await fs.promises.lstat(target), 'The HuggingFace resume sidecar', { links: 2 });
-    const held = validateRegularFile(await handle.stat(), 'The temporary HuggingFace resume sidecar', { links: 2 });
-    if (!sameObject(opened, written) || !sameObject(held, written) || written.size !== opened.size) throw pathBoundaryError('The HuggingFace resume sidecar changed while it was saved.');
+    // Atomic no-replace publication, or a verified copy on filesystems
+    // that do not support hardlinks.
+    ({ linked } = await publishNoReplace(temporary, target));
+    const expectedLinks = linked ? { links: 2 } : undefined;
+    const written = validateRegularFile(await fs.promises.lstat(target), 'The HuggingFace resume sidecar', expectedLinks);
+    const held = validateRegularFile(await handle.stat(), 'The temporary HuggingFace resume sidecar', expectedLinks);
+    if ((linked && (!sameObject(opened, written) || !sameObject(held, written))) || written.size !== opened.size) throw pathBoundaryError('The HuggingFace resume sidecar changed while it was saved.');
     await verifyParent(boundary);
     await fs.promises.unlink(temporary);
     const final = validateRegularFile(await fs.promises.lstat(target), 'The HuggingFace resume sidecar');
     const finalHeld = validateRegularFile(await handle.stat(), 'The HuggingFace resume sidecar');
-    if (!sameObject(opened, final) || !sameObject(finalHeld, final) || final.size !== opened.size) throw pathBoundaryError('The HuggingFace resume sidecar changed during publication.');
+    if ((linked && (!sameObject(opened, final) || !sameObject(finalHeld, final))) || final.size !== opened.size) throw pathBoundaryError('The HuggingFace resume sidecar changed during publication.');
     await handle.close(); handle = null;
     await verifyParent(boundary);
     return final;
@@ -469,19 +589,30 @@ async function publishPart(part, dest, handle, identity, expectedSize, boundary)
   let linked = false;
   let sourceRemoved = false;
   try {
-    await fs.promises.link(part, dest); // atomic no-replace publication
-    linked = true;
-    const published = validateRegularFile(await fs.promises.lstat(dest), 'The completed HuggingFace file', { links: 2 });
-    const held = validateRegularFile(await handle.stat(), 'The completed HuggingFace file', { links: 2 });
-    if (!sameObject(identity, published) || !sameObject(held, published) || published.size !== expectedSize) {
-      throw pathBoundaryError('The completed HuggingFace file changed during publication.');
+    // Atomic no-replace publication, or a verified copy when the
+    // destination filesystem does not support hardlinks.
+    ({ linked } = await publishNoReplace(part, dest, { reserveBytes: expectedSize }));
+    if (linked) {
+      const published = validateRegularFile(await fs.promises.lstat(dest), 'The completed HuggingFace file', { links: 2 });
+      const held = validateRegularFile(await handle.stat(), 'The completed HuggingFace file', { links: 2 });
+      if (!sameObject(identity, published) || !sameObject(held, published) || published.size !== expectedSize) {
+        throw pathBoundaryError('The completed HuggingFace file changed during publication.');
+      }
+    } else {
+      // A copy has its own inode, so identity must be proven from the copied
+      // bytes and the source descriptor rather than from link count.
+      const published = validateRegularFile(await fs.promises.lstat(dest), 'The completed HuggingFace file');
+      if (published.size !== expectedSize) throw pathBoundaryError('The completed HuggingFace file changed during publication.');
+      const sourceHash = await hashOpenFile(handle, 'sha256', '', undefined);
+      const copiedHash = await hashFileAtPath(dest, 'sha256');
+      if (sourceHash !== copiedHash) throw pathBoundaryError('The completed HuggingFace copy did not match the downloaded bytes.');
     }
     await verifyParent(boundary);
     await fs.promises.unlink(part);
     sourceRemoved = true;
     const final = validateRegularFile(await fs.promises.lstat(dest), 'The completed HuggingFace file');
     const finalHeld = validateRegularFile(await handle.stat(), 'The completed HuggingFace file');
-    if (!sameObject(identity, final) || !sameObject(finalHeld, final) || final.size !== expectedSize) {
+    if ((linked && (!sameObject(identity, final) || !sameObject(finalHeld, final))) || final.size !== expectedSize) {
       throw pathBoundaryError('The completed HuggingFace file changed during finalization.');
     }
     await verifyParent(boundary);
@@ -822,12 +953,84 @@ async function downloadFile({
   requestTimeoutMs = timeoutMs(requestTimeoutMs, HF_REQUEST_TIMEOUT_MS, 'request');
   idleTimeoutMs = timeoutMs(idleTimeoutMs, HF_DOWNLOAD_IDLE_TIMEOUT_MS, 'idle');
   const part = partFile(dest), sidecar = metaFile(dest);
-  const partBefore = await optionalSafeFile(part, 'The HuggingFace partial download');
-  const destinationBefore = await optionalSafeFile(dest, 'The HuggingFace destination');
-  if (destinationBefore) throw pathBoundaryError('A file already exists at the HuggingFace destination. Move or remove it before downloading.');
+  const partBefore = await optionalPartialFile(part, 'The HuggingFace partial download');
+  // A crash during hardlink publication legitimately leaves two names with
+  // nlink 2; ordinary pre-existing destinations are still checked below.
+  const destinationBefore = await optionalSafeFile(dest, 'The HuggingFace destination', { allowHardlink: true });
   let meta, savedSidecar;
   const savedMeta = await readSidecar(sidecar, boundary);
   if (savedMeta !== null) { meta = parseSidecar(savedMeta); savedSidecar = savedMeta.identity; }
+  // The only accepted hardlinked partial is the post-publish crash shape
+  // handled below: a final file and its matching sidecar must also exist.
+  if (partBefore && partBefore.nlink === 2 && !(destinationBefore && savedMeta)) {
+    throw pathBoundaryError('The HuggingFace partial must be a regular, unlinked file.');
+  }
+  if (destinationBefore) {
+    // Post-publish crash window: the final file exists and the resume
+    // sidecar remains, but the partial was already removed. Recognize it
+    // without re-downloading when the pinned metadata and published bytes
+    // prove it is the same file. An unrelated pre-existing destination has
+    // no sidecar and still fails before any network access.
+    if (savedMeta && meta.repoId === repoId && meta.revision === revision
+      && meta.filePath === filePath && destinationBefore.size === meta.total
+      && (!partBefore || partBefore.size === meta.total)) {
+      const resolved = await resolveFile({ repoId, revision, filePath, token, signal, requestTimeoutMs });
+      if (resolved.etag === meta.etag) {
+        let verified = false;
+        let algorithm = '', prefix = '', expected = '';
+        try {
+          if (/^[a-f0-9]{64}$/i.test(meta.etag)) {
+            algorithm = 'sha256'; expected = meta.etag.toLowerCase();
+          } else if (/^[a-f0-9]{40}$/i.test(meta.etag)) {
+            algorithm = 'sha1'; prefix = `blob ${meta.total}\0`; expected = meta.etag.toLowerCase();
+          } else if (/^[a-f0-9]{64}$/i.test(expectedSha256 || '')) {
+            algorithm = 'sha256'; expected = String(expectedSha256).toLowerCase();
+          }
+          if (algorithm) {
+            verified = await hashFileAtPath(dest, algorithm, prefix) === expected;
+            // Both files can exist when the process stopped between
+            // publication and partial cleanup. They must be the same bytes
+            // before the partial can be removed.
+            if (verified && partBefore) {
+              verified = await hashFileAtPath(part, algorithm, prefix) === expected;
+            }
+          }
+        } catch (error) { if (error.code !== 'FROSTBYTE_HF_PATH_BOUNDARY') throw error; }
+        if (verified) {
+          const currentSidecar = await optionalSidecarFile(sidecar, 'The HuggingFace resume sidecar');
+          if (sameObject(savedSidecar, currentSidecar)) {
+            if (partBefore) await fs.promises.unlink(part);
+            await fs.promises.unlink(sidecar);
+            await verifyParent(boundary);
+            onProgress?.({ downloaded: meta.total, total: meta.total, speedBps: 0, etaMs: 0 });
+            return { path: requestedDest, bytes: meta.total, partial: false };
+          }
+        }
+      }
+    }
+    else if (!partBefore) {
+      // Last step of publication: the final file exists and the sidecar was
+      // already removed just before exit. It is safe to adopt only when the
+      // pinned remote metadata and the on-disk bytes both verify.
+      const resolved = await resolveFile({ repoId, revision, filePath, token, signal, requestTimeoutMs });
+      const expectedBytes = expectedSize === undefined ? resolved.size : fileSize(expectedSize, 'expected file size');
+      if (expectedBytes !== null && destinationBefore.size === expectedBytes && resolved.etag) {
+        let algorithm = '', prefix = '', expected = '';
+        if (/^[a-f0-9]{64}$/i.test(resolved.etag)) {
+          algorithm = 'sha256'; expected = resolved.etag.toLowerCase();
+        } else if (/^[a-f0-9]{40}$/i.test(resolved.etag)) {
+          algorithm = 'sha1'; prefix = `blob ${expectedBytes}\0`; expected = resolved.etag.toLowerCase();
+        } else if (/^[a-f0-9]{64}$/i.test(expectedSha256 || '')) {
+          algorithm = 'sha256'; expected = String(expectedSha256).toLowerCase();
+        }
+        if (algorithm && await hashFileAtPath(dest, algorithm, prefix) === expected) {
+          onProgress?.({ downloaded: expectedBytes, total: expectedBytes, speedBps: 0, etaMs: 0 });
+          return { path: requestedDest, bytes: expectedBytes, partial: false };
+        }
+      }
+    }
+    throw pathBoundaryError('A file already exists at the HuggingFace destination. Move or remove it before downloading.');
+  }
   if (meta && !partBefore) throw pathBoundaryError('The HuggingFace resume sidecar has no matching partial and was preserved.');
   if (partBefore && !meta) throw pathBoundaryError('The HuggingFace partial has no valid resume sidecar and was preserved.');
   if (meta && (meta.repoId !== repoId || meta.revision !== revision || meta.filePath !== filePath)) {
@@ -988,7 +1191,7 @@ async function downloadFile({
     signal?.throwIfAborted();
     await verifyOpenPart(file, part, partIdentity, boundary);
     await publishPart(part, dest, file, partIdentity, downloaded, boundary);
-    const sidecarNow = await optionalSafeFile(sidecar, 'The HuggingFace resume sidecar');
+    const sidecarNow = await optionalSidecarFile(sidecar, 'The HuggingFace resume sidecar');
     if (!sameObject(sidecarIdentity, sidecarNow)) throw pathBoundaryError('The HuggingFace resume sidecar changed during the download.');
     await fs.promises.unlink(sidecar);
     await verifyParent(boundary);

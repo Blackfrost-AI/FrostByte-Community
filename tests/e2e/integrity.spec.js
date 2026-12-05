@@ -326,6 +326,63 @@ test('a completed p2p download is integrity-gated before it keeps seeding: risky
   }
 });
 
+test('with sharing on both networks turned on, a completed download is mirrored to IPFS only after it passes its gates', async () => {
+  test.setTimeout(180_000);
+  test.skip(!fs.existsSync(path.resolve(`build/ipfs-runtime/${process.platform}-${process.arch}/runtime.json`)), 'needs the staged IPFS runtime');
+  const riskySource = path.join(home, 'both-risky'), safeSource = path.join(home, 'both-safe');
+  fs.mkdirSync(riskySource); fs.mkdirSync(safeSource);
+  fs.writeFileSync(path.join(riskySource, 'config.json'), '{}\n');
+  fs.writeFileSync(path.join(riskySource, 'evil.pkl'), evilPickle());
+  fs.writeFileSync(path.join(safeSource, 'model.gguf'), gguf());
+  fs.writeFileSync(path.join(safeSource, 'config.json'), '{"safe":true}\n');
+  const seedRisky = new TorrentEngine({ dht: false, tracker: false, lsd: false });
+  const seedSafe = new TorrentEngine({ dht: false, tracker: false, lsd: false });
+  let tracker;
+  try {
+    const risky = await seedRisky.seed(riskySource), safe = await seedSafe.seed(safeSource);
+    const peer = engine => Buffer.from([127, 0, 0, 1, (engine.port >> 8) & 255, engine.port & 255]);
+    const peers = Buffer.concat([peer(seedRisky), peer(seedSafe)]);
+    tracker = http.createServer((req, res) => res.end(Buffer.concat([Buffer.from('d8:intervali60e5:peers12:'), peers, Buffer.from('e')])));
+    await new Promise(resolve => tracker.listen(0, '127.0.0.1', resolve));
+    await app.close(); app = null;
+    // The setting as a user who already approved it would have it saved.
+    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ downloadDir: destination, dhtEnabled: false, upnpEnabled: false,
+      confirmExitSeeding: false, seedOnComplete: true, seedBothNetworks: true, extraTrackers: `http://127.0.0.1:${tracker.address().port}/announce` }));
+    await launch();
+    await app.evaluate(({ dialog }) => {
+      const previous = dialog.showMessageBox;
+      globalThis.secondNetworkPrompts = 0;
+      dialog.showMessageBox = async (window, options) => {
+        if (/^Also (share|seed) this collection/.test(options?.message || '')) globalThis.secondNetworkPrompts++;
+        return options?.message === 'Find torrent peers?' ? { response: 1 } : previous.call(dialog, window, options);
+      };
+    });
+    const getState = () => page.evaluate(async () => (await window.frostbyte.getState()).data);
+    const addAndWaitDone = async (seeded, engine) => {
+      await page.locator('#omni').fill(seeded.magnetURI + `&x.pe=127.0.0.1:${engine.port}`);
+      await page.locator('#omni').press('Enter');
+      await expect(page.locator('#modal h3')).toHaveText('Add a download');
+      await page.locator('#modal-acts button.primary').click();
+      await expect(page.locator('#modal')).toBeHidden();
+      await expect.poll(async () => (await getState()).torrents.find(t => t.infoHash === seeded.infoHash)?.done, { timeout: 60000 }).toBe(true);
+    };
+    await addAndWaitDone(risky, seedRisky);
+    await expect.poll(async () => (await getState()).torrents.find(t => t.infoHash === risky.infoHash)?.paused, { timeout: 30000 }).toBe(true);
+    await addAndWaitDone(safe, seedSafe);
+    await expect.poll(async () => (await getState()).ipfs.mirrors.find(row => row.id === 'torrent:' + safe.infoHash)?.sharing, { timeout: 60000 }).toBe(true);
+    const state = await getState();
+    const mirrored = state.ipfs.mirrors.find(row => row.id === 'torrent:' + safe.infoHash);
+    expect(mirrored.shareCid).toMatch(/^bafy[a-z2-7]+$/); expect(mirrored.fileCount).toBe(2); expect(mirrored.root).toBe(path.join(destination, 'both-safe'));
+    expect(state.ipfs.mirrors.some(row => row.id === 'torrent:' + risky.infoHash)).toBe(false);
+    expect(state.torrents.find(t => t.infoHash === safe.infoHash).paused).toBe(false);
+    expect(await app.evaluate(() => globalThis.secondNetworkPrompts)).toBe(0);
+  } finally {
+    await seedRisky.destroy().catch(() => {});
+    await seedSafe.destroy().catch(() => {});
+    if (tracker) await new Promise(resolve => tracker.close(resolve));
+  }
+});
+
 test('a folder that changes while the share review is open is refused after approval (TOCTOU)', async () => {
   // Round-2 N8: the decision must rest on the bytes present AFTER approval,
   // never on the pre-dialog scan. One stub applies the current mutation at

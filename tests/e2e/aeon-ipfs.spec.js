@@ -7,6 +7,8 @@ import { KuboRuntime } from '../../src/main/ipfs-runtime.js';
 import { identifyDevice } from '../../src/shared/device-models.js';
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 import { originSigningBytes } from '../../src/shared/aeon-origin.js';
+import { TOPIC, buildAnnouncement, multibase } from '../../src/main/aeon-index.js';
+import { randomUUID } from 'node:crypto';
 let app, page, home;
 test.beforeEach(async () => {
   home = await fs.mkdtemp(path.join(os.tmpdir(), 'fb-aeon-ui-'));
@@ -143,7 +145,7 @@ test('real IPFS download reaches Transfers and My Models, and sharing can be swi
       const original = dialog.showMessageBox;
       globalThis.ipfsNativeReviews = [];
       dialog.showMessageBox = async (win, options) => {
-        if (['Look up this IPFS source?', 'Download these IPFS files?', 'Share this collection over IPFS?'].includes(options.message)) {
+        if (['Look up this IPFS source?', 'Download these IPFS files?', 'Share this collection over IPFS?', 'Also seed this collection over BitTorrent?'].includes(options.message)) {
           globalThis.ipfsNativeReviews.push(options); return { response: 1 };
         }
         return original(win, options);
@@ -175,12 +177,97 @@ test('real IPFS download reaches Transfers and My Models, and sharing can be swi
     await item.getByRole('switch').click();
     await expect(item.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
     await expect(item).toContainText('Copy IPFS link');
+    // The collection can also be seeded as a torrent, after its own review; its switch stops both.
+    const twin = item.getByRole('button', { name: /^Also on BitTorrent/ });
+    await expect(twin).toHaveAttribute('aria-pressed', 'false'); await expect(twin).toBeEnabled();
+    expect((await page.evaluate(() => window.frostbyte.getState())).data.torrents).toEqual([]);
+    await twin.click(); await expect(twin).toHaveAttribute('aria-pressed', 'true', { timeout: 30_000 });
+    const seeded = (await page.evaluate(() => window.frostbyte.getState())).data;
+    expect(seeded.torrents).toHaveLength(1); expect(seeded.torrents[0].dataPath).toBe(seeded.ipfs.downloads[0].dest);
+    expect(seeded.torrents[0].files.map(file => file.path.split('/').slice(1).join('/')).sort()).toEqual(['config.json', 'model-card.json', 'model.safetensors']);
+    await expect(item.getByRole('button', { name: 'Copy magnet link' })).toBeVisible();
     await item.getByRole('switch').click();
     await expect(item.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+    await expect.poll(async () => (await page.evaluate(() => window.frostbyte.getState())).data.torrents[0].paused).toBe(true);
+    await expect(twin).toHaveAttribute('aria-pressed', 'false'); await expect(twin).toBeDisabled();
     const state = await page.evaluate(() => window.frostbyte.getState());
     const job = state.data.ipfs.downloads[0];
     expect(await fs.readFile(path.join(job.dest, 'config.json'), 'utf8')).toBe('{"fixture":"electron-ipfs"}\n');
     const reviews = await app.evaluate(() => globalThis.ipfsNativeReviews);
-    expect(reviews.map(r => r.message)).toEqual(['Look up this IPFS source?', 'Download these IPFS files?', 'Share this collection over IPFS?']);
+    expect(reviews.map(r => r.message)).toEqual(['Look up this IPFS source?', 'Download these IPFS files?', 'Share this collection over IPFS?', 'Also seed this collection over BitTorrent?']);
   } finally { await source.stop(); }
+});
+
+test('AEON Model Share is off until reviewed, then lists an announced model in Transfers search and opens the reviewed IPFS download', async () => {
+  const binaryDirectory = path.resolve(`build/ipfs-runtime/${process.platform}-${process.arch}`);
+  const orb = new KuboRuntime({ directory: path.join(home, 'orb-node'), binaryDirectory, publishing: true, isolated: true, gossip: true });
+  const getState = async () => (await page.evaluate(() => window.frostbyte.getState())).data;
+  try {
+    // Off by default: no setting, no node, nothing to find.
+    const before = await getState();
+    expect(before.settings.modelShareListen).toBe(false); expect(before.settings.modelShareAnnounce).toBe(false);
+    expect(before.modelShare).toEqual({ listening: false, announcing: false, peers: 0, models: 0, announced: 0, error: '' });
+    await expect(fs.access(path.join(home, 'ipfs/receive/api'))).rejects.toThrow();
+    await page.locator('#nav [data-tab="transfers"]').click();
+    await page.locator('#omni').fill('example'); await expect(page.locator('#model-share-results')).toBeHidden();
+
+    await app.evaluate(({ dialog }) => {
+      const original = dialog.showMessageBox; globalThis.modelShareReviews = [];
+      dialog.showMessageBox = async (win, options) => {
+        if (options.message === 'Allow these system and network changes?') { globalThis.modelShareReviews.push(options.detail); return { response: globalThis.modelShareReviews.length === 1 ? 0 : 1 }; }
+        return original(win, options);
+      };
+    });
+    // A cancelled review changes nothing.
+    await page.evaluate(() => window.frostbyte.setSettings({ modelShareListen: true }));
+    expect((await getState()).settings.modelShareListen).toBe(false);
+    await expect(fs.access(path.join(home, 'ipfs/receive/api'))).rejects.toThrow();
+    await page.evaluate(() => window.frostbyte.setSettings({ modelShareListen: true }));
+    expect((await getState()).settings.modelShareListen).toBe(true);
+    const reviews = await app.evaluate(() => globalThis.modelShareReviews);
+    expect(reviews).toHaveLength(2); expect(reviews[1]).toContain('public announcement topic'); expect(reviews[1]).not.toContain('Announce what you share');
+
+    // An Orb on the same topic announces a model signed with the shared vector key.
+    await orb.ensure();
+    const vectors = JSON.parse(await fs.readFile(new URL('../fixtures/model-share-vectors.json', import.meta.url)));
+    const p = vectors.publication, orbId = (await orb.json('id')).ID;
+    const entry = JSON.stringify({ cid: p.cid, name: p.name, file: 'example-1b-q4.gguf', size_bytes: 1048576, sha256: p.sha256, card: { kind: 'llm', params: '1B', quant: 'Q4', license: 'apache-2.0' },
+      added_at_ms: p.added_at_ms, pub_key: p.signer, pub_name: 'orb-one', pub_sig: p.sig, btih: 'ab'.repeat(20) });
+    const text = buildAnnouncement({ peerId: orbId, label: 'orb-one', entries: [entry], now: Date.now() });
+    await expect.poll(async () => { try { await fs.access(path.join(home, 'ipfs/receive/api')); return true; } catch { return false; } }).toBe(true);
+    const config = JSON.parse(await fs.readFile(path.join(home, 'ipfs/receive/config')));
+    const port = (await fs.readFile(path.join(home, 'ipfs/receive/api'), 'utf8')).trim().split('/').at(-1);
+    const address = (await orb.json('id')).Addresses.find(a => a.startsWith('/ip4/127.0.0.1/'));
+    await expect.poll(async () => {
+      const joined = await fetch(`http://127.0.0.1:${port}/api/v0/swarm/connect?arg=${encodeURIComponent(address)}`, { method: 'POST', headers: { Authorization: 'Bearer ' + config.API.Authorizations.frostbyte.AuthSecret.slice(7) } }).catch(() => null);
+      await joined?.body?.cancel(); return joined?.ok === true;
+    }).toBe(true);
+    const boundary = 'e2e-' + randomUUID();
+    const body = Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="data"\r\n\r\n`), Buffer.from(text), Buffer.from(`\r\n--${boundary}--\r\n`)]);
+    await expect.poll(async () => {
+      const sent = await orb.request('pubsub/pub', { arg: multibase(TOPIC) }, { body, headers: { 'Content-Type': 'multipart/form-data; boundary=' + boundary } }); await sent.body?.cancel();
+      return (await getState()).modelShare.models;
+    }, { timeout: 30_000 }).toBe(1);
+
+    await page.locator('#omni').fill('example 1b');
+    const found = page.locator('#model-share-list .model-share-item');
+    await expect(found).toHaveCount(1, { timeout: 15_000 });
+    await expect(found).toContainText(p.name); await expect(found).toContainText('llm · 1B · Q4'); await expect(found).toContainText('Announced by 1 node');
+    await expect(found.locator('.inventory-origin')).toContainText(`Announcement signed by key ${p.signer.slice(0, 12)}…`);
+    await expect(found.locator('.inventory-origin')).toContainText('not verified until downloaded');
+    await expect(found.getByRole('button', { name: 'Download torrent…' })).toBeVisible();
+    expect((await getState()).ipfs.downloads).toEqual([]);
+    // Choosing it opens the existing IPFS dialog with that source; nothing starts without its reviews.
+    await found.getByRole('button', { name: 'Download from IPFS…' }).click();
+    await expect(page.locator('#modal')).toContainText('Download from IPFS');
+    await expect(page.locator('#ipfs-source')).toHaveValue('ipfs://' + p.cid);
+    await page.locator('#modal-acts .btn:not(.primary)').click();
+    await page.locator('#omni').fill('nothing-announced-like-this');
+    await expect(page.locator('#model-share-list .model-share-item')).toHaveCount(0); await expect(page.locator('#model-share-note')).toContainText('No announced model matches');
+
+    // Leaving stops the node's subscription and forgets what was heard.
+    await page.evaluate(() => window.frostbyte.setSettings({ modelShareListen: false }));
+    await expect.poll(async () => (await getState()).modelShare).toEqual({ listening: false, announcing: false, peers: 0, models: 0, announced: 0, error: '' });
+    await expect(page.locator('#model-share-results')).toBeHidden();
+  } finally { await orb.stop(); }
 });

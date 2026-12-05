@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderMarkdown, stripFrontMatter } from '../src/shared/markdown.js';
+import { approvedExternalUrl } from '../src/main/external-links.js';
 
 const ctx = { repo: 'org/model', revision: 'main' };
 const md = (text) => renderMarkdown(text, ctx);
@@ -87,12 +88,70 @@ test('keeps linked badges as images inside links', () => {
   }
 });
 
+test('emits only links the reviewed external-link policy can open', () => {
+  const out = md('[secure](https://example.com/docs) [plain](http://example.com/docs)');
+  assert.match(out.html, /data-href="https:\/\/example\.com\/docs"/);
+  assert.doesNotMatch(out.html, /data-href="http:/);
+  const branch = renderMarkdown('[config](config.json)', { repo: 'org/model', revision: 'feature/foo' });
+  assert.match(branch.html, /data-href="https:\/\/huggingface\.co\/org\/model\/blob\/feature\/foo\/config\.json"/);
+});
+
 test('resolves relative links to the repository and drops unsafe ones', () => {
   const out = md('[cfg](config.json) [sec](#usage) [up](../../etc) [abs](https://huggingface.co/docs)');
   assert.match(out.html, /data-href="https:\/\/huggingface\.co\/org\/model\/blob\/main\/config\.json"/);
   assert.match(out.html, /data-href="https:\/\/huggingface\.co\/docs"/);
   assert.doesNotMatch(out.html, /etc/);
   assert.doesNotMatch(out.html, /data-href="#usage"/);
+});
+
+test('preserves model-card entities as text without double escaping', () => {
+  const out = md('&copy; &#169; &#xA9; &nbsp; &rarr; &lt;b&gt; &amp;');
+  for (const entity of ['&copy;', '&#169;', '&#xA9;', '&nbsp;', '&rarr;', '&lt;', '&gt;', '&amp;']) {
+    assert.ok(out.html.includes(entity), `${entity} should remain a browser-decoded entity: ${out.html}`);
+  }
+  assert.doesNotMatch(out.html, /&amp;copy;/);
+  assert.doesNotMatch(out.html, /&amp;lt;/);
+  const code = md('`&copy; &lt;`');
+  assert.match(code.html, /<code>&amp;copy; &amp;lt;<\/code>/, 'code spans stay literal');
+});
+
+test('keeps links with nested inline markup and raw table cell boundaries', () => {
+  const out = md('<a href="https://example.com"><strong>Example</strong></a>\n\n<table><tr><td>A</td><td>B</td></tr></table>');
+  const entityUrl = md('<a href="https://example.com/x?a=1&amp;b=2"><strong>query</strong></a>').html;
+  assert.match(entityUrl, /data-href="https:\/\/example\.com\/x\?a=1&amp;b=2"/);
+  const imageUrl = md('<a href="https://example.com/x?a=1&amp;b=2"><img alt="badge" src="https://cdn.example.com/i.png?x=1&amp;y=2"></a>');
+  assert.equal(imageUrl.images[0].url, 'https://cdn.example.com/i.png?x=1&y=2');
+  assert.match(imageUrl.html, /data-href="https:\/\/example\.com\/x\?a=1&amp;b=2"/);
+  assert.doesNotMatch(imageUrl.html, /&amp;amp;/);
+  assert.match(out.html, /data-href="https:\/\/example\.com\/">Example<\/a>/);
+  assert.match(out.html, /A\s*\|\s*B/, `cell content should not run together: ${out.html}`);
+  assert.doesNotMatch(out.html, /AB/);
+  const badge = md('<a href="https://chat.qwen.ai/"><strong>Chat</strong><img alt="Chat" src="https://img.shields.io/badge/chat-blue"/></a>');
+  assert.equal(badge.images.length, 1);
+  assert.match(badge.html, /<a href="#" class="md-link" data-href="https:\/\/chat\.qwen\.ai\/">Chat <span class="md-img" data-image="0"/);
+});
+
+test('every emitted absolute link is accepted by the external handoff policy', () => {
+  const out = md([
+    '[generic](https://example.com/docs)',
+    '[port](https://example.com:8443/docs)',
+    '[dotless](https://example/docs)',
+    '[hf docs](https://huggingface.co/docs)',
+    '[hf root](https://huggingface.co/owner/model)',
+    '[hf deep](https://huggingface.co/owner/model/blob/main/config.json)',
+    '[terms](https://blackfrostai.com/frostbyte/terms)',
+    '[other official](https://blackfrostai.com/other)',
+    '[frostbyte extra](https://frostbyte.si/admin/extra)',
+    '[github](https://github.com/org/repo#readme)',
+    '<a href="https://example.com"><strong>nested</strong></a>',
+  ].join('\n\n'));
+  const hrefs = [...out.html.matchAll(/data-href="([^"]*)"/g)].map(match => match[1]);
+  assert.ok(!hrefs.includes('https://example.com:8443/docs'), 'non-default-port link should not render');
+  assert.ok(!hrefs.includes('https://example/docs'), 'dotless hostname should not render');
+  assert.ok(hrefs.includes('https://huggingface.co/docs'), 'the documented HF docs path should remain usable');
+  assert.ok(!hrefs.includes('https://blackfrostai.com/other'), 'unapproved official paths should not render');
+  assert.ok(!hrefs.includes('https://frostbyte.si/admin/extra'));
+  for (const href of hrefs) assert.doesNotThrow(() => approvedExternalUrl(href), href);
 });
 
 test('keeps text from stripped HTML, handles <br>, and stays bounded', () => {

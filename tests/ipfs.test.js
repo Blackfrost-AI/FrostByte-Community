@@ -93,6 +93,40 @@ test('real isolated Kubo: selected files, inventory state, explicit publishing, 
   } finally { await Promise.allSettled([manager.close(), source.stop(), viewer.stop()]); await fs.rm(home, { recursive: true, force: true }); }
 });
 
+test('inventory treats a completed file with a user-created hard link as present', async t => {
+  const home = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'frostbyte-ipfs-hardlink-inventory-')));
+  const stateDirectory = path.join(home, 'state');
+  await fs.mkdir(stateDirectory);
+  const manager = new IpfsTransfers({ directory: stateDirectory, binaryDirectory: path.join(home, 'no-runtime'), isolated: true });
+  try {
+    const destination = path.join(home, 'downloads'), folder = 'fixture', root = path.join(destination, folder);
+    await fs.mkdir(root, { recursive: true });
+    const bytes = Buffer.from('hard-linked completed model bytes');
+    const target = path.join(root, 'model.gguf'), alias = path.join(root, 'model-user-link.gguf');
+    await fs.writeFile(target, bytes);
+    try { await fs.link(target, alias); }
+    catch (error) {
+      if (['EPERM', 'EACCES', 'ENOTSUP', 'EXDEV'].includes(error.code)) { t.skip(`hardlinks unavailable: ${error.code}`); return; }
+      throw error;
+    }
+    const [rootStat, folderStat, fileStat] = await Promise.all([fs.stat(destination), fs.stat(root), fs.lstat(target)]);
+    assert.equal(fileStat.nlink, 2);
+    const id = 'ipfs:' + 'a'.repeat(64);
+    manager.jobs.set(id, {
+      id, status: 'done', destination, folder,
+      rootIdentity: { dev: rootStat.dev, ino: rootStat.ino },
+      folderIdentity: { dev: folderStat.dev, ino: folderStat.ino },
+      files: [{ path: 'model.gguf', size: bytes.length }], available: false, missingFiles: 1,
+    });
+    await manager.sampleInventory();
+    assert.equal(manager.record(id).available, true);
+    assert.equal(manager.record(id).missingFiles, 0);
+  } finally {
+    await manager.close();
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
+
 test('real IPFS pause, restart, publication recovery and missing-file reporting preserve the selected bytes', { skip: !available, timeout: 120_000 }, async () => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), 'frostbyte-ipfs-recovery-'));
   const source = new KuboRuntime({ directory: path.join(home, 'source'), binaryDirectory, publishing: true, isolated: true });
@@ -204,4 +238,57 @@ test('real Kubo: an Orb-signed model verifies, is re-shared under the Orb\'s CID
     assert.equal(manager.record(id).origin.status, 'verified'); assert.equal(manager.record(partialId).origin.reason, 'missing');
     assert.equal(manager.record(id).sharing, false, 'a verified origin never turns sharing on');
   } finally { await Promise.allSettled([manager.close(), orb.stop()]); await fs.rm(home, { recursive: true, force: true }); }
+});
+
+test('real Kubo: a finished local copy is mirrored under the CID an Orb produces, and only while it is turned on', { skip: !available, timeout: 120_000 }, async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'frostbyte-ipfs-mirror-'));
+  const orb = new KuboRuntime({ directory: path.join(home, 'orb'), binaryDirectory, publishing: true, isolated: true });
+  const viewer = new KuboRuntime({ directory: path.join(home, 'viewer'), binaryDirectory, isolated: true });
+  let manager = new IpfsTransfers({ directory: path.join(home, 'managed'), binaryDirectory, isolated: true });
+  const id = 'torrent:' + 'ab'.repeat(20);
+  try {
+    // What a completed torrent leaves on disk: a folder of exact files.
+    const root = await fs.realpath(home).then(real => path.join(real, 'Fixture model'));
+    await fs.mkdir(path.join(root, 'weights'), { recursive: true });
+    const content = { 'config.json': '{"fixture":true}\n', 'weights/model.safetensors': Buffer.alloc(2 * 1024 * 1024 + 11, 5), 'weights/empty.bin': '' };
+    const files = [], hashed = [];
+    for (const [name, value] of Object.entries(content)) {
+      const bytes = Buffer.from(value); await fs.writeFile(path.join(root, name), bytes);
+      files.push({ path: name, size: bytes.length }); hashed.push({ path: name, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
+    }
+    await orb.ensure(); await orb.stop();
+    const expected = (await orb.command(['add', '--offline', '-rQ', '--cid-version=1', '--raw-leaves=true', '--chunker=size-1048576', '--hash=sha2-256', '--', root])).stdout.trim();
+    await manager.load();
+    assert.deepEqual(manager.snapshot().mirrors, []);
+    await assert.rejects(manager.mirror('scan:anything', true, { root, name: 'x', files }), /Invalid saved IPFS mirror/);
+    await assert.rejects(manager.mirror(id, true, { root, name: 'x', files: [{ path: '../outside', size: 1 }] }));
+    assert.equal(manager.publisher.child, null, 'a refused request never starts the serving node');
+
+    await manager.mirror(id, true, { root, name: 'Fixture model', files });
+    const [shared] = manager.snapshot().mirrors;
+    assert.equal(shared.sharing, true); assert.equal(shared.shareCid, expected, 'the same files get the CID an Orb gets');
+    assert.equal(manager.sharedCid(hashed), expected, 'a release of these files can record the CID');
+    assert.deepEqual(JSON.parse(await fs.readFile(manager.mirrorFile)).map(row => [row.id, row.shareCid, row.files.map(file => file.hash)]), [[id, expected, hashed.map(file => file.sha256)]]);
+    await viewer.ensure();
+    await viewer.json('swarm/connect', { arg: (await manager.publisher.json('id')).Addresses.find(a => a.startsWith('/ip4/127.0.0.1/')) });
+    const fetched = await viewer.request('cat', { arg: `/ipfs/${expected}/weights/model.safetensors` });
+    assert.deepEqual(Buffer.from(await fetched.arrayBuffer()), content['weights/model.safetensors']);
+
+    await manager.mirror(id, false);
+    assert.equal(manager.publisher.child, null); assert.equal(manager.snapshot().mirrors[0].sharing, false); assert.equal(manager.sharedCid(hashed), '');
+    await manager.mirror(id, false);
+
+    // A file that changed since the download is never published, and the earlier record is kept.
+    await fs.appendFile(path.join(root, 'config.json'), 'edited');
+    await assert.rejects(manager.mirror(id, true, { root, name: 'Fixture model', files }), /changed since it was downloaded/);
+    assert.equal(manager.publisher.child, null); assert.equal(manager.snapshot().mirrors[0].sharing, false); assert.equal(manager.snapshot().mirrors[0].shareCid, expected);
+    await fs.rm(path.join(root, 'weights/empty.bin')); await fs.symlink(path.join(root, 'config.json'), path.join(root, 'weights/empty.bin'));
+    await assert.rejects(manager.mirror(id, true, { root, name: 'Fixture model', files: files.slice(1) }), /linked or is no longer a regular file/);
+
+    await manager.close();
+    manager = new IpfsTransfers({ directory: path.join(home, 'managed'), binaryDirectory, isolated: true });
+    await manager.load();
+    assert.deepEqual(manager.snapshot().mirrors.map(row => [row.id, row.shareCid, row.sharing]), [[id, expected, false]], 'a mirror is never served after a restart until it is turned on');
+    await manager.forgetMirror(id); assert.deepEqual(manager.snapshot().mirrors, []);
+  } finally { await Promise.allSettled([manager.close(), orb.stop(), viewer.stop()]); await fs.rm(home, { recursive: true, force: true }); }
 });

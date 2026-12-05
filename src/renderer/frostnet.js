@@ -431,5 +431,5 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
     });
   }
 
-  return { wire, search, openPublish, closePublish, closeDetail, render };
+  return { wire, search, openPublish, closePublish, closeDetail, render, openRecipe: (id) => openDetail(id) };
 }

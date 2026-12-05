@@ -63,10 +63,13 @@ export function remoteHfCredentialReview({ device, repoId, action }) {
   };
 }
 
-export function sensitiveSettingsReview({ openAtLogin, upnpEnabled }) {
+export function sensitiveSettingsReview({ openAtLogin, upnpEnabled, seedBothNetworks, modelShareListen, modelShareAnnounce }) {
   const changes = [];
   if (openAtLogin) changes.push('• Start FrostByte automatically when you sign in');
   if (upnpEnabled) changes.push('• Ask the router to expose FrostByte’s peer port with UPnP/NAT-PMP');
+  if (seedBothNetworks) changes.push('• Share on both BitTorrent and IPFS: whenever a collection on this computer is shared on one network, also publish it on the other, without asking again for each collection. A second copy of the files goes into the IPFS publishing cache, and public peers on both networks can fetch them until that collection’s sharing is turned off');
+  if (modelShareListen) changes.push('• Find models on the AEON Model Share network: this computer’s IPFS download node joins a public announcement topic and connects to the other nodes on it, now and each time FrostByte starts. Those nodes can see this computer’s network address. Nothing is downloaded or shared by this');
+  if (modelShareAnnounce) changes.push('• Announce what you share over IPFS on the AEON Model Share network: for each collection you are sharing over IPFS, its name, size, primary file hash, IPFS link and BitTorrent hash are sent to every node on that public topic, together with this computer’s IPFS peer ID and, if you have a publisher identity, its display name and public key. It announces only collections whose sharing is on');
   if (!changes.length) throw new Error('No sensitive settings change requires review.');
   return {
     type: 'warning',
@@ -75,6 +78,25 @@ export function sensitiveSettingsReview({ openAtLogin, upnpEnabled }) {
     cancelId: 0,
     message: 'Allow these system and network changes?',
     detail: changes.join('\n'),
+  };
+}
+
+/** One collection that is already shared, offered on the second network too.
+ * `network` is the network being added: 'ipfs' or 'bittorrent'. */
+export function secondNetworkReview({ network, name, location, fileCount, totalBytes }) {
+  if (!['ipfs', 'bittorrent'].includes(network) || !Number.isSafeInteger(fileCount) || fileCount < 1 || !Number.isSafeInteger(totalBytes) || totalBytes < 0) throw new Error('Invalid sharing review.');
+  const ipfs = network === 'ipfs';
+  const fields = { name: exactReviewText(name, 'Selected files', 1000), location: exactReviewText(location, 'Selected files') };
+  return {
+    type: 'warning',
+    buttons: ['Cancel', ipfs ? 'Share on IPFS too' : 'Seed on BitTorrent too'],
+    defaultId: 0,
+    cancelId: 0,
+    message: ipfs ? 'Also share this collection over IPFS?' : 'Also seed this collection over BitTorrent?',
+    summary: `${reviewLabel(name, 100)}\n${reviewLabel(location, 200)}\n${fileCount} file${fileCount === 1 ? '' : 's'} · ${reviewSize(totalBytes)}\n\n${ipfs
+      ? 'Copy these files into the IPFS publishing cache and offer them to public IPFS peers until sharing is turned off. This needs extra disk space.'
+      : 'Offer these files to the public torrent swarm until sharing is turned off.'} Only share files you’re allowed to redistribute.`,
+    detail: `Name: ${fields.name}\nLocation: ${fields.location}\nFiles: ${fileCount}\nBytes: ${totalBytes}\n\nThis collection is already shared on ${ipfs ? 'BitTorrent' : 'IPFS'}. This adds ${ipfs ? 'IPFS' : 'BitTorrent'} for this collection only. Turning its Sharing switch off stops both.`,
   };
 }
 

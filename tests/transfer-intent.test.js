@@ -92,3 +92,35 @@ test('engine intent rolls back when an update listener rejects pause or resume',
   assert.equal(torrent.paused, true); assert.equal(engine.userPaused.has(infoHash), true);
   assert.deepEqual(torrent._resumePeers, ['192.0.2.20:6881']);
 });
+
+test('an explicit resume overrides the low-space guard without re-pausing or warning', async () => {
+  const infoHash = 'd'.repeat(40);
+  const events = [];
+  const torrent = {
+    infoHash, paused: false, _diskFull: true, _explicitShare: false, _resumePeers: [], _peers: new Map(), wires: [],
+    path: process.cwd(),
+    pause() { this.paused = true; }, resume() { this.paused = false; }, addPeer() { return true; },
+  };
+  const engine = Object.create(TorrentEngine.prototype);
+  Object.assign(engine, {
+    client: { get: async () => torrent },
+    userPaused: new Set([infoHash]),
+    autoQueued: [],
+    _downloadPath: process.cwd(),
+    _pause() { throw new Error('the low-space guard must not pause an explicit resume'); },
+    _shape: value => ({
+      infoHash: value.infoHash, paused: value.paused, diskFull: !!value._diskFull,
+      length: Number.MAX_SAFE_INTEGER, downloaded: 0, explicitShare: !!value._explicitShare,
+    }),
+    emit(event, payload) {
+      if (event === 'torrent-error') throw new Error(`unexpected low-space warning: ${payload.message}`);
+      events.push(event);
+    },
+  });
+  const result = await engine.resume(infoHash);
+  assert.equal(result, true);
+  assert.equal(torrent.paused, false);
+  assert.equal(torrent._diskFull, true, 'the low-space status remains visible');
+  assert.equal(engine.userPaused.has(infoHash), false);
+  assert.deepEqual(events, ['updated']);
+});

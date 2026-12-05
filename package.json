@@ -3,7 +3,7 @@
   "productName": "FrostByte",
   "desktopName": "frostbyte",
   "frostbyteEdition": "community",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "description": "FrostByte — an agentic workspace, model manager, and peer-to-peer model network.",
   "bin": {
     "frostbyte": "src/cli/index.js"
@@ -34,7 +34,7 @@
     "dist:linux": "node scripts/build-ipfs-runtime.js linux-x64 && npm run build:licenses && npm run build:icon && npm run build:spark && electron-builder --linux --x64 --publish never",
     "test:packaged": "node scripts/test-packaged.js",
     "verify:installed": "node scripts/verify-installed.mjs",
-    "test:release": "node --test tests/version-sync.test.js tests/community-license.test.js tests/release-hardening.test.js tests/macos-signing-config.test.js tests/macos-identity.test.js tests/theme-assets.test.js tests/theme-credits.test.js tests/blackfrost-theme.test.js tests/jensen-theme.test.js tests/user-dashboard.test.js tests/release-process.test.js tests/linux-autostart.test.js tests/linux-packaging.test.js tests/release-signing.test.js",
+    "test:release": "node --test tests/version-sync.test.js tests/community-license.test.js tests/release-hardening.test.js tests/macos-signing-config.test.js tests/macos-identity.test.js tests/theme-assets.test.js tests/theme-credits.test.js tests/blackfrost-theme.test.js tests/jensen-theme.test.js tests/user-dashboard.test.js tests/window-state.test.js tests/release-process.test.js tests/linux-autostart.test.js tests/linux-packaging.test.js tests/release-signing.test.js",
     "test:catalog-import": "node --test tests/catalog-import.test.js",
     "test:path-capabilities": "node --test tests/path-capabilities.test.js tests/reveal-path.test.js tests/external-links.test.js tests/app-protocol.test.js tests/native-review.test.js tests/confirmations.test.js tests/hf-authorizations.test.js",
     "audit:production": "node scripts/check-npm-audit.js",
@@ -50,7 +50,7 @@
     "build:llama": "node scripts/build-llama-runtime.js",
     "test:assistant": "node --test tests/assistant-chat.test.js tests/assistant-remote.test.js tests/assistant-runtimes.test.js tests/assistant-service.test.js tests/assistant-store.test.js tests/assistant-ui.test.js tests/llama-runtime.test.js",
     "build:aeon-kit": "npm run build:spark && node scripts/build-aeon-image-kit.js",
-    "test:ipfs": "node --test tests/ipfs.test.js tests/aeon.test.js tests/aeon-origin.test.js tests/aeon-origin-check.test.js && npm run test:publisher",
+    "test:ipfs": "node --test tests/ipfs.test.js tests/aeon.test.js tests/aeon-origin.test.js tests/aeon-origin-check.test.js tests/aeon-index.test.js tests/aeon-modelshare.test.js && npm run test:publisher",
     "test:integrity": "node --test tests/format-safety.test.js tests/file-hash.test.js tests/hf-upstream.test.js tests/upstream-verify.test.js tests/integrity-service.test.js tests/integrity-gates.test.js",
     "test:publisher": "node --test tests/publisher.test.js tests/publisher-manager.test.js",
     "release:check": "node scripts/sync-version.mjs && node scripts/release.mjs check",

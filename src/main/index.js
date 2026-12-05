@@ -6,7 +6,7 @@
  * The renderer gets a narrow, explicit API through preload; it never
  * touches Node or the network directly.
  */
-import { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeTheme, safeStorage, clipboard, protocol, net, powerMonitor } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeTheme, safeStorage, clipboard, protocol, net, powerMonitor, screen } from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -18,6 +18,7 @@ import { TorrentEngine, extractInfoHash, isMagnet, parseTrackerList, normalizeTo
 import { Catalog, normalizeCatalogEntry } from './catalog.js';
 import { fetchCatalogJson, persistCatalogImport, validateCatalogUrl } from './catalog-import.js';
 import { Store } from './store.js';
+import { readWindowState, saveWindowState } from './window-state.js';
 import { ConfirmationService } from './confirmations.js';
 import { IpfsTransfers } from './ipfs.js';
 import { registerIpfsHandlers } from './ipfs-handlers.js';
@@ -30,17 +31,26 @@ import { RateManager, QueueManager, SeedGoalManager, UpnpManager, moveCompleted,
   completionPathIdentity, sameCompletionIdentity, completionRecoveryDisposition,
   removeOwnedCompletionPathSync, sameLocalPath } from './managers.js';
 import { fetchCardImage } from './card-images.js';
-import { hfBrowse, hfFacets, hfRefs, hfModelInfo, hfReadme, hfWhoami, hfDownloadFile, hfStatFile, hfDestination, hfDestinationPathKeys, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfRepoId, HfAuthError, sha256File } from './hf.js';
+import { hfBrowse, hfFacets, hfRefs, hfModelInfo, hfReadme, hfWhoami, hfDownloadFile, hfStatFile, hfDestination, hfDestinationPathKeys, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfRepoId, HfAuthError, planHfRetry, sha256File } from './hf.js';
 import { normalizePirateFaceQuery, pirateFaceRepoTorrents, pirateFaceSearch, pirateFaceTorrentsEndpoint } from './pirateface.js';
 import { createHfDownloadAuthorization, describeHfToken, describeSavedHfCredential, hfAuthenticatedEndpoint, hfCredentialStateSnapshot, hfTransferAuthorization, HF_WHOAMI_ENDPOINT, normalizeHfRevision, verifyHfTransferAuthorization } from './hf-authorizations.js';
 import { hfResumeRecordSnapshot, prepareHfResume, validateHfResumeIds } from './hf-resume.js';
 import { getHybridIdentity, downloadHybrid, identityKey } from './hf-hybrid.js';
 import { normalizeSource, inspectTorrent, readTorrent } from './torrent-source.js';
 import { sparkRequest, validateSparkHost, validateDirectProfile, keyFingerprint } from './spark.js';
+import {
+  modelarkRequest,
+  resolveSocketPath,
+  validateModelarkId,
+  ModelArkHoldTracker,
+  assertHoldSafeToShare,
+} from './modelark-provider.js';
 import { SparkSetup } from './spark-setup.js';
 import { downloadSourcesFromArguments, LaunchSourceQueue } from './source-arguments.js';
 import { DownloadInventory } from './inventory.js';
 import { OriginRegistry, collectionFiles } from './aeon-origin-check.js';
+import { ModelShare } from './aeon-modelshare.js';
+import { verifyPeerBinding } from '../shared/aeon-origin.js';
 import { originBlocksSharing, ORIGIN_SHARE_BLOCKED } from '../shared/aeon-origin-status.js';
 import { IntegrityRegistry, integrityBlocksSharing, INTEGRITY_SHARE_BLOCKED, listFolderFiles } from './integrity-service.js';
 import { EntryLifecycle } from './entry-lifecycle.js';
@@ -94,7 +104,7 @@ import { TorrentDiscoveryAuthorizations } from './torrent-authorizations.js';
 import { classifyExternalUrl } from './external-links.js';
 import { allowDebugHfProbe, isAuthorizedAppIpc, lockDownAppWebContents, resolveAppAsset } from './app-protocol.js';
 import { approvedRevealPath } from './reveal-path.js';
-import { authenticatedHfRequestReview, catalogImportReview, clipboardWriteReview, deviceAccessRemovalReview, exactReviewText, externalUrlReview, hfCredentialChangeReview, hfDownloadReview, hfTokenValidationReview, localTorrentFileReview, pairedPeerEndpointsReview, pirateFaceBrowseReview, pirateFaceTermsReview, privacyAcceptanceReview, remoteHfDownloadReview, reviewLabel, sensitiveSettingsReview, torrentDiscoveryReview } from './native-review.js';
+import { authenticatedHfRequestReview, catalogImportReview, clipboardWriteReview, deviceAccessRemovalReview, exactReviewText, externalUrlReview, hfCredentialChangeReview, hfDownloadReview, hfTokenValidationReview, localTorrentFileReview, pairedPeerEndpointsReview, pirateFaceBrowseReview, pirateFaceTermsReview, privacyAcceptanceReview, remoteHfDownloadReview, reviewLabel, secondNetworkReview, sensitiveSettingsReview, torrentDiscoveryReview } from './native-review.js';
 import { setOpenAtLogin } from './linux-autostart.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -556,9 +566,57 @@ async function reviewHub(client, action, { authenticated = false } = {}) {
 }
 const HUB_NOT_CONFIGURED_MESSAGE = 'FrostByte Hub is not configured correctly.';
 await ipfs.load().catch(error => console.error('IPFS recovery:', error.message));
+// ── AEON Model Share index ──────────────────────────────────────────────────
+// Listening and announcing are separate settings, both off by default and each
+// reviewed when turned on. Announcing describes only what is being served.
+function servedCollections() {
+  const torrents = engine?.list() || [];
+  const seeding = match => torrents.find(torrent => match(torrent) && !torrent.paused && (torrent.done || torrent.explicitShare))?.infoHash || '';
+  return ipfs.shared().filter(record => record.shareCid).map(record => {
+    const primary = record.files.reduce((largest, file) => file.size > largest.size ? file : largest);
+    return { cid: record.shareCid, name: record.name, file: primary.path, sizeBytes: record.total, sha256: primary.hash || '', addedAtMs: record.updatedAt || 0,
+      btih: seeding(torrent => torrent.inventoryId === record.id || 'torrent:' + torrent.infoHash === record.id) };
+  });
+}
+/** This identity vouching for the publisher node's peer id. Signed once while
+ * the identity is unlocked, then reused: the statement is public and fixed. */
+async function modelSharePeerBinding(peerId) {
+  const status = publisher.status(), saved = store.state.aeonPeerBinding;
+  if (!status.present || !status.pubKey) return null;
+  if (saved?.peerId === peerId && saved.orbKey === status.pubKey && verifyPeerBinding(saved)) return saved;
+  if (!status.unlocked) return null;
+  const binding = publisher.bindPeer(peerId);
+  store._commitStateFields({ aeonPeerBinding: binding });
+  return binding;
+}
+const modelShare = new ModelShare({ transfers: ipfs, collections: async () => servedCollections(), binding: modelSharePeerBinding,
+  label: () => publisher.status().username || 'FrostByte' });
+{
+  const saved = store.getSettings();
+  if (saved.modelShareListen) modelShare.setListening(true).catch(error => note(`Could not join the AEON Model Share network: ${error.message}`, 'warn'));
+  if (saved.modelShareAnnounce) modelShare.setAnnouncing(true).catch(error => note(`Could not start announcing to the AEON Model Share network: ${error.message}`, 'warn'));
+}
 ipfs.on('change', value => push('ipfs:progress', value));
+ipfs.on('change', () => modelShare.changed());
 ipfs.on('failure', error => note(error.message, 'error'));
-const ipfsTimer = setInterval(() => { void ipfs.sampleStats(); void ipfs.sampleInventory(); }, 2000);
+// Completed IPFS trees are stable; checking them every 2 seconds made a
+// large library do continuous metadata I/O. Poll stats frequently, but stat
+// files at most every 30 seconds unless transfer state actually changed.
+const ipfsTimer = setInterval(() => {
+  void ipfs.sampleStats();
+  void ipfs.sampleInventoryLazy();
+}, 2000);
+let ipfsInventorySignature = '';
+ipfs.on('change', value => {
+  // Progress ticks arrive several times a second; only a changed job state or
+  // completed-file count should invalidate the 30-second completed-tree scan.
+  const signature = (value?.downloads || [])
+    .map(job => `${job.id}:${job.status}:${job.removed ? 'removed' : 'present'}:${job.files?.filter(f => f.done).length || 0}`)
+    .join('|');
+  if (signature === ipfsInventorySignature) return;
+  ipfsInventorySignature = signature;
+  ipfs.lastInventorySample = 0;
+});
 const localDevice = await getDeviceInfo();
 const devices = new DeviceRegistry({ store, request: sparkRequest, onChange: value => {
   push('devices:changed', value);
@@ -756,6 +814,34 @@ const catalog = new Catalog(store);
 // so a repo with 8 quants doesn't saturate the line on its own.
 const hfDownloads = new Map(); // id -> record
 const hfQueue = [];
+const hfRetryTimers = new Map();
+
+function clearHfRetryTimer(id) {
+  const entry = hfRetryTimers.get(id);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  hfRetryTimers.delete(id);
+}
+
+function scheduleHfRetry(rec, error) {
+  if (rec.status !== 'error' || rec.cancelled || shuttingDown) return;
+  const plan = planHfRetry(error, rec.retryCount || 0);
+  if (!plan) { rec.retryCount = 0; return; }
+  clearHfRetryTimer(rec.id);
+  rec.retryCount = plan.attempt;
+  const timer = setTimeout(() => {
+    const pending = hfRetryTimers.get(rec.id);
+    if (!pending || pending.rec !== rec) return;
+    hfRetryTimers.delete(rec.id);
+    if (shuttingDown || hfDownloads.get(rec.id) !== rec || rec.status !== 'error' || rec.cancelled) return;
+    rec.status = 'queued';
+    rec.error = '';
+    hfQueue.push(rec);
+    hfPump();
+  }, plan.delayMs);
+  timer.unref?.();
+  hfRetryTimers.set(rec.id, { timer, rec });
+}
 const HF_MAX_CONCURRENT = 2;
 let hfActive = 0;
 function hfMaxConcurrent() {
@@ -1146,7 +1232,12 @@ async function hfRun(rec) {
     } else {
       rec.status = 'error';
       rec.error = String(err?.message ?? err).slice(0, 4000);
+      scheduleHfRetry(rec, err);
     }
+  }
+  if (rec.status === 'done') {
+    rec.retryCount = 0;
+    clearHfRetryTimer(rec.id);
   }
   if (rec.status === 'error') privacy.record('hf_download_error');
   rec.speedBps = 0;
@@ -1169,11 +1260,30 @@ let forceQuit = false;
 
 /* ------------------------------------------------------------------ window */
 
+function persistWindowBounds() {
+  try {
+    if (!win || win.isDestroyed()) return;
+    saveWindowState(path.join(app.getPath('userData'), 'window-state.json'), {
+      ...win.getNormalBounds(),
+      maximized: win.isMaximized(),
+    });
+  } catch { /* bounds are a convenience, never a reason to fail close or quit */ }
+}
+
 function createWindow() {
   sourceListenerReady = false;
+  const windowStatePath = path.join(app.getPath('userData'), 'window-state.json');
+  let saved = { width: 1400, height: 900, maximized: false };
+  try {
+    saved = readWindowState(windowStatePath, {
+      displays: screen.getAllDisplays().map(display => ({ x: display.workArea.x, y: display.workArea.y, width: display.workArea.width, height: display.workArea.height })),
+      fallback: saved,
+    });
+  } catch { /* use the standard 1400x900 window */ }
   win = new BrowserWindow({
-    width: 1400,
-    height: 900,
+    width: saved.width,
+    height: saved.height,
+    ...(Number.isInteger(saved.x) ? { x: saved.x, y: saved.y } : {}),
     minWidth: 980,
     minHeight: 600,
     backgroundColor: '#0A0C0B',
@@ -1193,6 +1303,7 @@ function createWindow() {
     },
   });
 
+  if (saved.maximized) win.maximize();
   win.loadURL(rendererUrl);
 
   // External links open in the real browser, never inside the app.
@@ -1233,6 +1344,7 @@ function createWindow() {
     });
   }
 
+  win.on('close', persistWindowBounds);
   win.on('closed', () => { win = null; sourceListenerReady = false; });
 }
 
@@ -1425,7 +1537,7 @@ function startEngine() {
         }
       }
       if (!verdict) verdict = await integrity.ensure(id, { upstream: true });
-      if (!integrityBlocksSharing(verdict)) return;
+      if (!integrityBlocksSharing(verdict)) { void followSharing(id, true); return; }
       await setItemSharing({ device: 'local', id, enabled: false });
       // Mirror the confirmed verdict to sibling ids so the cache-only restart
       // re-seed gate (shared: key) blocks this folder on the next launch too.
@@ -1763,11 +1875,13 @@ function startEngine() {
     try {
       await withTransferMutation(async () => {
         await tick({ engine, rates, queue, goals });
-        commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
+        // Checkpoint cumulative seed time and upload bytes so an unexpected
+        // restart loses at most one background interval of goal accounting.
+        // withTransferPersistenceSuppressed commits once on exit; the old
+        // explicit commit here plus persistTransfers() wrote the same state
+        // twice per tick.
+        transferPersistenceDirty = true;
       });
-      // Checkpoint cumulative seed time and upload bytes so an unexpected
-      // restart loses at most one background interval of goal accounting.
-      persistTransfers();
       await maybeMapUpnp();
       if (goals && engine.list().length) push('engine:torrent', { event: 'tick', torrent: null });
     } catch (err) {
@@ -1818,6 +1932,7 @@ function currentState() {
     modelLibrary: modelLibrary.snapshot(),
     ipfs: ipfs.snapshot(),
     aeonOrigins: origins.snapshot(),
+    modelShare: modelShare.status(),
     aeonIntegrity: integrity.snapshot(),
     itemKinds: store.getItemKinds(),
     sparkInventory: devices.list().find(device => device.id === devices.selectedId)?.status,
@@ -1895,6 +2010,7 @@ const handle = (channel, fn, { notifyErrors = true, withEvent = false } = {}) =>
 });
 
 registerIpfsHandlers({ handle, local: ipfs, devices, requestRemote: sparkRequest, store, pathCapabilities, currentState, integrity,
+  afterLocalSharing: (id, enabled) => enabled ? void followSharing(id, true) : followSharing(id, false),
   confirm: async (message, detail, action, presentation = {}) => (await showReview({ type: 'question', buttons: ['Cancel', action], defaultId: 0, cancelId: 0, message, detail, ...presentation })).response === 1,
 });
 registerNetworkDevices({ handle, service: networkDevices });
@@ -1970,6 +2086,11 @@ handle('aeon:integrity-scan', async ({ id, upstream = true } = {}) => {
   }
   return { integrity: integrity.summary(id), state: currentState() };
 });
+// Search what other nodes announced. Local and read-only: it asks no network.
+handle('modelshare:search', ({ query = '', limit = 50 } = {}) => {
+  if (typeof query !== 'string' || query.length > 200 || !Number.isSafeInteger(limit)) throw new Error('Invalid search.');
+  return { ...modelShare.status(), results: modelShare.search(query, limit) };
+});
 handle('aeon:open', async ({ deviceId, tool } = {}) => {
   const refreshed = await devices.refresh(deviceId, { force: true });
   if (!refreshed.connected) throw new Error('Reconnect this AEON device first.');
@@ -1984,6 +2105,112 @@ handle('aeon:open', async ({ deviceId, tool } = {}) => {
   await shell.openExternal(url); return true;
 });
 handle('app:state', () => currentState());
+const modelarkHolds = new ModelArkHoldTracker();
+function requireModelark() {
+  const settings = store.getSettings();
+  if (!settings.modelarkEnabled) throw new Error('Turn on the local ModelArk archive in Settings first.');
+  return settings;
+}
+handle('modelark:probe', async () => modelarkRequest(resolveSocketPath(requireModelark()), { action: 'modelark:capabilities' }));
+handle('modelark:artifacts', async ({ q = '' } = {}) => modelarkRequest(resolveSocketPath(requireModelark()), { action: 'modelark:artifacts', q: String(q || '').slice(0, 256) }));
+handle('modelark:availability', async ({ id } = {}) => {
+  const cleanId = validateModelarkId(id, 'artifact id');
+  return modelarkRequest(resolveSocketPath(requireModelark()), { action: 'modelark:availability', id: cleanId });
+});
+handle('modelark:holds', async () => {
+  const sock = resolveSocketPath(requireModelark());
+  try {
+    const data = await modelarkRequest(sock, { action: 'modelark:holds' });
+    if (Array.isArray(data?.holds)) modelarkHolds.reconcileFromProvider(data.holds, sock);
+  } catch { /* fall back to already-tracked holds if provider is temporarily offline */ }
+  return modelarkHolds.list();
+});
+handle('modelark:prepare', async ({ id } = {}) => {
+  const cleanId = validateModelarkId(id, 'artifact id');
+  const sock = resolveSocketPath(requireModelark());
+  modelarkHolds.reservePrepareSlot();
+  try {
+    const data = await modelarkRequest(sock, { action: 'modelark:prepare', id: cleanId }, { timeout: 30 * 60 * 1000 });
+    return modelarkHolds.rememberFromResponse(data, sock);
+  } finally {
+    modelarkHolds.releasePrepareSlot();
+  }
+});
+handle('modelark:job', async ({ id } = {}) => {
+  const cleanId = validateModelarkId(id, 'job id');
+  const sock = modelarkHolds.socketForJob(cleanId) || resolveSocketPath(requireModelark());
+  const data = await modelarkRequest(sock, { action: 'modelark:job', id: cleanId });
+  return modelarkHolds.rememberFromResponse(data, sock);
+});
+handle('modelark:cancel', async ({ id } = {}) => {
+  const cleanId = validateModelarkId(id, 'job id');
+  const sock = modelarkHolds.socketForJob(cleanId) || resolveSocketPath(requireModelark());
+  return modelarkRequest(sock, { action: 'modelark:cancel', id: cleanId });
+});
+handle('modelark:release', async ({ id } = {}) => {
+  requireModelark();
+  const cleanId = validateModelarkId(id, 'hold id');
+  return withTransferMutation(async () => {
+    const hold = modelarkHolds.get(cleanId);
+    if (!hold) throw new Error('Unknown ModelArk hold.');
+    modelarkHolds.assertCanRelease(hold, {
+      liveTorrents: engine ? engine.list() : [],
+      persistedTransfers: transferSessionRecords().concat(store.state.transfers || []),
+      library: store.getLibrary(),
+    });
+    const sock = hold.socketPath || resolveSocketPath(store.getSettings());
+    const result = await modelarkRequest(sock, { action: 'modelark:release', id: cleanId });
+    modelarkHolds.delete(cleanId);
+    return result;
+  });
+});
+handle('modelark:shareHold', async ({ id } = {}) => {
+  requireModelark();
+  const cleanId = id !== undefined ? validateModelarkId(id, 'hold id') : undefined;
+  const hold = modelarkHolds.get(cleanId);
+  if (!hold) throw new Error('Prepare a ModelArk artifact first.');
+  modelarkHolds.beginShare(hold.id);
+  try {
+    const verdict = await assertHoldSafeToShare({
+      hold,
+      integrity,
+      listFolderFiles,
+      integrityBlocksSharing,
+      INTEGRITY_SHARE_BLOCKED,
+      folderIntegrityId,
+      confirmShare,
+      note,
+    });
+    if (verdict.cancelled) return { cancelled: true, state: currentState() };
+    const p = verdict.path;
+    const shareName = verdict.name;
+    const t = await withTransferMutation(async () => {
+      if (!modelarkHolds.get(hold.id)) throw new Error('This ModelArk hold was released before sharing started.');
+      let seeded;
+      const previousTransfers = store.state.transfers, previousMoves = store.state.completionMoves;
+      try {
+        seeded = await engine.seed(p, { name: shareName, announce: extraTrackers() });
+        store.state.transfers = transferSessionRecords();
+        store.state.completionMoves = completionMoveRecords();
+        store.addToLibrary({ path: p, name: seeded.name, infohash: seeded.infoHash, magnet: seeded.magnetURI });
+        return seeded;
+      } catch (error) {
+        store.state.transfers = previousTransfers;
+        store.state.completionMoves = previousMoves;
+        if (seeded) {
+          try { await engine.rollbackAddition(seeded); }
+          catch (rollbackError) { throw new AggregateError([error, rollbackError], 'The share could not be saved or safely stopped. Restart FrostByte.'); }
+        }
+        throw error;
+      }
+    });
+    recordInventory(() => inventory.registerTorrent(t), t.name);
+    note(`Now sharing ${t.name}.`);
+    return { torrent: t, holdId: hold.id, state: currentState() };
+  } finally {
+    modelarkHolds.endShare(hold.id);
+  }
+});
 handle('confirmations:reset', () => {
   const result = confirmations.reset();
   torrentDiscoveryAuthorizations.clear();
@@ -2444,6 +2671,8 @@ const removeLocalItem = ({ device, id, deleteFiles = false, expectedFiles }) => 
     throw new Error('The downloaded item or its transfer changed during review. Review it again.');
   }
   if (unfinishedHf().length) throw new Error('An unfinished download appeared during review. Resolve that transfer before deleting this copy.');
+  // The IPFS publisher serves from its own cache, so the mirror must end before the files do.
+  await ipfs.forgetMirror(id);
   const operation = entryLifecycle.begin({ ...entry, device: 'local' }, 'delete');
   try {
   for (const torrent of live) {
@@ -2480,7 +2709,7 @@ handle('item:remove', async request => {
   entryLifecycle.hide({ ...entry, device: 'spark', deviceId });
   await sparkStatusWithInventory({ force: true, deviceId }); return { state: currentState() };
 });
-const setItemSharing = ({ device, deviceId = devices.selectedId, id, enabled }) => itemJob(`${device}:${deviceId}:${id}`, async () => {
+const changeItemSharing = ({ device, deviceId = devices.selectedId, id, enabled }) => itemJob(`${device}:${deviceId}:${id}`, async () => {
   if (typeof enabled !== 'boolean') throw new Error('Choose whether sharing is on or off.');
   if (device === 'spark') {
     let profile;
@@ -2566,7 +2795,107 @@ const setItemSharing = ({ device, deviceId = devices.selectedId, id, enabled }) 
   }
   return { state: currentState() };
 });
+// ── One collection on both networks ─────────────────────────────────────────
+// A collection that is already shared on its own network can be offered on the
+// other one as well. By hand that is one reviewed action per collection. The
+// seedBothNetworks setting, off by default, does it without asking each time.
+// Nothing here ever shares a collection that is not already shared.
+const isSeeding = entry => engine.list().some(torrent => (torrent.inventoryId === entry.id || torrent.infoHash === entry.infoHash
+  || (!torrent.inventoryId && torrent.dataPath === entry.path)) && !torrent.paused && (torrent.done || torrent.explicitShare));
+function ipfsMirrorSpec(id) {
+  const row = inventory.rows.find(item => item.id === id);
+  if (!row?.relative) return null; // only a recorded copy with one root can be imported exactly
+  const root = row.directory ? row.path : path.dirname(row.path);
+  return { root, name: row.name, files: inventory.shareManifest(id).files.map(file => ({ path: path.relative(root, file.path).split(path.sep).join('/'), size: file.size })) };
+}
+const specBinding = spec => createHash('sha256').update(JSON.stringify(spec)).digest('hex');
+/** A finished torrent or Hugging Face copy, also over IPFS. */
+async function setIpfsMirror(id, enabled, { automatic = false } = {}) {
+  if (!enabled) { if (ipfs.mirrors.has(id)) await ipfs.mirror(id, false); return { state: currentState() }; }
+  const entry = localItem(id), spec = ipfsMirrorSpec(id);
+  if (!spec || !isSeeding(entry)) {
+    if (automatic) return { skipped: true };
+    throw new Error(spec ? 'Turn Sharing on for this item before adding IPFS.' : 'This item cannot be shared over IPFS.');
+  }
+  if (originBlocksSharing(await origins.ensure(id))) throw new Error(ORIGIN_SHARE_BLOCKED);
+  if (integrityBlocksSharing(await integrity.ensure(id))) throw new Error(INTEGRITY_SHARE_BLOCKED);
+  if (!automatic) {
+    const approval = await showReview(secondNetworkReview({ network: 'ipfs', name: entry.name, location: spec.root, fileCount: spec.files.length, totalBytes: spec.files.reduce((sum, file) => sum + file.size, 0) }));
+    if (approval.response !== 1) return { cancelled: true, state: currentState() };
+    const current = ipfsMirrorSpec(id);
+    if (!current || specBinding(current) !== specBinding(spec) || !isSeeding(localItem(id))) throw new Error('This item changed during review. Review it again.');
+  }
+  await ipfs.mirror(id, true, spec);
+  return { state: currentState() };
+}
+/** A collection downloaded and shared over IPFS, also as a torrent. */
+async function setTorrentTwin(id, enabled, { automatic = false } = {}) {
+  const collection = () => ipfs.snapshot().downloads.find(row => row.id === id);
+  const job = collection();
+  if (!job) throw new Error('This IPFS collection is no longer available.');
+  if (!enabled) {
+    const seeding = engine.list().filter(torrent => torrent.inventoryId === id && !torrent.paused);
+    if (seeding.length) {
+      await applyTransferChanges(seeding.map(torrent => ({ infoHash: torrent.infoHash, paused: true })),
+        async () => { for (const torrent of seeding) await engine.setSharing(torrent.infoHash, false); },
+        async before => { for (const record of before.values()) await engine.setSessionIntent(record.infohash, { paused: record.paused, explicitShare: record.explicitShare }); });
+    }
+    return { state: currentState() };
+  }
+  if (!job.sharing) {
+    if (automatic) return { skipped: true };
+    throw new Error('Turn Sharing on for this collection before adding BitTorrent.');
+  }
+  const exact = row => ({ dest: row.dest, files: row.files.map(file => ({ path: file.path, size: file.size })) });
+  if (originBlocksSharing(job.origin)) throw new Error(ORIGIN_SHARE_BLOCKED);
+  if (integrityBlocksSharing(await integrity.ensure(id, { item: { path: job.dest, files: exact(job).files } }))) throw new Error(INTEGRITY_SHARE_BLOCKED);
+  if (!automatic) {
+    const approval = await showReview(secondNetworkReview({ network: 'bittorrent', name: job.name, location: job.dest, fileCount: job.files.length, totalBytes: job.total }));
+    if (approval.response !== 1) return { cancelled: true, state: currentState() };
+    const current = collection();
+    if (!current?.sharing || specBinding(exact(current)) !== specBinding(exact(job))) throw new Error('This collection changed during review. Review it again.');
+  }
+  const files = job.files.map(file => ({ path: path.join(job.dest, ...file.path.split('/')), size: file.size }));
+  await withTransferMutation(async () => {
+    let seeded;
+    try {
+      // Bound to the collection's own id, so it stays one library item with two networks.
+      seeded = await engine.seed(job.dest, { files, inventoryId: id, announce: extraTrackers() });
+      commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
+    } catch (error) {
+      if (seeded) {
+        try { await engine.rollbackAddition(seeded); }
+        catch (rollbackError) { throw new AggregateError([error, rollbackError], 'Sharing could not be saved or safely rolled back. Restart FrostByte.'); }
+      }
+      throw error;
+    }
+  });
+  return { state: currentState() };
+}
+const setSecondNetwork = (id, enabled, options) => id.startsWith('ipfs:') ? setTorrentTwin(id, enabled, options) : setIpfsMirror(id, enabled, options);
+/** After a collection's own sharing changed. Stopping it always stops the
+ * second network. Starting it adds the second network only when the user has
+ * turned seedBothNetworks on. Never fails the change it follows. */
+async function followSharing(id, enabled) {
+  try {
+    if (enabled && !store.getSettings().seedBothNetworks) return;
+    await itemJob(`mirror:${id}`, () => setSecondNetwork(id, enabled, { automatic: true }));
+  } catch (error) {
+    note(`Could not ${enabled ? 'share this collection' : 'stop sharing this collection'} on ${id.startsWith('ipfs:') ? 'BitTorrent' : 'IPFS'}: ${error.message}`, 'warn');
+  }
+}
+const setItemSharing = async request => {
+  const result = await changeItemSharing(request);
+  if (request?.device === 'local' && !result?.cancelled) {
+    if (request.enabled) void followSharing(request.id, true); else await followSharing(request.id, false);
+  }
+  return result;
+};
 handle('item:sharing', setItemSharing);
+handle('item:mirror', ({ id, enabled } = {}) => itemJob(`mirror:${id}`, () => {
+  if (typeof id !== 'string' || id.length > 200 || typeof enabled !== 'boolean') throw new Error('Choose whether the second network is on or off.');
+  return setSecondNetwork(id, enabled);
+}));
 
 const previews = new Map();
 function catalogTrustsInfoHash(infoHash) {
@@ -2876,7 +3205,7 @@ registerLibraryBatch({ handle, resolve: knownEntry,
       if (row.device === 'spark') {
         await sparkRequest(sparkProfile(row.deviceId), { action: 'ipfs:sharing', id: row.id, enabled: false });
         await sparkStatusWithInventory({ force: true, deviceId: row.deviceId });
-      } else await ipfs.sharing(row.id, false);
+      } else { await ipfs.sharing(row.id, false); await followSharing(row.id, false); }
     } else if (row.id.startsWith('scan:')) {
       await setDiscoveredSharing({ id: row.id, enabled: false });
     } else if (row.id.startsWith('transfer:')) {
@@ -2936,8 +3265,11 @@ handle('settings:set', (patch, capabilities = {}) => settingsMutations.run(async
   const sensitive = {
     openAtLogin: patch?.openAtLogin === true && prev.openAtLogin !== true,
     upnpEnabled: patch?.upnpEnabled === true && prev.upnpEnabled !== true,
+    seedBothNetworks: patch?.seedBothNetworks === true && prev.seedBothNetworks !== true,
+    modelShareListen: patch?.modelShareListen === true && prev.modelShareListen !== true,
+    modelShareAnnounce: patch?.modelShareAnnounce === true && prev.modelShareAnnounce !== true,
   };
-  if (sensitive.openAtLogin || sensitive.upnpEnabled) {
+  if (Object.values(sensitive).some(Boolean)) {
     const approval = await showReview(sensitiveSettingsReview(sensitive));
     if (approval.response !== 1) return { cancelled: true, state: currentState() };
     if (JSON.stringify(store.getSettings()) !== JSON.stringify(prev)) throw new Error('Settings changed during review. Review this change again.');
@@ -3030,6 +3362,8 @@ function nextKbs(key) {
 
 /** Apply what can change at runtime; the UI marks the rest "restart required". */
 async function applySettingsLive(prev, next) {
+  if (prev.modelShareListen !== next.modelShareListen) await modelShare.setListening(next.modelShareListen === true);
+  if (prev.modelShareAnnounce !== next.modelShareAnnounce) await modelShare.setAnnouncing(next.modelShareAnnounce === true);
   if (!engine) return;
   engine.setMaxConns(next.maxConns);
   rates.apply();
@@ -3424,8 +3758,11 @@ async function resumeLocalHf(ids) {
     throw new Error('The Hugging Face transfer changed during review. Review the current request again.');
   }
   if (shuttingDown) throw new Error('FrostByte is shutting down. Resume after restarting.');
-  const resumed = records.map(record => ({ ...record, pauseRequested: false, cancelled: false,
-    error: '', status: 'queued', authorization: hfTransferAuthorization(authorization, { path: record.filePath, size: record.total }) }));
+  const resumed = records.map(record => {
+    clearHfRetryTimer(record.id);
+    return { ...record, retryCount: 0, pauseRequested: false, cancelled: false,
+      error: '', status: 'queued', authorization: hfTransferAuthorization(authorization, { path: record.filePath, size: record.total }) };
+  });
   const nextDownloads = new Map(hfDownloads);
   for (const record of resumed) nextDownloads.set(record.id, record);
   // Publish the entire approved group durably before any worker can start.
@@ -4455,6 +4792,7 @@ function gracefulShutdown({ exitCode = 0 } = {}) {
       });
       await cleanup.attempt('Model scan shutdown', () => modelLibrary.pending);
       await cleanup.attempt('Network discovery shutdown', () => networkDevices.close());
+      await cleanup.attempt('Model Share shutdown', () => modelShare.close());
       await cleanup.attempt('IPFS shutdown', () => ipfs.close());
       await cleanup.attempt('Privacy state cleanup', () => privacy.clear());
       await cleanup.attempt('Settings transaction drain', () => settingsMutations.close());
@@ -4486,6 +4824,9 @@ function gracefulShutdown({ exitCode = 0 } = {}) {
       await cleanup.retry('Router mapping removal', () => upnp?.disable(), 2);
       await cleanup.attempt('Torrent engine shutdown', () => engine?.destroy());
       cleanup.throwIfFailed();
+      // app.exit() bypasses the window close event, so persist bounds here or
+      // every Cmd+Q/menu quit would restore the previous launch's geometry.
+      persistWindowBounds();
       // The initial native quit was cancelled while we drained resources.
       // Re-entering app.quit() here can leave macOS with no windows but a live
       // main process. All checkpoints and cleanup have completed at this point.

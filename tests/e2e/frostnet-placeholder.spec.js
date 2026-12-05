@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 /**
- * P0 product gate: nav honesty and the FrostNet coming-soon placeholder.
+ * P0 product gate: nav honesty and the FrostNet community home.
  *
  * The owner's gripe: "Models" should say Search, and FrostNet looked like a
  * duplicate search. It is now an explicitly inactive community-home
@@ -17,10 +17,8 @@ import path from 'node:path';
 
 let app, page, home;
 const errors = [];
-// The FrostNet nav carries aria-disabled="true" (honest coming-soon marker) but
-// still opens the placeholder for real clicks; force past Playwright's
-// actionability check, which treats aria-disabled as non-clickable.
-const nav = tab => page.locator(`#nav [data-tab="${tab}"]`).click({ force: tab === 'discover' });
+// The home is reached through the normal navigation path.
+const nav = tab => page.locator(`#nav [data-tab="${tab}"]`).click();
 
 const applicationPage = async application => {
   let candidate = await application.firstWindow();
@@ -64,16 +62,16 @@ test.describe.serial('Nav honesty: Search label and FrostNet coming-soon placeho
     expect(labels.map(t => t.replace(/[^\w ]/g, '').trim())).not.toContain('Models');
   });
 
-  test('FrostNet nav is visibly marked coming soon and opens an inactive placeholder', async () => {
+  test('FrostNet nav opens the live community home', async () => {
     const frostnetNav = page.locator('#nav [data-tab="discover"]');
-    await expect(frostnetNav).toHaveAttribute('aria-disabled', 'true');
-    await expect(page.locator('#ct-discover')).toHaveText('soon');
+    await expect(frostnetNav).not.toHaveAttribute('aria-disabled', 'true');
+    await expect(frostnetNav).toContainText('FrostNet');
+    await expect(page.locator('#ct-discover')).toHaveCount(0);
 
     await nav('discover');
     await expect(page.locator('#view-discover')).toBeVisible();
-    // The P2 home replaced the P1 placeholder: it renders real sections and
-    // degrades honestly when no Hub is reachable, rather than promising a
-    // coming-soon page. Nav still carries the coming-soon marker.
+    // The home is wired and renders real sections. It degrades honestly when
+    // no Hub is reachable instead of pretending to be a coming-soon page.
     await expect(page.locator('#view-discover h2')).toHaveText('FrostNet');
     await expect(page.locator('#view-discover .fn-home')).toBeVisible();
     await expect(page.locator('#view-discover .fn-home-main')).toBeVisible();
@@ -100,11 +98,11 @@ test.describe.serial('Nav honesty: Search label and FrostNet coming-soon placeho
     await expect(page.locator('#hf-q')).toBeVisible();
   });
 
-  test('the dashboard FrostNet shortcut is honest about coming soon', async () => {
+  test('the dashboard FrostNet shortcut opens the community home', async () => {
     await nav('dashboard');
     const card = page.locator('.home-shortcut-card[data-dash-tab="discover"]');
     await expect(card).toBeVisible();
-    await expect(card).toContainText('Coming soon');
+    await expect(card).toContainText('Community home');
     await expect(card).toContainText('FrostNet');
     expect(await card.textContent()).not.toContain('Browse FrostNet');
     await card.click();
@@ -112,7 +110,7 @@ test.describe.serial('Nav honesty: Search label and FrostNet coming-soon placeho
     await expect(page.locator('#view-discover .fn-home')).toBeVisible();
   });
 
-  test('the placeholder raised no renderer errors and needed no Hub connection', async () => {
+  test('the community home raised no renderer errors', async () => {
     expect(errors).toEqual([]);
     const cfg = await page.evaluate(() => window.frostbyte.hubConfig());
     expect(cfg.ok).toBe(true);

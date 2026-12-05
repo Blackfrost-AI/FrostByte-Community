@@ -51,6 +51,12 @@ const MAX_STATE_BYTES = 64 * 1024 * 1024;
 const DEFAULTS = {
   downloadDir: path.join(os.homedir(), 'FrostByte'),
   seedOnComplete: true,
+  // Off by default: a shared collection stays on the one network it was shared on.
+  seedBothNetworks: false,
+  // AEON Model Share index. Both off by default: hearing what other nodes
+  // announce, and announcing what this computer shares over IPFS.
+  modelShareListen: false,
+  modelShareAnnounce: false,
   catalogUrl: '',
   theme: 'frost',
   // Legacy appearance values are retained, not used by the current theme.
@@ -95,6 +101,8 @@ const DEFAULTS = {
   confirmExitSeeding: true,
   openAtLogin: false,
   autoCheckUpdates: false,
+  modelarkEnabled: false,
+  modelarkSocket: '',
 };
 
 const STATE_DEFAULTS = {
@@ -334,6 +342,7 @@ function settingValue(key, value) {
   if (key === 'completedDir' && value && !path.isAbsolute(value)) throw new Error('Choose an absolute completed folder');
   if (process.platform === 'win32' && ['downloadDir', 'completedDir'].includes(key) && value && /^(?:\\\\|\/\/|\\[?.]\\)/.test(value)) throw new Error('Choose a folder on a local drive');
   if (key === 'sparkDownloadDir' && value && !value.startsWith('/')) throw new Error('Choose an absolute folder on Spark');
+  if (key === 'modelarkSocket' && value && !path.isAbsolute(value)) throw new Error('Choose an absolute ModelArk socket path');
   return structuredClone(value);
 }
 

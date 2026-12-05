@@ -15,6 +15,7 @@ const HEX64 = /^[a-f0-9]{64}$/i;
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
 
 /** Resolve one recorded file without following a link at any level. */
+export { regular as recordedFile };
 async function regular(root, relative) {
   let current = root;
   const parts = relative.split('/');

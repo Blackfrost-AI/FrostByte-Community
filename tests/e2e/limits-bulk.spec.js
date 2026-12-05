@@ -84,3 +84,14 @@ test('selection counts expose filtered-out copies and clear only the current con
   await expect(page.locator('[data-selection-count]').first()).toHaveText('0 selected');
   await expect(page.locator('[data-selection-kind="model"] [data-apply-selection]')).toBeDisabled();
 });
+test('sheet mode keeps selection and bulk hide controls usable', async () => {
+  await launch(); await expect(page.locator('#library-downloads .inventory-item')).toHaveCount(2);
+  await page.locator('#view-library [data-lv-switch]').click();
+  await expect(page.locator('html')).toHaveAttribute('data-listview', 'sheet');
+  await expect(page.locator('#library-sheet-head')).toBeVisible();
+  await expect(page.locator('#library-downloads .inventory-item').first().locator('.entry-select')).toBeVisible();
+  await approve(1);
+  await selectAll('hide');
+  await expect(page.locator('#library-downloads .inventory-item')).toHaveCount(0);
+  expect(files.every(file => fs.existsSync(file))).toBe(true);
+});

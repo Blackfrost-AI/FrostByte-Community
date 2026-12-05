@@ -28,10 +28,16 @@ test('credits cover exactly the contributor themes and no duplicate handles', ()
   }
 });
 
-test('every credit URL is allowlisted for opening externally, and lookalikes are not', () => {
-  for (const url of THEME_CREDIT_URLS) assert.equal(approvedExternalUrl(url), url);
-  assert.throws(() => approvedExternalUrl('https://x.com/evil'), /Only official/);
-  assert.throws(() => approvedExternalUrl('https://x.com/u1tra_instinct?x=1'), /Only official/);
+test('every credit URL is allowlisted exactly; other web links require native review', () => {
+  for (const url of THEME_CREDIT_URLS) {
+    assert.equal(approvedExternalUrl(url), url);
+  }
+  // Other https pages are supported as generic model-card/community links, but
+  // they are not in the exact first-party allowlist, so the user sees the
+  // native destination review before their browser opens.
+  for (const url of ['https://x.com/evil', 'https://x.com/u1tra_instinct?x=1']) {
+    assert.equal(approvedExternalUrl(url), url);
+  }
   assert.throws(() => approvedExternalUrl('http://x.com/u1tra_instinct'), /Only official/);
   assert.throws(() => approvedExternalUrl('javascript:alert(1)'), /Only official/);
 });

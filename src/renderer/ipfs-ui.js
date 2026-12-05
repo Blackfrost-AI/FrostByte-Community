@@ -3,7 +3,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;
 export const isIpfsInput = value => /^(?:ipfs:\/\/|\/ipfs\/|Qm[1-9A-HJ-NP-Za-km-z]{44}(?:\/|$)|bafy[a-z2-7]+(?:\/|$)|bafk[a-z2-7]+(?:\/|$))/i.test(String(value).trim());
 export function ipfsRows(state) {
   return [
-    ...(state.ipfs?.downloads || []).map(row => ({ ...row, device: 'local', deviceId: '', deviceName: 'This computer', nodeStats: state.ipfs?.stats })),
+    ...(state.ipfs?.downloads || []).map(row => ({ ...row, device: 'local', deviceId: '', deviceName: state.platform === 'darwin' ? 'This Mac' : state.platform === 'win32' ? 'This PC' : 'This computer', nodeStats: state.ipfs?.stats })),
     ...(state.devices || []).flatMap(device => (device.status?.ipfs?.downloads || []).map(row => ({ ...row, device: 'spark', deviceId: device.id, deviceName: device.name || device.host, offline: !device.connected, nodeStats: device.status?.ipfs?.stats }))),
   ];
 }
@@ -23,10 +23,18 @@ export function createIpfsUi({ api, getState, openModal, refresh, controlsChange
   };
   const control = async (row, action) => {
     const key = row.deviceId + ':' + row.id;
-    if (row.offline || busy.has(key)) return;
+    if (row.offline) return { ok: false, skipped: true };
+    if (busy.has(key)) return { ok: true, skipped: true };
     busy.add(key);
-    try { return await changed(await api.ipfsControl({ id: row.id, deviceId: row.deviceId || undefined, action })); }
-    finally { busy.delete(key); controlsChanged(); }
+    try {
+      const result = await api.ipfsControl({ id: row.id, deviceId: row.deviceId || undefined, action });
+      if (!result.ok) { toast(result.error, 'error'); return { ok: false, error: result.error }; }
+      if (!result.data?.cancelled) await refresh();
+      return { ok: true, cancelled: Boolean(result.data?.cancelled) };
+    } catch (error) {
+      toast(error.message, 'error');
+      return { ok: false, error: error.message };
+    } finally { busy.delete(key); controlsChanged(); }
   };
   const render = rows => {
     const wrap = $('#ipfs-transfers'); if (!wrap) return;

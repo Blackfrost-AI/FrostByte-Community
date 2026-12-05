@@ -39,6 +39,13 @@ export function bindLibraryTools({ api, getState, applyState, refresh, openModal
     let scope = 'selected', current = [];
     const update = async () => {
       current = scopeRows(kind, scope); const keys = current.map(exportKey);
+      // Saved links are catalog entries, not local copies; asking the main
+      // process to create a link from an empty selection always failed.
+      // Only expose the action when this view actually has a missing local
+      // torrent identity to generate.
+      const create = $('#export-create');
+      const missing = current.filter(row => row.device === 'local' && !linkHash(row.infohash || row.magnet));
+      if (create) { create.hidden = missing.length === 0; create.disabled = missing.length === 0; }
       const result = await api.previewLinks(keys);
       if (!$('#export-summary')) return;
       $('#export-summary').textContent = result.ok ? `${current.length} entries → ${result.data.links.length} distinct magnets; ${result.data.excluded.length} without torrent links.` : result.error;
@@ -51,7 +58,8 @@ export function bindLibraryTools({ api, getState, applyState, refresh, openModal
         if (result?.saved?.length) { toast(`Saved ${result.rows} magnet rows in ${result.saved.length} file(s). ${result.excluded} entries had no magnet.`); closeModal(); }
       } }))], onMount: () => {
         $('#export-scope').onchange = event => { scope = event.target.value; void update(); };
-        $('#export-create').onclick = async () => { const missing = current.filter(row => row.device === 'local' && !linkHash(row.infohash || row.magnet)); const result = await action(() => api.createLinks(missing.map(exportKey))); if (result && !result.cancelled) { toast('Link jobs started. Sharing remains unchanged.'); closeModal(); } };
+        const create = $('#export-create');
+        if (create) create.onclick = async () => { const missing = current.filter(row => row.device === 'local' && !linkHash(row.infohash || row.magnet)); if (!missing.length) return; const result = await action(() => api.createLinks(missing.map(exportKey))); if (result && !result.cancelled) { toast('Link jobs started. Sharing remains unchanged.'); closeModal(); } };
         void update();
       } });
   };
@@ -139,8 +147,14 @@ export function bindLibraryTools({ api, getState, applyState, refresh, openModal
     const rows = entries();
     const valid = new Set(rows.map(exportKey));
     if (!busy) for (const key of selected) if (!valid.has(key)) selected.delete(key);
+    // Index once per pass. The old rows.find() made every card scan the whole
+    // library again, so decorating N entries performed O(N^2) comparisons.
+    const byIdentity = new Map(rows.map(row => [`${row.device}:${row.deviceId || ''}:${row.id}`, row]));
+    const catalogRows = new Map(rows.filter(row => row.id.startsWith('catalog:')).map(row => [row.id.slice('catalog:'.length), row]));
     for (const host of document.querySelectorAll('#library-downloads [data-inventory-id], #torrents-inventory [data-inventory-id], #grid-catalog tbody tr')) {
-      const row = host.dataset.inventoryId ? rows.find(row => row.id === host.dataset.inventoryId && row.device === host.dataset.inventoryDevice && (row.deviceId || '') === (host.dataset.inventoryConnection || '')) : rows.find(row => row.id === 'catalog:' + host.dataset.id);
+      const row = host.dataset.inventoryId
+        ? byIdentity.get(`${host.dataset.inventoryDevice}:${host.dataset.inventoryConnection || ''}:${host.dataset.inventoryId}`)
+        : catalogRows.get(host.dataset.id);
       if (!row) continue;
       let input = host.querySelector('[data-export-key]');
       if (!input) { input = document.createElement('input'); input.type = 'checkbox'; input.className = 'entry-select'; (host.querySelector('.inventory-title') || host.querySelector('td')).prepend(input); input.onclick = event => event.stopPropagation(); input.onchange = () => { if (input.checked) selected.add(input.dataset.exportKey); else selected.delete(input.dataset.exportKey); updateBars(); }; }

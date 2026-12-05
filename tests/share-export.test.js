@@ -122,3 +122,18 @@ test('failed export replacement keeps the existing destination and cleans up its
   assert.equal(fs.readFileSync(target, 'utf8'), 'keep existing');
   assert.deepEqual(fs.readdirSync(root), ['links.csv']);
 });
+
+test('a directory flush failure after replacement does not report a saved export as failed', t => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'fb-export-dir-sync-')));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, 'links.csv');
+  fs.writeFileSync(target, 'old');
+  const sync = fs.fsyncSync;
+  t.mock.method(fs, 'fsyncSync', fd => {
+    if (fs.fstatSync(fd).isDirectory()) throw Object.assign(new Error('network directory flush failed'), { code: 'EIO' });
+    return sync(fd);
+  });
+  assert.doesNotThrow(() => atomicExport(target, 'replacement\n'));
+  assert.equal(fs.readFileSync(target, 'utf8'), 'replacement\n');
+  assert.deepEqual(fs.readdirSync(root), ['links.csv']);
+});

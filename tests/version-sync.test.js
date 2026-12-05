@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (relative) => readFileSync(path.join(root, relative), 'utf8');
+const siteReleasesPath = 'site/src/lib/releases.ts';
+const siteAvailable = existsSync(path.join(root, siteReleasesPath));
 
 test('version synchronization check is wired into release:check and passes', () => {
   const pkg = JSON.parse(read('package.json'));
@@ -30,30 +32,34 @@ test('version synchronization check is wired into release:check and passes', () 
   assert.match(output, new RegExp(`VERSION_SYNC: PASS ${pkg.version.replace(/\./g, '\\.')}`));
 });
 
-test('V2.0 release identity is explicit; website identity is checked only when a site checkout is present', () => {
+test('V3.0 release identity is explicit and public artifact records remain immutable', (t) => {
+  if (!siteAvailable) {
+    t.skip('site checkout is not present; cross-repository website assertions skipped');
+    return;
+  }
   const pkg = JSON.parse(read('package.json'));
+  const matrix = read('docs/VERSION-MATRIX.md');
   const notes = read('docs/RELEASE-NOTES.md');
-  const versioning = read('docs/VERSIONING.md');
+  const siteReleases = read('site/src/lib/releases.ts');
 
-  assert.equal(pkg.version, '2.0.0');
-  assert.match(versioning, /`package\.json`[^\n]*`2\.0\.0`|2\.0\.0/);
-  assert.match(notes, /^# FrostByte 2\.0\.0/m);
-
-  // The website is a separate repository (migration in progress). The
-  // sync-version script gates website identity on the checkout's presence;
-  // this test proves the conditional wiring exists rather than assuming a
-  // site/ directory ships inside the source repo.
-  const sync = read('scripts/sync-version.mjs');
-  assert.match(sync, /websitePresent/);
-  assert.match(sync, /existsSync\(siteReleasesPath\)/);
+  assert.equal(pkg.version, '3.0.0');
+  assert.match(matrix, /\|\s*`package\.json`\s*\|\s*`3\.0\.0`/);
+  assert.match(notes, /^# FrostByte 3\.0\.0/m);
+  assert.match(siteReleases, /PRODUCT_VERSION = '3\.0\.0'/);
+  assert.match(siteReleases, /PRODUCT_RELEASE_STATUS[^=]*=\s*'released'/);
+  assert.match(siteReleases, /version: '3\.0\.0',[\s\S]{0,200}?current: true/);
+  assert.match(siteReleases, /version: '2\.0\.0',[\s\S]{0,200}?current: false/);
+  assert.match(siteReleases, /version: '1\.2\.0',[\s\S]{0,200}?current: false/);
+  assert.match(siteReleases, /version: '1\.0\.0',[\s\S]{0,200}?current: false/);
+  assert.match(siteReleases, /FrostByte-3\.0\.0-mac-arm64\.dmg/);
 });
 
-test('active product-facing docs use V2.0 identity', () => {
+test('active product-facing docs use V3.0 identity', () => {
   const development = read('docs/DEVELOPMENT.md');
   const privacyDoc = read('docs/PRIVACY-AND-FEEDBACK.md');
-  assert.match(development, /Current Community version: \*\*2\.0\.0\*\*/);
-  assert.match(privacyDoc, /^# FrostByte 2\.0 privacy and feedback/m);
-  assert.match(privacyDoc, /FrostByte 2\.0\.0 does not collect/);
+  assert.match(development, /Current Community version: \*\*3\.0\.0\*\*/);
+  assert.match(privacyDoc, /^# FrostByte 3\.0 privacy and feedback/m);
+  assert.match(privacyDoc, /FrostByte 3\.0\.0 does not collect/);
   assert.doesNotMatch(development, /Community 1\.0 downloads/);
   assert.doesNotMatch(privacyDoc, /^# FrostByte 1\.0/m);
 });
@@ -75,7 +81,7 @@ test('active user-facing product versions are runtime-derived rather than pinned
 
   assert.doesNotMatch(html, /Welcome to FrostByte 1\.0|VERSION 1\.0/);
   assert.match(html, /id="welcome-version-number"/);
-  assert.match(app, /const PACKAGE_VERSION = '2\.0\.0'/);
+  assert.match(app, /const PACKAGE_VERSION = '3\.0\.0'/);
   assert.match(app, /function renderProductVersion\(version\)/);
   assert.match(app, /renderProductVersion\(PACKAGE_VERSION\)/);
   assert.match(app, /welcomeVersionNumber\.textContent = activeVersion/);

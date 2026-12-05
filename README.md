@@ -4,9 +4,11 @@
 
 <p align="center"><a href="https://github.com/Blackfrost-AI/FrostByte-Community/releases">Download</a> · <a href="#your-model-workflow-in-one-place">Explore features</a> · <a href="#get-started">Get started</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
 
-<p align="center">Community 2.0.0 · macOS / Windows / Linux · Apache-2.0<br><strong>Built by Blackfrost_AI/SI</strong></p>
+<p align="center">Community 3.0.0 · macOS / Windows / Linux · Apache-2.0<br><strong>Built by Blackfrost_AI/SI</strong></p>
 
-> **Publication status:** this repository and its downloads remain private until the owner authorizes publication. Mac artifacts are Developer ID signed but not notarized; Windows artifacts are not Authenticode-signed. Keep system protections enabled. See [downloads and verification](#download-and-verify).
+> **Community source is public.** Mac artifacts are Developer ID signed but not
+> notarized; Windows artifacts are not Authenticode-signed. Keep system
+> protections enabled. See [downloads and verification](#download-and-verify).
 
 ![FrostByte Transfers panel displaying Hugging Face downloads and BitTorrent transfers with pause, resume and sharing controls](docs/images/transfers-preview.png)
 
@@ -75,21 +77,21 @@ and the [feature reference](docs/FEATURES.md) before relying on trust indicators
 
 ## Available now. Clearly marked next.
 
-| Available in Community 2.0.0 | Coming next / not shipped |
+| Available in Community 3.0.0 | Coming next / not shipped |
 |---|---|
 | Search, download engines, local library and transfer controls | A populated FrostNet community home and activity feed |
-| Connected-device dashboards and account-related workflows | Community discovery integrated with what people share |
-| General chat through **Assistant — Beta** | Deeper assistant actions and hardware-aware guidance |
+| Recovery for interrupted Hugging Face publication | Richer community discovery integrated with what people share |
+| Connected-device dashboards and account-related workflows | Deeper assistant actions and hardware-aware guidance |
+| Keyboard/focus restoration and accessible transfer controls | Additional platform-specific hardening |
+| General chat through **Assistant — Beta** | |
 
 **Not provided:** antivirus scanning or any guarantee of safe model execution.
 
-**FrostNet currently displays an inactive Coming Soon placeholder.**
-Follow the [community discovery roadmap](docs/COMMUNITY-DISCOVERY.md) and
-[release notes](docs/RELEASE-NOTES.md) for the distinction between plans and releases.
+Follow the [release notes](docs/RELEASE-NOTES.md) for what is in each release.
 
 ## Download and verify
 
-[**Get Community 2.0.0 →**](https://github.com/Blackfrost-AI/FrostByte-Community/releases/tag/v2.0.0)
+[**Get Community 3.0.0 →**](https://github.com/Blackfrost-AI/FrostByte-Community/releases/tag/v3.0.0)
 
 | Platform | Release formats | Signing status |
 |---|---|---|
@@ -104,8 +106,9 @@ keep protections enabled and contact **support@blackfrostai.com**.
 
 Linux qualification uses x64 userspace in Docker on an arm64 host; it does not
 establish support for every native kernel or distribution. Release artifacts are
-immutable. Current `main` includes a November 23 legal revision that is **not yet
-embedded in the original v2.0.0 installers**.
+immutable. The v3.0.0 release includes the owner-approved November 23 legal
+revision; the older v2.0.0 installers remain immutable historical artifacts and
+embed their original notice text.
 
 ## Build it. Improve it. Make it yours.
 
@@ -138,9 +141,4 @@ the AEON Model Share integration.
 
 Community code and its bundled companion are [Apache-2.0](LICENSE).
 [NOTICE](NOTICE), [third-party notices](THIRD_PARTY_NOTICES.md), and bundled component
-and font licenses remain applicable. Historical Founders software, artifacts and
-private documentation retain their original terms; they are not Community downloads.
-
-The repository stays private until explicitly opened. The npm package is marked
-private to prevent accidental publication; a binary release does not change source
-repository visibility.
+LICENSE files remain authoritative. The package is not published to npm.

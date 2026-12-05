@@ -26,8 +26,8 @@ concurrency:
 jobs:
   package:
     if: github.event.repository.private == true
-    # FrostByte ships a single edition (Founders Edition retired; private
-    # retirement handoff). Produces private Actions artifacts.
+    # FrostByte ships a single edition (Founders Edition retired — see
+    # docs/FOUNDERS-EDITION-RETIRED.md). Produces private Actions artifacts.
     # Standard ARM64 runner for private repositories:
     # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
     runs-on: macos-15
@@ -50,6 +50,12 @@ jobs:
         run: |
           [[ "$SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+      # The website is versioned in a separate PRIVATE repository and is
+      # git-ignored here. The workflow GITHUB_TOKEN cannot clone it, so the
+      # release identity checks run hermetically over the app's own release
+      # surfaces and explicitly skip the cross-repository assertions when
+      # site/ is absent. Developer checkouts that have the site still verify
+      # the full site release manifest.
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -66,11 +72,14 @@ jobs:
         run: npm install --global npm@11.17.0 --ignore-scripts --no-audit --no-fund
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
+      # Electron 44+ no longer runs its binary bootstrap from a lifecycle script.
+      - name: Bootstrap Electron runtime
+        run: npm run build:electron
       - name: Enforce production dependency advisory policy
         run: npm run audit:production
       - name: Check companion fixtures
         run: npm run test:spark
-      - name: Check release hardening configuration
+      - name: Run release and identity-policy tests
         run: npm run test:release
       - name: Check saved-directory model discovery
         run: node --test tests/model-library.test.js

@@ -9,6 +9,30 @@ import { setTimeout as delay } from 'node:timers/promises';
 const execute = promisify(execFile);
 const hash = data => createHash('sha256').update(data).digest('hex');
 const allowed = new Set(['id', 'version', 'add', 'files/stat', 'ls', 'cat', 'pin/add', 'pin/rm', 'pin/ls', 'dag/export', 'dag/import', 'repo/gc', 'stats/bw', 'swarm/peers', 'swarm/connect']);
+// Only for a node the user joined to the AEON Model Share index (`gossip`):
+// hear and publish announcements, and find the other nodes. Off by default.
+const gossipOnly = new Set(['pubsub/sub', 'pubsub/pub', 'routing/findprovs']);
+
+async function writePrivateJson(file, value) {
+  const body = JSON.stringify(value, null, 2);
+  const temporary = path.join(path.dirname(file), '.' + path.basename(file) + '.' + randomBytes(8).toString('hex') + '.tmp');
+  let handle;
+  try {
+    handle = await fs.open(temporary, 'wx', 0o600);
+    await handle.writeFile(body);
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await fs.rename(temporary, file);
+    let directory;
+    try { directory = await fs.open(path.dirname(file), 'r'); await directory.sync(); }
+    catch { /* the atomic rename already made the config visible */ }
+    finally { await directory?.close().catch(() => {}); }
+  } finally {
+    await handle?.close().catch(() => {});
+    await fs.rm(temporary, { force: true }).catch(() => {});
+  }
+}
 
 export async function readPrivateJson(file, limit = 16 * 1024 * 1024, owned = true) {
   let handle;
@@ -29,8 +53,8 @@ export async function readPrivateJson(file, limit = 16 * 1024 * 1024, owned = tr
 }
 
 export class KuboRuntime {
-  constructor({ directory, binaryDirectory, publishing = false, isolated = false }) {
-    Object.assign(this, { directory, binaryDirectory, publishing, isolated });
+  constructor({ directory, binaryDirectory, publishing = false, isolated = false, gossip = false }) {
+    Object.assign(this, { directory, binaryDirectory, publishing, isolated, gossip });
     this.binary = path.join(binaryDirectory, process.platform === 'win32' ? 'ipfs.exe' : 'ipfs');
     this.env = { ...process.env, IPFS_PATH: directory };
     this.secret = randomBytes(32).toString('hex');
@@ -59,7 +83,10 @@ export class KuboRuntime {
     let config = await readPrivateJson(path.join(this.directory, 'config'));
     if (!config) { await this.command(['init', '--profile=lowpower']); config = await readPrivateJson(path.join(this.directory, 'config')); }
     config.Addresses = { ...config.Addresses, API: '/ip4/127.0.0.1/tcp/0', Gateway: '', Swarm: this.isolated ? ['/ip4/127.0.0.1/tcp/0'] : ['/ip4/0.0.0.0/tcp/0', '/ip6/::/tcp/0'] };
-    config.API = { HTTPHeaders: {}, Authorizations: { frostbyte: { AuthSecret: 'bearer:' + this.secret, AllowedPaths: [...allowed].map(p => '/api/v0/' + p) } } };
+    // The daemon is started with the flag it will run with; changing it takes a restart.
+    this.started = { gossip: this.gossip === true };
+    config.API = { HTTPHeaders: {}, Authorizations: { frostbyte: { AuthSecret: 'bearer:' + this.secret, AllowedPaths: [...allowed, ...(this.started.gossip ? gossipOnly : [])].map(p => '/api/v0/' + p) } } };
+    config.Pubsub = { ...config.Pubsub, Enabled: this.started.gossip, Router: 'floodsub' };
     config.Bitswap = { Libp2pEnabled: true, ServerEnabled: this.publishing };
     config.Provide = { ...config.Provide, Enabled: this.publishing && !this.isolated, Strategy: 'pinned' };
     config.Discovery = { MDNS: { Enabled: false } };
@@ -68,7 +95,7 @@ export class KuboRuntime {
     config.Gateway = { ...config.Gateway, NoFetch: true, NoDNSLink: true };
     config.Routing = { Type: this.isolated ? 'none' : 'dhtclient' };
     if (this.isolated) { config.Bootstrap = []; config.AutoConf = { Enabled: false }; }
-    await fs.writeFile(path.join(this.directory, 'config'), JSON.stringify(config, null, 2), { mode: 0o600 });
+    await writePrivateJson(path.join(this.directory, 'config'), config);
     // A previous crashed process cannot be adopted: fresh process + fresh RPC
     // secret must answer. Kubo itself enforces its repository lock.
     const child = this.child = spawn(this.binary, ['daemon', '--migrate=false'], { env: this.env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -95,7 +122,7 @@ export class KuboRuntime {
     } catch (error) { await this.stop(); throw error; }
   }
   async request(command, params = {}, { signal, timeout = 60_000, body, headers = {} } = {}) {
-    if (!allowed.has(command) || !this.url) throw new Error('IPFS operation is unavailable.');
+    if (!(allowed.has(command) || this.started?.gossip && gossipOnly.has(command)) || !this.url) throw new Error('IPFS operation is unavailable.');
     const url = new URL('/api/v0/' + command, this.url);
     for (const [key, value] of Object.entries(params)) for (const item of Array.isArray(value) ? value : [value]) url.searchParams.append(key, String(item));
     const signals = [AbortSignal.timeout(timeout), ...(signal ? [signal] : [])];

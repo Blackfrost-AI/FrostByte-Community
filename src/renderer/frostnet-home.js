@@ -3,8 +3,7 @@
  *
  * Sections: operator news (pinned + announcements + public release notes),
  * recently shared recipes (with memory-fit badges), recipes from creators you
- * follow (signed-in, server graph), creator strip, signed app-update check
- * (Plus/Pro, existing hub:check-update — no new update plumbing), community
+ * follow (signed-in, server graph), creator strip, app-update status, community
  * links, and the offline bundle seed card (kept from P0).
  *
  * Honesty rules:
@@ -18,15 +17,28 @@
 import { esc, fmtBytes } from './dom.js';
 import { fitHint } from './hf-variants.js';
 
-export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearch, memoryBytes }) {
+export function createFrostnetHome({ api, toast, getState, goTab, openRecipeInSearch, memoryBytes }) {
   let loaded = false;
   let loading = false;
   let migrateDismissed = false;
   let serverFollows = null; // null = unknown; [] = signed-in with empty graph
   let lastFeed = null;
 
-  const signedIn = () => Boolean(state.hubAccount?.signedIn);
-  const localFollows = () => state.hubConfig?.follows || [];
+  // Every call goes through preload, which wraps main's result as { ok, data }.
+  // Unwrap once here so callers never accidentally read the envelope as the
+  // payload (recipes/creators/follows all appeared empty when that happened).
+  function unwrap(result) {
+    if (!result || result.ok !== true) {
+      const error = new Error(result?.error || 'FrostNet is unreachable right now.');
+      error.code = result?.code || 'hub_error';
+      throw error;
+    }
+    return result.data;
+  }
+
+  const state = () => getState();
+  const signedIn = () => Boolean(state().hubAccount?.signedIn);
+  const localFollows = () => state().hubConfig?.follows || [];
 
   function setStatus(text, kind = 'hint') {
     const el = document.getElementById('fn-home-status');
@@ -85,7 +97,7 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
   function renderRecent(feed) {
     const el = document.getElementById('fn-home-recent');
     if (!el) return;
-    const rows = feed.recipes || [];
+    const rows = Array.isArray(feed.recipes) ? feed.recipes : [];
     el.innerHTML = rows.length
       ? rows.map(recipeCard).join('')
       : '<p class="hf-help">Nothing shared yet. Publish a recipe from Search → FrostNet and it will appear here.</p>';
@@ -98,8 +110,8 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
     if (!signedIn()) { section.hidden = true; return; }
     section.hidden = false;
     try {
-      const feed = await api.hubFeed({ following: true, limit: 10 });
-      const rows = feed.recipes || [];
+      const feed = unwrap(await api.hubFeed({ following: true, limit: 10 }));
+      const rows = Array.isArray(feed.recipes) ? feed.recipes : [];
       list.innerHTML = rows.length
         ? rows.map(recipeCard).join('')
         : '<p class="hf-help">No shares from creators you follow yet. Follow creators from Search → FrostNet.</p>';
@@ -119,10 +131,10 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
     const shown = keys.slice(0, 8);
     const cards = await Promise.all(shown.map(async (key) => {
       try {
-        const res = await api.hubCreator(key);
-        const c = res?.creator || res || {};
+        const data = unwrap(await api.hubCreator(key));
+        const c = data.creator || data;
         const name = c.handle ? `@${c.handle}` : (c.displayName || `${key.slice(0, 8)}…`);
-        const stats = res?.stats || c.stats || {};
+        const stats = data.stats || c.stats || {};
         return `<div class="fn-home-creator-card">
           <strong>${esc(name)}</strong>${c.verified ? ' <span class="fn-verified" title="Bound publisher key">✓</span>' : ''}
           <span class="hf-help">${Number(stats.recipes || 0)} recipes · ${Number(stats.followers || 0)} followers</span>
@@ -134,36 +146,41 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
     el.innerHTML = cards.join('') + (keys.length > shown.length ? `<p class="hf-help">+${keys.length - shown.length} more</p>` : '');
   }
 
-  async function renderUpdates() {
+  // The home page reports the app-binary update status (the same metadata-only
+  // checker as Settings → Updates). It is not the Plus/Pro component feed, so
+  // nothing here is tier-gated.
+  function renderUpdates() {
     const el = document.getElementById('fn-home-updates');
     if (!el) return;
-    if (!signedIn()) {
-      el.innerHTML = '<p class="hf-help">Sign in with a Plus or Pro account to get signed update checks. Public release news is in “News &amp; updates”.</p>';
-      return;
-    }
-    const tier = String(state.hubEntitlement?.tier || 'free').toLowerCase();
-    if (tier !== 'plus' && tier !== 'pro') {
-      el.innerHTML = '<p class="hf-help">Signed update checks are a Plus/Pro feature. Public release news is in “News &amp; updates”.</p>';
-      return;
-    }
-    el.innerHTML = '<button class="btn sm" id="fn-home-check-update">Check for app updates</button><p class="hf-help" id="fn-home-update-note"></p>';
+    const update = state().updates || {};
+    const latest = update.latest?.version;
+    const line = update.status === 'available'
+      ? `FrostByte ${latest} is available (you have ${update.current || 'this build'}).`
+      : update.status === 'current'
+        ? `FrostByte ${update.current || 'this build'} is the latest published build.`
+        : update.status === 'ahead'
+          ? `Your installed build ${update.current} is newer than the published build.`
+          : update.status === 'unsupported'
+            ? 'No published update for this platform yet.'
+            : update.status === 'error'
+              ? update.error || 'Could not check for updates.'
+              : 'Check for the latest published build.';
+    el.innerHTML = `<button class="btn sm" id="fn-home-check-update">Check for app updates</button>
+      <p class="hf-help" id="fn-home-update-note">${esc(line)}</p>
+      <p class="hf-help">Checking sends no model, file, or search information. The website sees ordinary connection information such as your IP address.</p>`;
     document.getElementById('fn-home-check-update')?.addEventListener('click', async () => {
-      const note = document.getElementById('fn-home-update-note');
       const btn = document.getElementById('fn-home-check-update');
       if (btn) btn.disabled = true;
       try {
-        const res = await api.hubCheckUpdate();
-        if (note) {
-          note.textContent = res?.updateAvailable
-            ? `Update available: ${res.latestVersion || res.version || 'newer build'} — open Settings → Account to install.`
-            : 'You are on the latest version.';
-        }
+        const result = await api.checkUpdates();
+        if (result.ok) { state().updates = result.data; renderUpdates(); }
+        else toast?.(result.error || 'Could not check for updates.', 'warn');
       } catch (err) {
-        if (note) note.textContent = `Update check failed: ${err.message || err.code || 'error'}`;
+        toast?.(`Update check failed: ${err.message || err.code || 'error'}`, 'warn');
       } finally {
         if (btn) btn.disabled = false;
       }
-    }, { once: true });
+    });
   }
 
   function renderMigrateBanner() {
@@ -178,12 +195,9 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
 
   async function refreshGraph() {
     if (!signedIn()) { serverFollows = null; return; }
-    try {
-      const res = await api.hubMeFollows();
-      serverFollows = res?.follows || [];
-    } catch {
-      serverFollows = serverFollows || [];
-    }
+    const result = await api.hubMeFollows();
+    if (!result.ok) { serverFollows = serverFollows || []; return; }
+    serverFollows = Array.isArray(result.data?.follows) ? result.data.follows : [];
   }
 
   async function load({ refresh = false } = {}) {
@@ -192,7 +206,7 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
     setStatus('Loading FrostNet…');
     try {
       await refreshGraph();
-      const feed = await api.hubFeed({ limit: 12, refresh });
+      const feed = unwrap(await api.hubFeed({ limit: 12, refresh }));
       lastFeed = feed;
       loaded = true;
       setStatus('');
@@ -200,7 +214,7 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
       renderRecent(feed);
       await renderFollowing();
       await renderCreators();
-      await renderUpdates();
+      renderUpdates();
       renderMigrateBanner();
     } catch (err) {
       const code = err?.code || '';
@@ -213,7 +227,7 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
       document.getElementById('fn-home-retry')?.addEventListener('click', () => load({ refresh: true }), { once: true });
       // Side sections that need no hub still render.
       await renderCreators().catch(() => {});
-      await renderUpdates().catch(() => {});
+      renderUpdates();
       renderMigrateBanner();
     } finally {
       loading = false;
@@ -227,7 +241,9 @@ export function createFrostnetHome({ api, toast, state, goTab, openRecipeInSearc
       const btn = document.getElementById('fn-home-migrate-btn');
       if (btn) btn.disabled = true;
       try {
-        const res = await api.hubFollowsMigrate();
+        const result = await api.hubFollowsMigrate();
+        if (!result.ok) throw Object.assign(new Error(result.error || 'Migration failed.'), { code: result.code });
+        const res = result.data || {};
         toast?.(`Added ${res.migrated} follow${res.migrated === 1 ? '' : 's'} to your account${res.failed ? ` (${res.failed} failed — kept on device)` : ''}.`, res.failed ? 'warn' : 'ok');
         migrateDismissed = true;
         await load({ refresh: true });

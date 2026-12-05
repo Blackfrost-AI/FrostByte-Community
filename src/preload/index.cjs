@@ -84,6 +84,15 @@ contextBridge.exposeInMainWorld('frostbyte', {
   },
   /* read state */
   getState: () => invoke('app:state'),
+  modelarkProbe: () => invoke('modelark:probe'),
+  modelarkArtifacts: options => invoke('modelark:artifacts', options),
+  modelarkAvailability: options => invoke('modelark:availability', options),
+  modelarkHolds: () => invoke('modelark:holds'),
+  modelarkPrepare: options => invoke('modelark:prepare', options),
+  modelarkJob: options => invoke('modelark:job', options),
+  modelarkCancel: options => invoke('modelark:cancel', options),
+  modelarkRelease: options => invoke('modelark:release', options),
+  modelarkShareHold: options => invoke('modelark:shareHold', options),
   localDeviceTelemetry: () => invokeData('devices:local-telemetry'),
   networkDevices: {
     inventory: () => invokeData('network-devices:inventory'),
@@ -94,10 +103,10 @@ contextBridge.exposeInMainWorld('frostbyte', {
     onChanged: callback => listen('network-devices:changed', callback),
   },
   resetConfirmations: () => invoke('confirmations:reset'),
-  onConfirmations: cb => ipcRenderer.on('confirmations:changed', (_e, value) => cb(value)),
+  onConfirmations: cb => listen('confirmations:changed', cb),
   checkUpdates: () => invoke('updates:check'),
   downloadUpdate: () => invoke('updates:download'),
-  onUpdates: cb => ipcRenderer.on('updates:status', (_e, value) => cb(value)),
+  onUpdates: cb => listen('updates:status', cb),
   pendingSources: async () => {
     const result = await invoke('app:sources');
     if (result.ok && Array.isArray(result.data)) result.data = result.data.map(rememberLaunchDelivery);
@@ -147,6 +156,7 @@ contextBridge.exposeInMainWorld('frostbyte', {
   ipfsSharing: options => invoke('ipfs:sharing', options),
   ipfsClearCache: () => invoke('ipfs:clear-cache'),
   onIpfsProgress: cb => ipcRenderer.on('ipfs:progress', (_e, value) => cb(value)),
+  modelShareSearch: request => invoke('modelshare:search', request),
   aeonOpen: options => invoke('aeon:open', options),
   aeonIntegrityScan: options => invoke('aeon:integrity-scan', options),
 
@@ -177,6 +187,7 @@ contextBridge.exposeInMainWorld('frostbyte', {
   unseed: (infoHash) => invoke('library:unseed', { infoHash }),
   reveal: (targetPath) => invoke('library:reveal', targetPath),
   setItemSharing: (request) => invoke('item:sharing', request),
+  setItemMirror: (request) => invoke('item:mirror', request),
   setItemKind: (request) => invoke('item:kind', request),
   removeItem: (request) => invoke('item:remove', request),
   hideItem: request => invoke('item:hide', request),
@@ -299,7 +310,7 @@ contextBridge.exposeInMainWorld('frostbyte', {
   openExternal: (url) => invoke('shell:openExternal', url),
 
   /* events pushed from main */
-  onTorrent: (cb) => ipcRenderer.on('engine:torrent', (_e, payload) => cb(payload)),
-  onNotice: (cb) => ipcRenderer.on('engine:notice', (_e, payload) => cb(payload)),
-  onMenuAction: (cb) => ipcRenderer.on('menu:action', (_e, action) => cb(action)),
+  onTorrent: (cb) => listen('engine:torrent', cb),
+  onNotice: (cb) => listen('engine:notice', cb),
+  onMenuAction: (cb) => listen('menu:action', cb),
 });

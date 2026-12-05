@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createPublisherAccount, importPublisherAccount, unlockPublisherAccount, exportMnemonic, fingerprint, signPublication, signChallenge, signRecipe } from './publisher.js';
+import { createPublisherAccount, importPublisherAccount, unlockPublisherAccount, exportMnemonic, fingerprint, signPublication, signChallenge, signRecipe, signPeerBinding } from './publisher.js';
 import { normalizePublisherRecord } from './publisher-record.js';
 
 export const PUBLISHER_REVEAL_MS = 60_000;
@@ -126,6 +126,12 @@ export class PublisherManager {
   sign(fields) {
     if (!this.status().unlocked) throw new Error('Finish backup and unlock your publisher identity before signing.');
     return signPublication(this.session, fields);
+  }
+
+  /** AEON Model Share: vouch for this computer's own IPFS publisher peer id. */
+  bindPeer(peerId) {
+    if (!this.status().unlocked) throw new Error('Finish backup and unlock your publisher identity before signing.');
+    return signPeerBinding(this.session, peerId);
   }
 
   /** ADR 003: sign the Hub's account-binding challenge nonce (raw UTF-8, hex sig). */

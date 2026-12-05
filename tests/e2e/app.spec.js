@@ -204,6 +204,42 @@ test.describe.serial('FrostByte desktop end to end', () => {
     await expect(page.locator('#grid-catalog tbody')).not.toContainText('Review other model');
   });
 
+  test('saved links export, row keyboard controls, and create-link action stay usable', async () => {
+    await addCatalog('Keyboard model', other.magnetURI);
+    await page.locator('#saved-links').getByRole('button', { name: 'Select visible', exact: true }).click();
+    await page.locator('#saved-links').getByRole('button', { name: 'Export links…', exact: true }).click();
+    await expect(page.locator('#modal')).toBeVisible();
+    await expect(page.locator('#export-summary')).toContainText(/→ \d+ distinct magnets/);
+    await expect(page.locator('#export-create')).toBeHidden();
+    await page.locator('#modal').getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(page.locator('#modal')).toBeHidden();
+
+    const row = page.locator('#grid-catalog tbody tr').filter({ hasText: 'Keyboard model' });
+    const checkbox = row.getByRole('checkbox');
+    await expect(checkbox).toBeChecked(); // Select visible above selected this row.
+    await checkbox.focus();
+    await page.keyboard.press('Space');
+    await expect(checkbox).not.toBeChecked();
+    await expect(checkbox).toBeFocused();
+    await page.keyboard.press('Space');
+    await expect(checkbox).toBeChecked();
+    await expect(checkbox).toBeFocused();
+    await expect(page.locator('#drawer')).toBeHidden();
+
+    await row.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#drawer')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#drawer')).toBeHidden();
+
+    const edit = row.getByRole('button', { name: 'Edit', exact: true });
+    await edit.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.locator('#ce-name')).toHaveValue('Keyboard model');
+    await expect(page.locator('#drawer')).toBeHidden();
+    await page.locator('#modal').getByRole('button', { name: 'Cancel', exact: true }).click();
+  });
+
   test('magnet pull pauses, resumes, verifies bytes and moves only its model', async () => {
     fs.writeFileSync(path.join(downloads,'unrelated.txt'),'preserve this');
     await settings({downLimitKBs:128,moveCompleted:true,completedDir:completed,seedOnComplete:true});

@@ -27,7 +27,7 @@ jobs:
   package:
     if: github.event.repository.private == true
     # FrostByte ships a single edition (Founders Edition retired — see
-    # private retirement handoff, 2026-11-09). Produces private Actions artifacts.
+    # docs/FOUNDERS-EDITION-RETIRED.md). Produces private Actions artifacts.
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -36,11 +36,17 @@ jobs:
       FROSTBYTE_TEST_SPARK: ''
       FROSTBYTE_EDITION: community
     steps:
-      - name: Check out frozen source
+      - name: Check out immutable release source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_commit }}
           persist-credentials: false
+      # The website is versioned in a separate PRIVATE repository and is
+      # git-ignored here. The workflow GITHUB_TOKEN cannot clone it, so the
+      # release identity checks run hermetically over the app's own release
+      # surfaces and explicitly skip the cross-repository assertions when
+      # site/ is absent. Developer checkouts that have the site still verify
+      # the full site release manifest.
       - name: Verify frozen source identity
         shell: bash
         env:
@@ -67,6 +73,9 @@ jobs:
         run: npm install --global npm@11.17.0 --ignore-scripts --no-audit --no-fund
       - name: Install locked native Linux dependencies
         run: npm ci --no-audit --no-fund
+      # Electron 44+ no longer runs its binary bootstrap from a lifecycle script.
+      - name: Bootstrap Electron runtime
+        run: npm run build:electron
       - name: Enforce production dependency advisory policy
         run: npm run audit:production
       - name: Run backend and release checks

@@ -12,7 +12,13 @@ export function atomicExport(target, data) {
     // is still flushed before atomic replacement on every platform. Do not
     // report a successfully saved export as failed by flushing a Win32 folder.
     if (process.platform !== 'win32') {
-      const directory = fs.openSync(path.dirname(target), 'r'); try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+      // The rename already made the export visible. A directory flush failure
+      // on a network/odd filesystem must not report a successfully written
+      // export as failed — mirrors store.writeJson's best-effort behavior.
+      let directory;
+      try { directory = fs.openSync(path.dirname(target), 'r'); fs.fsyncSync(directory); }
+      catch { /* durability best-effort after a successful atomic rename */ }
+      finally { if (directory !== undefined) { try { fs.closeSync(directory); } catch { /* ignore */ } } }
     }
   } finally { if (fd !== undefined) fs.closeSync(fd); try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
 }

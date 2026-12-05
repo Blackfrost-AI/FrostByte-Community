@@ -1,10 +1,10 @@
-# FrostByte 2.0 privacy and feedback
+# FrostByte 3.0 privacy and feedback
 
-FrostByte 2.0.0 does not collect analytics, automatic diagnostic reports or in-app
+FrostByte 3.0.0 does not collect analytics, automatic diagnostic reports or in-app
 feedback. This is an enforced backend boundary, not a default-off checkbox.
 Previous diagnostics opt-ins cannot activate collection.
 
-The welcome screen presents bundled V2.0 terms and privacy notices before the
+The welcome screen presents bundled V3.0 terms and privacy notices before the
 desktop transfer engine starts. Acceptance is saved locally in `privacy.json`.
 An update that changes either notice requires review again. Earlier local
 acceptance records are retained; settings, credentials, downloads and companion
@@ -41,13 +41,13 @@ Public repository issues may be visible to everyone. The app warns against
 including secrets or sensitive data. GitHub handles that browser request under
 its own privacy policy; not submitting feedback does not reduce functionality.
 
-Community source publication is announced for Monday 23 November 2026
-(owner-approved legal revision, terms `frostbyte-terms-2026-11-23-v1`), with
-updates and pull requests regularly managed by Blackfrost AI/SI. The
-repository stays private until the owner explicitly authorizes opening it.
-The privacy notice is unchanged (`frostbyte-privacy-2026-10-12-v1`). FrostByte
-Community 2.0.0 is licensed under Apache-2.0. This does not make the repository public early or
-relicense private historical Founders releases, artifacts or documentation.
+Community source is public at
+https://github.com/Blackfrost-AI/FrostByte-Community under the owner-approved
+November 23 legal revision, terms `frostbyte-terms-2026-11-23-v1`; updates and
+pull requests are managed by Blackfrost AI/SI. The privacy notice remains
+`frostbyte-privacy-2026-10-12-v1`. FrostByte Community 3.0.0 is licensed under
+Apache-2.0; this does not relicense private historical Founders releases,
+artifacts or documentation.
 
 ## Local state and necessary network requests
 
@@ -68,7 +68,7 @@ relicense private historical Founders releases, artifacts or documentation.
   history or an installation identifier. Hosting infrastructure can still
   process ordinary network metadata. Automatic checks can be disabled.
 - External links and websites follow their operators' privacy policies.
-  OS-level logs and earlier reports are not erased by installing V2.0.
+  OS-level logs and earlier reports are not erased by installing V3.0.
 
 Review the bundled privacy notice for credentials, retention and connected-device
 details. Do not describe the whole application as network-free or anonymous.

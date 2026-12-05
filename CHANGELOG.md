@@ -5,6 +5,56 @@ All notable changes to FrostByte Community. Releases are published on
 OpenPGP-signed SHA256SUMS. Historical releases (1.2.0, 1.0.0) predate this
 changelog; their notes live in the release archive.
 
+## 3.0.0 — 2026-12-05
+
+FrostByte 3.0.0 hardens interrupted-download recovery, cross-filesystem
+finalization, transfer controls and accessibility. It also makes model-card
+rendering and external-link handling more faithful without weakening the
+reviewed local security boundary.
+
+## Added
+
+- Recovery for the final Hugging Face publication steps, including
+  crash-created sidecar links and verified copies on filesystems without hard
+  links.
+- A finalization disk-space check before the copy fallback, with a retryable
+  partial preserved.
+- Stable focus handling for root transfer controls, asynchronous Model Share
+  results, and catalog rows.
+- Accessibility and keyboard coverage for catalog rows, toolbar selection,
+  saved-links export, and third-party model-card image loading.
+
+## Changed
+
+- Completed IPFS files remain usable after users create hard links; inventory
+  and sharing distinguish a verified hard-linked copy from a replaced file.
+- An explicit torrent resume overrides an earlier automatic low-space pause
+  without re-pausing or emitting a contradictory warning.
+- Batched pause/resume operations refresh device state before the final render,
+  and cancellation refreshes work completed earlier in the batch.
+- Model-card links are emitted only when the reviewed external-link opener
+  accepts them. Raw HTML links with inline formatting and table cell boundaries
+  now retain their content.
+- Saved-links export only offers “Create missing local links…” when it can
+  succeed, and library/sheet views keep selection state consistent.
+
+## Fixed
+
+- Crash-window Hugging Face sidecar links are accepted without weakening the
+  ordinary hard-link policy.
+- Markdown entities such as `&copy;`, `&nbsp;`, and `&rarr;` are no longer
+  double-escaped; code spans remain literal.
+- Raw HTML anchors keep their links and raw table cells retain separators.
+- The third-party image load button is exposed as a real control.
+- Catalog checkbox keyboard activation no longer double-triggers row actions.
+
+## Verification
+
+- Full source unit and integration suite, production dependency audit, complete
+  desktop E2E suite, release tests, and `release:check` pass.
+- Six native artifacts are built from one frozen source commit and published
+  with a signed SHA-256 list for independent verification.
+
 ## 2.0.0 — 2026-11-22
 
 FrostByte 2.0.0 adds a device-local AI assistant sidebar, cryptographic integrity

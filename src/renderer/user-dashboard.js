@@ -416,7 +416,7 @@ export function userDashboardHtml({
         <button type="button" class="home-shortcut-card" data-dash-tab="discover">
           <div class="home-shortcut-top">
             <span class="home-shortcut-icon" aria-hidden="true">✦</span>
-            <span class="home-shortcut-badge">Coming soon</span>
+            <span class="home-shortcut-badge">Community home</span>
           </div>
           <strong>FrostNet</strong>
           <small>Community home — updates, shared recipes, and creators. In progress; use Search to find models today.</small>

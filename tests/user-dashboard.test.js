@@ -28,7 +28,7 @@ import {
 } from '../src/main/desktop-auth.js';
 
 test('User Dashboard escapes untrusted fields, renders local initials only, and preserves unmeasured — honesty', () => {
-  assert.equal(accountInitials({ displayName: 'Alex Morgan' }), 'AM');
+  assert.equal(accountInitials({ displayName: 'Craig Mac' }), 'CM');
   assert.equal(accountInitials({ email: 'alice@example.com' }), 'AE');
   assert.equal(accountInitials({}), 'FB');
   assert.deepEqual(formatTierBadge({ tier: 'pro', status: 'active' }), { label: 'PRO', cls: 'tier-pro' });
@@ -38,8 +38,8 @@ test('User Dashboard escapes untrusted fields, renders local initials only, and 
       hubAccount: {
         signedIn: true,
         uid: 'u_1',
-        email: 'alex+<script>alert(1)</script>@example.com',
-        displayName: 'Alex <img src=x onerror=alert(1)>',
+        email: 'craig+<script>alert(1)</script>@blackfrost.ai',
+        displayName: 'Craig <img src=x onerror=alert(1)>',
         photoUrl: 'https://evil.example/track.png',
         origin: HUB_API_BASE,
       },
@@ -127,9 +127,9 @@ test('FrostNet browser PKCE sign-in, /v1/me, /v1/me/entitlement, and Store sessi
         status: 200,
         headers: { get: () => '' },
         text: async () => JSON.stringify({
-          uid: 'usr_alex',
-          email: 'alex@example.com',
-          displayName: 'Alex Morgan',
+          uid: 'usr_craig',
+          email: 'craig@blackfrost.ai',
+          displayName: 'Craig Mac',
           emailVerified: true,
           tenantId: 'frostbyte-0ji2f',
           isAdmin: true,
@@ -153,7 +153,7 @@ test('FrostNet browser PKCE sign-in, /v1/me, /v1/me/entitlement, and Store sessi
   assert.equal(typeof authedClient.logout, 'undefined');
 
   const meRes = await authedClient.me();
-  assert.equal(meRes.data.uid, 'usr_alex');
+  assert.equal(meRes.data.uid, 'usr_craig');
   assert.equal(meRes.data.entitlement.tier, 'pro');
 
   const entRes = await authedClient.entitlement();
@@ -176,7 +176,7 @@ test('FrostNet browser PKCE sign-in, /v1/me, /v1/me/entitlement, and Store sessi
     desktopSessionId: 'dsess_live_1',
   }, HUB_API_BASE), HUB_API_BASE);
   assert.equal(savedAcct.signedIn, true);
-  assert.equal(getHubAccount(store).displayName, 'Alex Morgan');
+  assert.equal(getHubAccount(store).displayName, 'Craig Mac');
   assert.equal(getHubAccount(store).desktopSessionId, 'dsess_live_1');
   assert.equal(store.getHubRefreshCredential().present, true);
   assert.ok(store.getHubTokenExpiry().expiresAt > 0);
@@ -217,9 +217,10 @@ test('desktop UI/IPC contract: browser sign-in is wired and legacy password/loca
   assert.ok(appJs.includes('api.hubSignInWithBrowser()'));
 });
 
-test('P0 nav honesty: Search label, FrostNet coming-soon placeholder, no duplicate search UI', () => {
+test('P0 nav honesty: Search label, FrostNet community home, no duplicate search UI', () => {
   const html = fs.readFileSync(path.join(process.cwd(), 'src/renderer/index.html'), 'utf8');
   const appJs = fs.readFileSync(path.join(process.cwd(), 'src/renderer/app.js'), 'utf8');
+  const frostnetHomeJs = fs.readFileSync(path.join(process.cwd(), 'src/renderer/frostnet-home.js'), 'utf8');
   const dashboardJs = fs.readFileSync(path.join(process.cwd(), 'src/renderer/user-dashboard.js'), 'utf8');
   const preload = fs.readFileSync(path.join(process.cwd(), 'src/preload/index.cjs'), 'utf8');
   const mainJs = fs.readFileSync(path.join(process.cwd(), 'src/main/index.js'), 'utf8');
@@ -230,9 +231,9 @@ test('P0 nav honesty: Search label, FrostNet coming-soon placeholder, no duplica
   assert.match(html, /<div class="nav" data-tab="hf"><span class="ic">⇱<\/span>Search<\/div>/);
   assert.ok(!html.includes('</span>Models</div>'), 'no nav item may still be labelled Models');
 
-  // FrostNet nav is marked inactive/coming-soon but opens a real home (P3 T6).
-  assert.match(html, /data-tab="discover" aria-disabled="true"/);
-  assert.ok(html.includes('id="ct-discover">soon<'));
+  // The FrostNet nav opens the real community home; no inert badge remains.
+  assert.match(html, /data-tab="discover" title="FrostNet community home"/);
+  assert.ok(!html.includes('id="ct-discover"'));
   assert.ok(html.includes('id="view-discover"'), 'FrostNet view exists');
   assert.ok(html.includes('id="fn-home-recent"'), 'Recently shared section');
   assert.ok(html.includes('id="fn-home-creators"'), 'Creators section');
@@ -246,16 +247,16 @@ test('P0 nav honesty: Search label, FrostNet coming-soon placeholder, no duplica
   }
   assert.ok(!appJs.includes('renderHubResults'), 'dead render function removed');
   assert.ok(!appJs.includes('runHubSearch'), 'dead search function removed');
-  assert.ok(appJs.includes("$('#hub-coming-search')?.addEventListener('click', () => goTab('hf'))"));
+  assert.ok(frostnetHomeJs.includes("document.getElementById('hub-coming-search')?.addEventListener('click', () => goTab('hf'))"));
 
   // Bundle import is honestly a seed record, in both the view and Settings.
   assert.ok(html.includes('Offline bundle seed'));
   assert.ok(html.includes('id="hub-bundle-note-settings"'));
   assert.ok(appJs.includes('offline browsing arrives with FrostNet'));
 
-  // Dashboard shortcut no longer advertises working FrostNet browsing.
+  // Dashboard shortcut opens the real community home, not a dead placeholder.
   assert.ok(!dashboardJs.includes('Browse FrostNet'));
-  assert.ok(dashboardJs.includes('Coming soon'));
+  assert.ok(dashboardJs.includes('Community home'));
 
   // Check Hub probes the DEPLOYED /v1/health through the same review gate,
   // never the undeployed /v1/search.
@@ -344,7 +345,7 @@ test('dashboard: admin touchpoint renders only for isAdmin, exact handoff URL, n
     inventory: [], torrents: [], downloads: [],
   };
   const adminHtml = userDashboardHtml({
-    state: { ...baseState, hubAccount: { signedIn: true, uid: 'a', email: 'inbox@example.com', isAdmin: true } },
+    state: { ...baseState, hubAccount: { signedIn: true, uid: 'a', email: 'inbox@terrell-lancaster.com', isAdmin: true } },
     devices: [],
   });
   assert.ok(adminHtml.includes('data-dash-action="open-admin-console"'));

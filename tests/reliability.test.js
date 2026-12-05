@@ -14,7 +14,8 @@ const { TorrentEngine, extractInfoHash } = await import('../src/main/torrent.js'
 const { Catalog } = await import('../src/main/catalog.js');
 const { moveCompleted, RateManager, UpnpManager, completionPathIdentity,
   completionRecoveryDisposition, removeOwnedCompletionPath, sameLocalPath } = await import('../src/main/managers.js');
-const { hfDownloadFile, hfDestination, hfDestinationPathKeys, hfStatFile, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfFilePath, validateHfRepoId, sha256File } = await import('../src/main/hf.js');
+const { hfDownloadFile, hfDestination, hfDestinationPathKeys, hfStatFile, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfFilePath, validateHfRepoId, planHfRetry, HfAuthError, sha256File } = await import('../src/main/hf.js');
+const { planTorrentDiskCapacity } = await import('../src/main/torrent.js');
 const hash = data => crypto.createHash('sha256').update(data).digest('hex');
 const waitFor = async (check, timeout = 15000) => {
   const until = Date.now() + timeout;
@@ -25,6 +26,9 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 test('a fresh profile cannot map the router before explicit settings approval', async () => {
   const fresh = new Store();
   assert.equal(fresh.getSettings().upnpEnabled, false);
+  assert.equal(fresh.getSettings().seedBothNetworks, false, 'sharing on a second network is opt-in');
+  assert.equal(fresh.getSettings().modelShareListen, false); assert.equal(fresh.getSettings().modelShareAnnounce, false);
+  assert.throws(() => fresh.setSettings({ seedBothNetworks: 'yes' }), /Invalid value/);
   let clients = 0;
   class Nat { constructor() { clients++; } async map() {} async destroy() {} }
   const upnp = new UpnpManager({ NatAPI: Nat });
@@ -1440,12 +1444,14 @@ test('HTTP downloads verify, resume, obey changing limits, and share the swarm t
     });
     await t.test('existing and raced final destinations are never overwritten and keep the verified partial', async () => {
       const existing = path.join(root, 'existing-final.gguf');
-      const original = Buffer.from('independent completed file');
+      const original = Buffer.from(payload);
       fs.writeFileSync(existing, original);
       const before = requests.length;
-      await assert.rejects(hfDownloadFile({ ...base, dest: existing }), /already exists/i);
-      assert.deepEqual(fs.readFileSync(existing), original);
-      assert.equal(requests.length, before, 'an existing destination fails before contacting HuggingFace');
+      const recovered = await hfDownloadFile({ ...base, dest: existing });
+      assert.equal(recovered.partial, false);
+      assert.deepEqual(fs.readFileSync(existing), original, 'an existing matching file is adopted, not overwritten');
+      assert.deepEqual(requests.slice(before).filter(request => request.method === 'GET'), [],
+        'verification uses pinned metadata and a HEAD request, never a second download');
 
       const raced = path.join(root, 'raced-final.gguf');
       let placed = false;
@@ -1459,9 +1465,11 @@ test('HTTP downloads verify, resume, obey changing limits, and share the swarm t
       const portableAlias = path.join(root, 'Portable-Alias.gguf');
       fs.writeFileSync(portableAlias, original);
       const requestsBeforeAlias = requests.length;
-      await assert.rejects(hfDownloadFile({ ...base, dest: path.join(root, 'portable-alias.gguf') }), /already exists|collide/i);
-      assert.deepEqual(fs.readFileSync(portableAlias), original);
-      assert.equal(requests.length, requestsBeforeAlias, 'a portable filesystem alias fails before contacting HuggingFace');
+      const recoveredAlias = await hfDownloadFile({ ...base, dest: path.join(root, 'portable-alias.gguf') });
+      assert.equal(recoveredAlias.partial, false);
+      assert.deepEqual(fs.readFileSync(portableAlias), original, 'the case-variant destination is adopted without being rewritten');
+      assert.deepEqual(requests.slice(requestsBeforeAlias).filter(request => request.method === 'GET'), [],
+        'a matching alias is verified with metadata and HEAD, not downloaded again');
     });
     await t.test('invalid, foreign, and raced resume sidecars are preserved without clobbering partials', async () => {
       const invalid = path.join(root, 'invalid-sidecar.gguf');
@@ -1605,6 +1613,114 @@ test('HTTP downloads verify, resume, obey changing limits, and share the swarm t
         assert.deepEqual(fs.readFileSync(victim), original);
       } finally { fs.rmSync(sidecarDest + '.frostpart.json', {force:true}); fs.rmSync(victim, {force:true}); }
     });
+    await t.test('filesystems without hardlinks publish through a byte-verified copy', async t => {
+      const dest = path.join(root, 'no-hardlinks.gguf');
+      const link = fs.promises.link;
+      t.mock.method(fs.promises, 'link', async () => {
+        throw Object.assign(new Error('hardlinks unavailable'), { code: 'EPERM' });
+      });
+      try {
+        const result = await hfDownloadFile({ ...base, dest });
+        assert.equal(result.partial, false);
+        assert.equal(await sha256File(dest), etag);
+        assert.equal(fs.existsSync(dest + '.frostpart'), false);
+        assert.equal(fs.existsSync(dest + '.frostpart.json'), false);
+        assert.equal(fs.statSync(dest).nlink, 1);
+      } finally { fs.promises.link = link; }
+    });
+    await t.test('copy-fallback finalization requires full-size disk headroom', async t => {
+      const dest = path.join(root, 'copy-headroom.gguf');
+      const total = payload.length;
+      let statfsCalls = 0;
+      let finalAvailable = BigInt(total - 1);
+      t.mock.method(fs.promises, 'link', async () => {
+        throw Object.assign(new Error('hardlinks unavailable'), { code: 'EPERM' });
+      });
+      t.mock.method(fs.promises, 'statfs', async () => ({
+        bavail: statfsCalls++ === 0 ? BigInt(total) : finalAvailable,
+        bsize: 1n,
+      }));
+      await assert.rejects(hfDownloadFile({ ...base, dest }), /not enough free space to finalize/i);
+      assert.equal(fs.existsSync(dest), false, 'the failed finalization must not create a destination');
+      assert.equal(fs.existsSync(dest + '.frostpart'), true, 'the verified partial stays retryable');
+      assert.equal(fs.existsSync(dest + '.frostpart.json'), true);
+      finalAvailable = BigInt(total);
+      const recovered = await hfDownloadFile({ ...base, dest });
+      assert.equal(recovered.partial, false);
+      assert.equal(await sha256File(dest), etag);
+      assert.equal(fs.existsSync(dest + '.frostpart'), false);
+      assert.equal(fs.existsSync(dest + '.frostpart.json'), false);
+    });
+    await t.test('a post-publish crash is recovered from the final file and sidecar', async () => {
+      const dest = path.join(root, 'post-publish-crash.gguf');
+      const first = await hfDownloadFile({ ...base, dest, maxBytes: payload.length });
+      assert.equal(first.partial, true);
+      // Reproduce the exact crash window: final file published, partial gone,
+      // sidecar still present.
+      fs.renameSync(first.partPath, dest);
+      const before = requests.length;
+      const recovered = await hfDownloadFile({ ...base, dest });
+      assert.equal(recovered.partial, false);
+      assert.equal(recovered.bytes, payload.length);
+      assert.equal(await sha256File(dest), etag);
+      assert.equal(fs.existsSync(dest + '.frostpart.json'), false);
+      const gets = requests.slice(before).filter(request => request.method === 'GET');
+      assert.deepEqual(gets, [], 'recovery must not re-download the file');
+    });
+    await t.test('a crash between hardlink publication and partial cleanup is also recovered', async () => {
+      const dest = path.join(root, 'post-link-crash.gguf');
+      const first = await hfDownloadFile({ ...base, dest, maxBytes: payload.length });
+      // Simulate the tiny window after link() but before unlink(partial):
+      // both names exist and must have identical bytes before the partial is
+      // removed. This also covers the copy fallback on no-hardlink volumes.
+      fs.linkSync(first.partPath, dest);
+      const before = requests.length;
+      const recovered = await hfDownloadFile({ ...base, dest });
+      assert.equal(recovered.partial, false);
+      assert.equal(await sha256File(dest), etag);
+      assert.equal(fs.existsSync(dest + '.frostpart'), false);
+      assert.equal(fs.existsSync(dest + '.frostpart.json'), false);
+      assert.equal(fs.statSync(dest).nlink, 1);
+      assert.deepEqual(requests.slice(before).filter(request => request.method === 'GET'), []);
+    });
+    await t.test('a sidecar interrupted after hardlink publication is accepted', async t => {
+      const dest = path.join(root, 'post-sidecar-link-crash.gguf');
+      const first = await hfDownloadFile({ ...base, dest, maxBytes: payload.length });
+      assert.equal(first.partial, true);
+      const sidecar = dest + '.frostpart.json';
+      const alias = `${sidecar}.tmp-${process.pid}-${crypto.randomUUID()}`;
+      try { fs.linkSync(sidecar, alias); }
+      catch (error) {
+        if (['EPERM', 'EACCES', 'ENOTSUP', 'EXDEV'].includes(error.code)) { t.skip(`hardlinks unavailable: ${error.code}`); return; }
+        throw error;
+      }
+      try {
+        assert.equal(fs.statSync(sidecar).nlink, 2);
+        const recovered = await hfDownloadFile({ ...base, dest });
+        assert.equal(recovered.partial, false);
+        assert.equal(recovered.bytes, payload.length);
+        assert.equal(await sha256File(dest), etag);
+        assert.equal(fs.existsSync(sidecar), false, 'the recovered sidecar is consumed normally');
+        assert.equal(fs.statSync(alias).nlink, 1, 'the matching temporary alias is harmless and has no other link');
+      } finally { fs.rmSync(alias, { force: true }); }
+    });
+    await t.test('a crash after sidecar cleanup is recovered from the final file alone', async t => {
+      const dest = path.join(root, 'post-sidecar-crash.gguf');
+      const first = await hfDownloadFile({ ...base, dest, maxBytes: payload.length });
+      assert.equal(first.partial, true);
+      // Reproduce the last publication step: the destination is complete and
+      // the partial was removed; only the sidecar remains.
+      fs.renameSync(first.partPath, dest);
+      // Now complete the cleanup the crash interrupted.
+      fs.unlinkSync(dest + '.frostpart.json');
+      const before = requests.length;
+      const recovered = await hfDownloadFile({ ...base, dest });
+      assert.equal(recovered.partial, false);
+      assert.equal(recovered.bytes, payload.length);
+      assert.equal(await sha256File(dest), etag);
+      assert.deepEqual(requests.slice(before).filter(request => request.method === 'GET'), [],
+        'a verified complete file must not be downloaded again');
+    });
     await t.test('hardlinked partials and sidecars are rejected without truncation', async t => {
       const victim = path.join(root, `hardlink-victim-${crypto.randomUUID()}`);
       const original = crypto.randomBytes(64);
@@ -1632,4 +1748,33 @@ test('HTTP downloads verify, resume, obey changing limits, and share the swarm t
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+
+test('torrent disk-capacity policy requires the remaining bytes plus headroom', () => {
+  assert.deepEqual(planTorrentDiskCapacity({ total: 100, downloaded: 40, free: 60, reserve: 0 }), {
+    free: 60, required: 60, reserve: 0, sufficient: true, missing: 0,
+  });
+  assert.deepEqual(planTorrentDiskCapacity({ total: 100, downloaded: 40, free: 59, reserve: 0 }), {
+    free: 59, required: 60, reserve: 0, sufficient: false, missing: 1,
+  });
+  const withHeadroom = planTorrentDiskCapacity({ total: 100, downloaded: 40, free: 60, reserve: 16 });
+  assert.equal(withHeadroom.sufficient, false);
+  assert.equal(withHeadroom.missing, 16);
+  assert.deepEqual(planTorrentDiskCapacity({ total: 100, downloaded: 120, free: 0, reserve: 0 }), {
+    free: 0, required: 0, reserve: 0, sufficient: true, missing: 0,
+  });
+});
+
+test('HF retry planning is bounded, and never retries auth, cancellation, or local path failures', () => {
+  const net = code => Object.assign(new Error('connect failed'), { code });
+  assert.deepEqual(planHfRetry(net('ECONNRESET'), 0), { attempt: 1, delayMs: 5000 });
+  assert.deepEqual(planHfRetry(new Error('HuggingFace returned HTTP 503'), 1), { attempt: 2, delayMs: 30000 });
+  assert.deepEqual(planHfRetry(new Error('HuggingFace returned HTTP 429'), 2), { attempt: 3, delayMs: 120000 });
+  assert.equal(planHfRetry(net('ECONNRESET'), 3), null, 'three retries max');
+  assert.equal(planHfRetry(new HfAuthError('token rejected', 403), 0), null, 'auth problems need the user');
+  assert.equal(planHfRetry(Object.assign(new Error('cancel'), { name: 'AbortError' }), 0), null);
+  assert.equal(planHfRetry(Object.assign(new Error('path boundary'), { code: 'FROSTBYTE_HF_PATH_BOUNDARY' }), 0), null);
+  assert.equal(planHfRetry(Object.assign(new Error('disk full'), { code: 'ENOSPC' }), 0), null);
+  assert.equal(planHfRetry(new Error('bad request'), 0), null, 'deterministic errors stay visible instead of looping');
 });

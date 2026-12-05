@@ -81,20 +81,33 @@ section, so `release:check` failed until `1.2.0` backfilled the `1.1.1` section
 and the tags. This repository's fresh history begins at the curated `v2.0.0`
 tag.
 
+## V3.0 cross-surface version check
+
+V3.0 keeps `package.json` as the single active product version and checks the
+lockfile root fields, the leading release-note section, runtime UI wiring,
+diagnostics, and (only when a separate website checkout is present) the website
+release identity. It extends the V2.0 check with `docs/VERSION-MATRIX.md` and
+the independent legal revision. Historical releases, dependency versions,
+protocol versions and legal notices are not swept by a global version replace.
+
+`tests/version-sync.test.js` runs the check from `npm test`. The release-facing
+version map is [VERSION-MATRIX.md](VERSION-MATRIX.md), the GitHub Releases page,
+and `docs/RELEASE-NOTES.md`.
+
 ## V2.0 cross-surface version check
 
-V2.0 adds `scripts/sync-version.mjs`, invoked by `npm run version:sync` and
-`npm run release:check`. It keeps `package.json` as the single active product
-version and checks the lockfile root fields, the leading release-note section,
-runtime UI wiring, diagnostics, and (only when a separate website checkout is
+V2.0 added `scripts/sync-version.mjs`, invoked by `npm run version:sync` and
+`npm run release:check`. It kept `package.json` as the single active product
+version and checked the lockfile root fields, the leading release-note section,
+runtime UI wiring, diagnostics, and (only when a separate website checkout was
 present) the website release identity. `tests/version-sync.test.js`
-runs it from `npm test` and also guards the public-artifact boundary.
+ran it from `npm test` and also guarded the public-artifact boundary.
 
 Active UI labels derive from `app.getVersion()`; frozen site artifact records,
 dependency versions, protocol versions, and historical notes are not swept by a
 global replacement. The release-facing version map is the GitHub Releases page
-and `docs/RELEASE-NOTES.md`. A public 2.0.0 release is created only from real
-signed artifacts and a separate owner-authorized release phase.
+and `docs/RELEASE-NOTES.md`. The public 2.0.0 release was created from real
+signed artifacts in a separate owner-authorized release phase.
 
 ## Public 2.0.0 release record
 

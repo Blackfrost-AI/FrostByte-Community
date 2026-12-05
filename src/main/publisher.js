@@ -156,6 +156,15 @@ export function signPublication(unlocked, { cid, name, sha256, addedAtMs }) {
   };
 }
 
+/** aeon-peer/1: this identity vouching for one libp2p peer id, its own IPFS
+ * publisher. Only that exact frame is ever signed here. */
+export function signPeerBinding(unlocked, peerId) {
+  if (!unlocked?.privateKey) throw new Error('Unlock the publisher identity before signing.');
+  if (typeof peerId !== 'string' || !/^[A-Za-z0-9]{32,128}$/.test(peerId)) throw new Error('Invalid peer ID.');
+  const sig = cryptoSign(null, Buffer.from(`aeon-peer/1\n${unlocked.pubKey}\n${peerId}`, TEXT), unlocked.privateKey);
+  return { orbKey: unlocked.pubKey, peerId, orbSig: sig.toString('base64') };
+}
+
 export function verifyPublication({ cid, name, sha256, addedAtMs, pubKey, pubSig }) {
   if (typeof pubKey !== 'string' || !/^[a-f0-9]{64}$/i.test(pubKey)) return false;
   if (typeof pubSig !== 'string' || pubSig.length > 256) return false;
