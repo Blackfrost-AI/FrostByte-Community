@@ -19,6 +19,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Readable } from 'node:stream';
 import { Address4, Address6 } from 'ip-address';
 import { validContentKind } from '../shared/content-kind.js';
+import { CANONICAL_CREATED_BY, canonicalPieceLength, canonicalUtf8Compare } from './canonical-torrent.js';
+import { VerifiedHfWebSeed, validateHfWebSeedSpec } from './hf-webseed.js';
 import createTorrent from 'create-torrent';
 import { isJunk } from 'junk';
 import parseTorrent, { toTorrentFile } from 'parse-torrent';
@@ -653,7 +655,7 @@ function reviewedAncestors(boundary, parent, directories) {
 }
 
 function finalizeReviewedLease(config) {
-  config.files.sort(portableSort);
+  config.files.sort(config.canonical ? (a, b) => canonicalUtf8Compare(a.torrentPath, b.torrentPath) : portableSort);
   let totalBytes = 0;
   for (const file of config.files) {
     file.offset = totalBytes;
@@ -735,7 +737,7 @@ function reviewOrdinaryShare(input) {
   }
 }
 
-function reviewInventoryShare(input, requestedFiles) {
+function reviewInventoryShare(input, requestedFiles, { canonicalName = '', canonical = false } = {}) {
   const selected = path.resolve(input);
   const selectedStat = validateShareRoot(selected);
   if (!Array.isArray(requestedFiles) || !requestedFiles.length) throw new Error('No downloaded files to share.');
@@ -771,7 +773,8 @@ function reviewInventoryShare(input, requestedFiles) {
     }
     if (new Set(openedFiles.map(file => file.sourcePath)).size !== openedFiles.length) throw new Error('Duplicate shared file.');
     const multiFile = openedFiles.length > 1;
-    const name = multiFile ? nativeTorrentFileId(path.basename(selected)) : nativeTorrentFileId(path.basename(openedFiles[0].sourcePath));
+    const chosenRoot = multiFile && canonicalName ? nativeTorrentFileId(canonicalName) : null;
+    const name = multiFile ? (chosenRoot || nativeTorrentFileId(path.basename(selected))) : nativeTorrentFileId(path.basename(openedFiles[0].sourcePath));
     for (const file of openedFiles) {
       file.metadataPath = multiFile ? file.itemRelative : name;
       file.torrentPath = multiFile ? `${name}/${file.itemRelative}` : name;
@@ -779,7 +782,7 @@ function reviewInventoryShare(input, requestedFiles) {
     for (const directory of directories.values()) assertDirectoryPath(directory, rootReal);
     for (const file of openedFiles) verifyReviewedFile(file);
     return finalizeReviewedLease({
-      root, files: openedFiles, name, multiFile,
+      root, files: openedFiles, name, multiFile, canonical: Boolean(canonical || canonicalName),
       expectedDataPath: multiFile ? selected : openedFiles[0].sourcePath,
     });
   } catch (error) {
@@ -964,12 +967,20 @@ export async function sanitizeTorrentDiscovery(source, { allowPeerAddresses = fa
 }
 
 /** Create metainfo without contacting peers or enabling sharing. Cancellation preserves bytes. */
-export async function createShareMetadata(input, { files, signal, onProgress = () => {} } = {}) {
+export async function createShareMetadata(input, { files, canonical = false, canonicalName = '', signal, onProgress = () => {} } = {}) {
   signal?.throwIfAborted();
-  const lease = files ? reviewInventoryShare(path.resolve(input), files) : reviewOrdinaryShare(path.resolve(input));
+  const isCanonical = Boolean(canonical || canonicalName);
+  const lease = files ? reviewInventoryShare(path.resolve(input), files, { canonical: isCanonical, canonicalName }) : reviewOrdinaryShare(path.resolve(input));
   let streams = [], abort;
   try {
-    const options = { name: lease.name, announce: [], pieceLength: torrentSharePieceLength(lease.totalBytes), filterJunkFiles: false };
+    const pieceLength = isCanonical ? canonicalPieceLength(lease.totalBytes) : torrentSharePieceLength(lease.totalBytes);
+    const options = {
+      name: lease.name,
+      announce: [],
+      pieceLength,
+      filterJunkFiles: false,
+      ...(isCanonical ? { creationDate: 0, createdBy: CANONICAL_CREATED_BY } : {}),
+    };
     validateTorrentPieceFanout(lease.files, options.pieceLength);
     let completed = 0;
     const pending = new Promise((resolve, reject) => {
@@ -1269,6 +1280,7 @@ export class TorrentEngine extends EventEmitter {
       }
       let t;
       try {
+        const verifiedWebSeed = opts.hfWebSeed ? validateHfWebSeedSpec(opts.hfWebSeed) : null;
         t = this.client.add(input, {
           path: destination,
           ...protectedStore(destination, opts.allowExisting === true, selectedPaths),
@@ -1281,6 +1293,7 @@ export class TorrentEngine extends EventEmitter {
           // multi-shard model payloads.
           deselect: !!selectedPaths,
           ...(opts.hfSource ? { private: true } : {}),
+          ...(verifiedWebSeed ? { maxWebConns: 2 } : {}),
         });
         if (opts.hfSource) usePairedDiscovery(t);
         t._selectedPaths = selectedPaths ? new Set(selectedPaths) : null;
@@ -1288,6 +1301,9 @@ export class TorrentEngine extends EventEmitter {
         t._inventoryId = opts.inventoryId;
         t._explicitShare = !!opts.explicitShare;
         t._hfSource = !!opts.hfSource;
+        t._hfWebSeed = verifiedWebSeed;
+        t._hfWebSeedFetch = opts.hfWebSeedFetch;
+        t._hfWebSeedBytes = 0;
         this._wire(t);
         await new Promise((resolve, reject) => {
           let settled = false;
@@ -1391,7 +1407,10 @@ export class TorrentEngine extends EventEmitter {
       let lease;
       let createdTorrent;
       try {
-        lease = this._trackShareLease(opts.files ? reviewInventoryShare(input, opts.files) : reviewOrdinaryShare(input));
+        const isCanonical = Boolean(opts.canonical || opts.canonicalName);
+        lease = this._trackShareLease(opts.files
+          ? reviewInventoryShare(input, opts.files, { canonical: isCanonical, canonicalName: opts.canonicalName || '' })
+          : reviewOrdinaryShare(input));
         await this._afterShareReview?.(lease.summary());
 
         const expectedDataPath = lease.expectedDataPath;
@@ -1408,8 +1427,9 @@ export class TorrentEngine extends EventEmitter {
         const seedOptions = {
           name: lease.name,
           announce: seedTrackers(opts.announce),
-          pieceLength: torrentSharePieceLength(lease.totalBytes),
+          pieceLength: isCanonical ? canonicalPieceLength(lease.totalBytes) : torrentSharePieceLength(lease.totalBytes),
           filterJunkFiles: false,
+          ...(isCanonical ? { creationDate: 0, createdBy: CANONICAL_CREATED_BY } : {}),
         };
         validateTorrentFiles([{ path: seedOptions.name, length: 0 }]);
         validateTorrentPieceFanout(lease.files, seedOptions.pieceLength);
@@ -1820,6 +1840,18 @@ export class TorrentEngine extends EventEmitter {
         }
       }
       this._checkDiskCapacity(t, { notify: true });
+      if (t._hfWebSeed && !t.done && !t._hfWebSeedAttached && !t.destroyed) {
+        try {
+          const webSeed = new VerifiedHfWebSeed(t, t._hfWebSeed, {
+            fetchImpl: t._hfWebSeedFetch,
+            acquireBytes: (bytes, sig) => this.acquireDownloadBytes(bytes, sig),
+          });
+          t._hfWebSeedAttached = webSeed;
+          t.addWebSeed(webSeed);
+        } catch (error) {
+          this.emit('torrent-error', { infoHash: t.infoHash, message: `HF WebSeed unavailable: ${error.message}` });
+        }
+      }
       this.emit('ready', this._shape(t));
       checkSelection();
     });

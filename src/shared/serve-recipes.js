@@ -11,7 +11,7 @@ export const SERVE_IMAGES = Object.freeze({
   sglang: { spark: 'lmsysorg/sglang:latest-cu130', generic: 'lmsysorg/sglang:latest' },
   llamacpp: { spark: 'ghcr.io/ggml-org/llama.cpp:server-cuda', generic: 'ghcr.io/ggml-org/llama.cpp:server' },
 });
-export const SERVE_PORTS = Object.freeze({ vllm: 8000, sglang: 30000, llamacpp: 8080, ollama: 11434, mlx: 8080 });
+export const SERVE_PORTS = Object.freeze({ vllm: 8000, sglang: 30000, llamacpp: 8080, ollama: 11434, mlx: 8080, tabbyapi: 5000 });
 export const SERVE_REGISTRY_SOURCES = REGISTRY.sources;
 
 const ENGINE_LABEL = {
@@ -20,6 +20,7 @@ const ENGINE_LABEL = {
   llamacpp: 'llama.cpp',
   ollama: 'Ollama',
   mlx: 'MLX LM Server',
+  tabbyapi: 'ExLlamaV3 / TabbyAPI',
 };
 const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,95}\/[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
 // Formats these engines do not load from a Hugging Face checkpoint.
@@ -106,6 +107,25 @@ function buildAlternativeRecipes(model, { target = 'local', localPath = '', form
       run: `mlx_lm.server --model ${shellQuote(modelArg)} --host 0.0.0.0 --port ${port}`,
       endpoint: `http://<host>:${port}/v1`,
       notes: ['Runs natively on Apple Silicon Macs via MLX and exposes an OpenAI-compatible /v1/chat/completions API.'],
+    });
+  }
+
+  if (formats.includes('exl3') || formats.includes('exl2')) {
+    const fmt = formats.includes('exl3') ? 'EXL3' : 'EXL2';
+    const port = SERVE_PORTS.tabbyapi;
+    const modelDir = localPath || `./models/${repo.split('/')[1] || 'model'}`;
+    alt.push({
+      id: 'tabbyapi',
+      label: fmt === 'EXL3' ? 'ExLlamaV3 / TabbyAPI' : 'ExLlamaV2 / TabbyAPI',
+      architecture: archLabel,
+      task: 'generate',
+      image: 'tabbyAPI (CUDA)',
+      port,
+      container: '',
+      pull: 'git clone https://github.com/theroyallab/tabbyAPI && cd tabbyAPI && pip install -r requirements.txt',
+      run: `python3 start.py --host 0.0.0.0 --port ${port} --model-name ${shellQuote(modelDir)}`,
+      endpoint: `http://<host>:${port}/v1`,
+      notes: [`Serves ${fmt} weights via ExLlama on NVIDIA GPUs with an OpenAI-compatible /v1 API.`],
     });
   }
 

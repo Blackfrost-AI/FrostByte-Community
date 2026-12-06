@@ -782,6 +782,42 @@ export async function hfRefs(repoId, { token, signal } = {}) {
 }
 
 export const MAX_HF_README_BYTES = 768 * 1024;
+export const MAX_HF_CONFIG_BYTES = 256 * 1024;
+
+/**
+ * Fetch a repository's `config.json` (pinned to commit/ref) strictly for model
+ * geometry / hardware-fit math. Uses the trusted-host redirect guard and a hard
+ * 256 KiB cap. Missing, gated, or invalid JSON returns null rather than failing.
+ */
+export async function hfModelConfig(repoId, { revision = 'main', token, signal } = {}) {
+  repoId = validateHfRepoId(repoId);
+  if (typeof revision !== 'string' || !revision || revision.length > 200 || /[\0\r\n]/.test(revision)) {
+    throw new Error('Invalid repository version.');
+  }
+  const url = `${HF}/${enc(repoId)}/resolve/${encodeURIComponent(revision)}/config.json`;
+  try {
+    const response = await fetchHttps(url, {
+      headers: { Accept: 'application/json', ...authHeaders(token) },
+      signal: requestSignal(signal),
+    });
+    if (!response.ok) { await response.body?.cancel(); return null; }
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of response.body ?? []) {
+      bytes += chunk.length;
+      if (bytes > MAX_HF_CONFIG_BYTES) {
+        try { await response.body?.cancel(); } catch {}
+        return null;
+      }
+      chunks.push(Buffer.from(chunk));
+    }
+    const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Fetch a model card (README.md) anonymously, pinned to a commit or ref. Uses the trusted-host redirect guard and a

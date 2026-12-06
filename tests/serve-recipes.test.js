@@ -100,4 +100,10 @@ test('includeAlternatives yields GGUF (llama.cpp + Ollama) and MLX (mlx_lm.serve
   assert.equal(mlxRes.status, 'supported');
   assert.deepEqual(mlxRes.engines.map(e => e.id), ['mlx']);
   assert.match(mlxRes.engines[0].run, /mlx_lm\.server --model mlx-community\/Qwen3-8B-4bit/);
+
+  const exl3Model = { ...qwen, id: 'turboderp/Qwen3-8B-exl3', tags: ['exl3'] };
+  const exl3Res = serveOptions(exl3Model, { includeAlternatives: true });
+  assert.equal(exl3Res.status, 'supported');
+  assert.deepEqual(exl3Res.engines.map(e => e.id), ['tabbyapi']);
+  assert.match(exl3Res.engines[0].label, /ExLlamaV3/);
 });

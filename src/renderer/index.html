@@ -94,12 +94,20 @@
                 <h3>Recently shared</h3>
                 <div id="fn-home-recent"><p class="hf-help">Loading community shares…</p></div>
               </section>
+              <section class="fn-home-section" id="fn-home-wire">
+                <h3>Fresh on the Wire</h3>
+                <div id="fn-home-wire-list"><p class="hf-help">Live local swarm, Orb announcements, and verified model activity appear here.</p></div>
+              </section>
               <section class="fn-home-section" id="fn-home-following" hidden>
                 <h3>From creators you follow</h3>
                 <div id="fn-home-following-list"></div>
               </section>
             </div>
             <aside class="fn-home-side">
+              <section class="fn-home-section" id="fn-home-impact">
+                <h3>Preservation Impact</h3>
+                <div id="fn-home-impact-body"><p class="hf-help">Keep open AI alive by seeding verified models.</p></div>
+              </section>
               <section class="fn-home-section">
                 <h3>Creators</h3>
                 <div id="fn-home-creators"><p class="hf-help">Follow creators from Search to see them here.</p></div>
@@ -310,7 +318,7 @@
       </section>
 
       <section class="view" id="view-spark" hidden>
-        <div class="viewhead" id="devices-overview-head"><h2>Devices</h2><span class="hf-help" id="devices-count"></span><button class="btn primary sm" id="device-add">＋ Add device</button><button class="btn sm" id="devices-discover">Find devices</button><div class="spark-inventory-links"><button class="btn sm" id="spark-open-transfers">Transfers</button><button class="btn sm" id="spark-open-library">My Models</button><button class="btn sm" id="spark-open-torrents">Torrents</button></div></div>
+        <div class="viewhead" id="devices-overview-head"><h2>Devices</h2><span class="hf-help" id="devices-count"></span><button class="btn primary sm" id="device-add">＋ Add device</button><button class="btn sm" id="device-pair-qr">Pairing QR</button><button class="btn sm" id="device-pair-join">Pair with code</button><button class="btn sm" id="devices-discover">Find devices</button><div class="spark-inventory-links"><button class="btn sm" id="spark-open-transfers">Transfers</button><button class="btn sm" id="spark-open-library">My Models</button><button class="btn sm" id="spark-open-torrents">Torrents</button></div></div>
         <div class="devices-intro" id="devices-intro"><span class="device-eyebrow">YOUR FROSTBYTE NETWORK</span><h3>Every device. Its own command center.</h3><p>Open a device to see its transfer activity, resources, models and storage.</p></div>
         <div class="device-cards" id="device-cards" aria-label="Your devices"></div>
         <div class="spark-setup" id="spark-setup" aria-label="Set up a device"></div>
@@ -344,6 +352,7 @@
             <button class="snav" data-sec="archive">▣ Archive</button>
             <button class="snav" data-sec="hftoken">⇱ HuggingFace</button>
             <button class="snav" data-sec="publisher">✎ Publisher</button>
+            <button class="snav" data-sec="governance">⛨ Team &amp; Governance</button>
             <button class="snav" data-sec="hub">◉ FrostNet</button>
             <button class="snav" data-sec="interface">◐ Interface</button>
             <button class="snav" data-sec="updates">↻ Updates <span id="update-badge" hidden>●</span></button>
@@ -353,6 +362,17 @@
 
           <div class="settings-body">
             <div class="ssec" id="sec-network" hidden>
+              <div class="card" id="mesh-card">
+                <h4>Personal Mesh (Tailscale &amp; QR Invite)</h4>
+                <p>Pair your own Macs, DGX Sparks, and Linux GPU boxes in one click using Tailscale MagicDNS or a signed <code>frostbyte-pair://v1/</code> QR code. Read-only peer detection; FrostByte never modifies VPN routes or reads auth keys.</p>
+                <div class="headacts">
+                  <button class="btn" id="mesh-refresh">Detect Tailscale &amp; Mesh</button>
+                  <button class="btn primary" id="mesh-show-qr">Show Pairing QR…</button>
+                  <button class="btn" id="mesh-join-code">Pair with Invite Code…</button>
+                </div>
+                <p id="mesh-status" role="status" class="hint">Click Detect to inspect your Tailscale tailnet and local mesh addresses.</p>
+                <div id="mesh-peers" aria-live="polite"></div>
+              </div>
               <div class="card">
                 <h4>Your networks</h4>
                 <p>Find computers and NAS devices on a network you own or administer. Discovery does not log in, pair devices, read files, or change seeding.</p>
@@ -470,6 +490,28 @@
                 <p class="hint">Both off by default, and each is reviewed when turned on. Finding joins a public announcement topic from the IPFS download node; matches then appear when you search Transfers. Announcing sends the name, size, hash and links of collections whose IPFS sharing is on. Neither downloads or shares a file.</p>
                 <p class="note">Goals stop things this box <i>pulled</i> — models you explicitly share from My Models are never auto-stopped. Stopped files stay on disk.</p>
               </div>
+              <div class="card" id="preservation-autopilot-card">
+                <h4>Preservation Autopilot (Keep Open AI Alive)</h4>
+                <p class="note">Dedicate a bounded storage and upload budget to keep endangered (&lt;3 seeders) and rescued (deleted upstream) open-source weights alive on your schedule. Never seeds risky-format files.</p>
+                <label class="check"><input type="checkbox" id="pres-enabled" /> Enable Preservation Autopilot</label>
+                <div class="grid2">
+                  <div class="setting"><label class="slab" for="pres-budget-gb">Preservation budget (GiB)</label><input type="number" id="pres-budget-gb" min="1" max="50000" step="5" value="50" /></div>
+                  <div class="setting"><label class="slab" for="pres-max-up">Max upload cap (KB/s · 0 = global)</label><input type="number" id="pres-max-up" min="0" max="1000000" step="100" value="0" /></div>
+                </div>
+                <label class="check"><input type="checkbox" id="pres-schedule-only" checked /> Run only during my ALT off-peak schedule (when Scheduled bandwidth mode is active)</label>
+                <label class="check"><input type="checkbox" id="pres-pause-abundant" /> Suggest pausing abundant models (10+ seeders) to free bandwidth for endangered ones</label>
+                <div class="pres-tags" id="pres-focus-tags">
+                  <span class="slab">Priority pools:</span>
+                  <label class="check-inline"><input type="checkbox" value="endangered" checked /> Endangered</label>
+                  <label class="check-inline"><input type="checkbox" value="rescued" checked /> Rescued</label>
+                  <label class="check-inline"><input type="checkbox" value="sub-8b" /> Sub-8B</label>
+                  <label class="check-inline"><input type="checkbox" value="coding" /> Coding</label>
+                  <label class="check-inline"><input type="checkbox" value="classics" /> Classics</label>
+                  <label class="check-inline"><input type="checkbox" value="reasoning" /> Reasoning</label>
+                  <label class="check-inline"><input type="checkbox" value="multimodal" /> Multimodal</label>
+                </div>
+                <p class="hint" id="pres-summary" role="status">Preservation Autopilot is off.</p>
+              </div>
             </div>
 
             <!-- FOLDERS -->
@@ -506,6 +548,36 @@
             </div>
 
             <!-- ARCHIVE (MODELARK) -->
+            <div class="ssec" id="sec-governance" hidden>
+              <div class="card">
+                <h4>Open-Core Guarantee</h4>
+                <p class="note">All public Hugging Face &amp; PirateFace discovery, BitTorrent/IPFS/WebSeed P2P transfers, Hardware-Fit, Model Safety Passport, Quant Verification, Personal Mesh pairing, and Preservation Autopilot are <b>100% Free forever</b>.</p>
+                <p class="note">Team &amp; Enterprise controls below add private LAN/WireGuard org swarms, supply-chain policy enforcement, hash-chained compliance audit logs, and day-one AI Lab seedbox launch kits.</p>
+              </div>
+              <div class="card" id="governance-policy-card">
+                <h4>Supply-Chain Governance &amp; Private Org Swarm</h4>
+                <label class="check"><input type="checkbox" id="gov-enabled" /> Enforce organization governance policy on this workstation</label>
+                <div class="setting"><label class="slab" for="gov-org-name">Organization / Lab name</label><input id="gov-org-name" maxlength="120" placeholder="e.g. Acme Research Labs" /></div>
+                <label class="check"><input type="checkbox" id="gov-private-swarm" /> Private LAN / WireGuard / Tailscale swarm mode (pull over WAN once, distribute internally)</label>
+                <label class="check"><input type="checkbox" id="gov-require-oms" /> Require verified OpenSSF Model Signing (OMS v1.0 / model.sig)</label>
+                <label class="check"><input type="checkbox" id="gov-block-pickle" checked /> Ban unsafe pickle / code-executing weight formats</label>
+                <label class="check"><input type="checkbox" id="gov-block-py" /> Ban custom <code>.py</code> files (<code>trust_remote_code</code>)</label>
+                <label class="check"><input type="checkbox" id="gov-require-att" /> Require passing hash-pinned quant verification attestation</label>
+                <div class="setting"><label class="slab" for="gov-licenses">Allowed SPDX licenses (comma-separated, blank = allow any)</label><input id="gov-licenses" placeholder="apache-2.0, mit, bsd-3-clause" spellcheck="false" /></div>
+                <p class="hint" id="gov-policy-summary" role="status">Governance policy enforcement is off.</p>
+              </div>
+              <div class="card" id="governance-audit-card">
+                <h4>Compliance Audit Log (Hash-Chained)</h4>
+                <p id="gov-audit-status" role="status" class="hint">Audit chain verified.</p>
+                <div class="headacts">
+                  <button class="btn sm" id="gov-audit-verify">Verify hash chain</button>
+                  <button class="btn sm" id="gov-audit-copy-jsonl">Copy JSONL</button>
+                  <button class="btn sm" id="gov-audit-copy-csv">Copy CSV</button>
+                </div>
+                <div id="gov-audit-recent" class="hint"></div>
+              </div>
+            </div>
+
             <div class="ssec" id="sec-archive" hidden>
               <div class="card">
                 <h4>Local ModelArk archive</h4>

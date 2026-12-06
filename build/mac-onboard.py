@@ -37,7 +37,7 @@ ALLOWED = {'src/main/ipfs.js', 'src/main/ipfs-runtime.js', 'src/main/aeon-device
            'src/shared/content-kind.js', 'src/shared/appearance.js', 'src/shared/edition.js', 'src/shared/companion-protocol.js', 'src/shared/device-models.js', 'src/agent/server.js', 'src/agent/assistant.js', 'src/main/assistant-runtimes.js', 'src/main/assistant-chat.js', 'src/agent/test-mode.js',
            'src/agent/client.js', 'build/spark.Dockerfile', 'build/mac-node-runtime.json',
            'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'LICENSES.third-party.txt'}
-ALLOWED.update({'src/main/inventory.js', 'src/shared/inventory-proof.js', 'src/shared/edition-manifest.cjs', 'src/main/aeon-origin-check.js', 'src/main/integrity-service.js', 'src/main/format-safety.js', 'src/main/file-hash.js', 'src/main/upstream-verify.js', 'src/shared/format-hints.js', 'src/shared/aeon-origin.js', 'src/shared/aeon-origin-status.js'})
+ALLOWED.update({'src/main/inventory.js', 'src/shared/inventory-proof.js', 'src/shared/edition-manifest.cjs', 'src/main/aeon-origin-check.js', 'src/main/integrity-service.js', 'src/main/format-safety.js', 'src/main/format-safety-worker.js', 'src/main/oms-verify.js', 'src/main/file-hash.js', 'src/main/upstream-verify.js', 'src/shared/format-hints.js', 'src/shared/aeon-origin.js', 'src/shared/aeon-origin-status.js', 'src/main/canonical-torrent.js', 'src/main/hf-webseed.js'})
 
 
 def run(args, timeout=40, check=True, **kwargs):

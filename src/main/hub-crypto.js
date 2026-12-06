@@ -30,17 +30,30 @@ function publicKeyFromRaw(rawHex) {
 /**
  * Verify a signed update-feed envelope. Returns true only when the ed25519
  * signature over BUNDLE_DOMAIN + canonicalJson(body) is valid for feedPubKey.
+ * When `expectedPubKeys` (string, array, or Set of 64-hex keys) is supplied,
+ * the envelope's `feedPubKey` must also match one of the pinned keys so a
+ * compromised Hub cannot substitute an attacker-generated keypair.
  * The body is the envelope minus { signature, feedPubKey }.
  */
-export function verifyUpdateFeed(envelope) {
+export function verifyUpdateFeed(envelope, { expectedPubKeys } = {}) {
   try {
     if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) return false;
     const { signature, feedPubKey, ...body } = envelope;
     if (typeof signature !== 'string' || typeof feedPubKey !== 'string') return false;
+    const normalizedKey = feedPubKey.toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(normalizedKey)) return false;
+    if (expectedPubKeys !== undefined && expectedPubKeys !== null) {
+      const allowed = new Set(
+        (typeof expectedPubKeys === 'string' ? [expectedPubKeys] : [...expectedPubKeys])
+          .map(k => String(k || '').toLowerCase())
+          .filter(k => /^[a-f0-9]{64}$/.test(k)),
+      );
+      if (!allowed.size || !allowed.has(normalizedKey)) return false;
+    }
     const sig = Buffer.from(signature, 'base64');
     if (sig.length !== 64) return false;
     const message = Buffer.from(`${BUNDLE_DOMAIN}\n${canonicalJson(body)}`, 'utf8');
-    return cryptoVerify(null, message, publicKeyFromRaw(feedPubKey), sig);
+    return cryptoVerify(null, message, publicKeyFromRaw(normalizedKey), sig);
   } catch {
     return false;
   }

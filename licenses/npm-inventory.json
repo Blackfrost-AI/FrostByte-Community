@@ -306,9 +306,9 @@
     "originalNoticeFiles": 0
   },
   {
-    "name": "cross-spawn@7.0.6",
+    "name": "cross-spawn@7.1.2",
     "license": "MIT",
-    "notices": "licenses/npm/cross-spawn@7.0.6",
+    "notices": "licenses/npm/cross-spawn@7.1.2",
     "originalNoticeFiles": 1
   },
   {
@@ -1164,9 +1164,9 @@
     "originalNoticeFiles": 1
   },
   {
-    "name": "ws@8.21.3",
+    "name": "ws@8.23.1",
     "license": "MIT",
-    "notices": "licenses/npm/ws@8.21.3",
+    "notices": "licenses/npm/ws@8.23.1",
     "originalNoticeFiles": 1
   },
   {

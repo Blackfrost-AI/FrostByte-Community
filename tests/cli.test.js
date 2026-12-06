@@ -262,3 +262,66 @@ test('the CLI is installable as a `frostbyte` command', () => {
   assert.equal(direct.status, 0, direct.stderr);
   assert.equal(direct.stdout.trim(), pkg.version);
 });
+
+test('hw, fit, and bridge CLI commands work offline and respect --offline guard', () => {
+  const hw = run(['hw', '--json', '--offline']);
+  assert.equal(hw.status, 0, hw.stderr);
+  const parsed = JSON.parse(hw.stdout);
+  assert.ok(parsed.hardware?.platform);
+  assert.ok(parsed.pools?.mode);
+
+  const fitOffline = run(['fit', 'Qwen/Qwen3-8B-GGUF', '--offline']);
+  assert.equal(fitOffline.status, 2);
+  assert.match(fitOffline.stderr, /fit requires network access/);
+
+  const pullOffline = run(['hf', 'pull', 'Qwen/Qwen3-8B-GGUF', '--offline']);
+  assert.equal(pullOffline.status, 2);
+  assert.match(pullOffline.stderr, /hf pull requires network access/);
+
+  const dir = mkdtempSync(path.join(tmpdir(), 'frostbyte-cli-bridge-'));
+  try {
+    const gguf = path.join(dir, 'sample.gguf');
+    writeFileSync(gguf, 'GGUF');
+    const ollamaDry = run(['bridge', 'ollama', gguf, '--name', 'sample:q4', '--dry-run', '--json']);
+    assert.equal(ollamaDry.status, 0, ollamaDry.stderr);
+    const out = JSON.parse(ollamaDry.stdout);
+    assert.equal(out.tag, 'sample:q4');
+    assert.match(out.modelfile, /^FROM "/);
+
+    // Phase 2: passport + mesh invite/verify work offline
+    const passportRes = run(['passport', dir, '--offline', '--json']);
+    assert.equal(passportRes.status, 0, passportRes.stderr);
+    const pJson = JSON.parse(passportRes.stdout);
+    assert.ok(Array.isArray(pJson.passport?.checks));
+
+    const meshStatusRes = run(['mesh', 'status', '--offline', '--json']);
+    assert.equal(meshStatusRes.status, 0, meshStatusRes.stderr);
+    const mJson = JSON.parse(meshStatusRes.stdout);
+    assert.ok(typeof mJson.hostname === 'string');
+
+    const svgFile = path.join(dir, 'pair.svg');
+    const inviteRes = run(['mesh', 'invite', '--host', '192.168.1.50', '--svg', svgFile, '--offline', '--json']);
+    assert.equal(inviteRes.status, 0, inviteRes.stderr);
+    const inv = JSON.parse(inviteRes.stdout);
+    assert.ok(inv.uri.startsWith('frostbyte-pair://v1/'));
+    assert.ok(readFileSync(svgFile, 'utf8').includes('<svg '));
+
+    const verRes = run(['mesh', 'verify', inv.uri, '--offline', '--json']);
+    assert.equal(verRes.status, 0, verRes.stderr);
+    const ver = JSON.parse(verRes.stdout);
+    assert.equal(ver.valid, true);
+    assert.equal(ver.host, '192.168.1.50');
+
+    // Phase 3: policy check + seedbox prepare work offline
+    const polRes = run(['policy', 'check', dir, '--licenses', 'apache-2.0', '--license', 'apache-2.0', '--offline', '--json']);
+    assert.equal(polRes.status, 0, polRes.stderr);
+    assert.equal(JSON.parse(polRes.stdout).result.allowed, true);
+
+    const sbOut = path.join(dir, 'seedbox-out');
+    const sbRes = run(['seedbox', 'prepare', dir, '--repo', 'org/sample', '--out', sbOut, '--offline', '--json']);
+    assert.equal(sbRes.status, 0, sbRes.stderr);
+    assert.equal(JSON.parse(sbRes.stdout).manifest.swarm.canonicalName, 'sample');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

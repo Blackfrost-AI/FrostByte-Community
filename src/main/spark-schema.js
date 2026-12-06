@@ -112,12 +112,17 @@ const downloadSchema = (value, field) => fields(value, field, {
   phase: (value, field) => enumeration(value, field, ['downloading', 'verifying']), removed: flag, error: text(16384),
 });
 
+const provenanceEnum = (value, field) => enumeration(value, field, ['measured', 'declared', 'estimated', 'unknown']);
 const hardwareSchema = (value, field) => fields(value, field, {
   schemaVersion: count, platform: (value, field) => enumeration(value, field, ['darwin', 'linux', 'win32', 'unknown']), architecture: text(160),
   vendor: text(160), modelIdentifier: text(160), reportedModel: text(160), name: text(160), kind: text(80), chip: text(160),
   memoryBytes: size, cpuCores: count, logicalCpuCount: count, formFactor: (value, field) => enumeration(value, field, ['laptop', 'desktop']),
   osVersion: text(160), artwork: text(160), artworkMatch: text(80), source: text(2048),
-  gpus: (value, field) => array(value, field, 16, (gpu, child) => fields(gpu, child, { name: text(160), cores: count, source: (value, field) => enumeration(value, field, ['model', 'system']) })),
+  unifiedMemory: flag, gpuMemoryLimitBytes: size, gpuMemoryLimitProvenance: provenanceEnum,
+  gpus: (value, field) => array(value, field, 16, (gpu, child) => fields(gpu, child, {
+    name: text(160), cores: count, source: (value, field) => enumeration(value, field, ['model', 'system']),
+    vramBytes: size, vramFreeBytes: size, vramProvenance: provenanceEnum, computeCap: text(16),
+  })),
 });
 
 const ipfsFileSchema = (value, field) => fields(value, field, { path: text(4096), cid: text(200), size, downloaded: size, done: flag, hash: text(64) });

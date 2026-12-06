@@ -88,14 +88,42 @@ export function identifyDevice(input = {}) {
   const gb10 = ['dgx-spark', 'asus-gx10', 'dell-gb10'].includes(artwork);
   if (!cpuCores && gb10) cpuCores = 20;
   const chip = gb10 && (!reportedChip || /^unknown$/i.test(reportedChip)) ? 'NVIDIA GB10 Grace' : reportedChip;
-  const gpus = (Array.isArray(input.gpus) ? input.gpus : []).slice(0, 16).map(gpu => ({
-    name: clean(gpu?.name), cores: Number.isInteger(gpu?.cores) && gpu.cores > 0 && gpu.cores < 65536 ? gpu.cores : 0,
-    source: gpu?.source === 'model' ? 'model' : 'system',
-  })).filter(gpu => gpu.name && !/^(?:unknown|not supported|n\/a)$/i.test(gpu.name));
+  const PROVENANCES = new Set(['measured', 'declared', 'estimated', 'unknown']);
+  const gpus = (Array.isArray(input.gpus) ? input.gpus : []).slice(0, 16).map(gpu => {
+    const entry = {
+      name: clean(gpu?.name),
+      cores: Number.isInteger(gpu?.cores) && gpu.cores > 0 && gpu.cores < 65536 ? gpu.cores : 0,
+      source: gpu?.source === 'model' ? 'model' : 'system',
+    };
+    const vramBytes = Number(gpu?.vramBytes);
+    if (Number.isSafeInteger(vramBytes) && vramBytes > 0) {
+      entry.vramBytes = vramBytes;
+      entry.vramProvenance = PROVENANCES.has(gpu?.vramProvenance) ? gpu.vramProvenance : 'declared';
+    }
+    const vramFreeBytes = Number(gpu?.vramFreeBytes);
+    if (Number.isSafeInteger(vramFreeBytes) && vramFreeBytes >= 0 && entry.vramBytes && vramFreeBytes <= entry.vramBytes) {
+      entry.vramFreeBytes = vramFreeBytes;
+    }
+    const computeCap = clean(gpu?.computeCap);
+    if (/^\d{1,2}\.\d{1,2}$/.test(computeCap)) entry.computeCap = computeCap;
+    return entry;
+  }).filter(gpu => gpu.name && !/^(?:unknown|not supported|n\/a)$/i.test(gpu.name));
   if (!gpus.length && gb10) gpus.push({ name: 'NVIDIA GB10 Blackwell', cores: 0, source: 'model' });
   const formFactor = platform === 'darwin' ? (/^MacBook/.test(name) ? 'laptop' : 'desktop') : input.formFactor === 'laptop' ? 'laptop' : 'desktop';
-  return { schemaVersion: 2, platform, architecture: clean(input.architecture), vendor: platform === 'darwin' ? 'Apple' : vendor,
+  const result = { schemaVersion: 2, platform, architecture: clean(input.architecture), vendor: platform === 'darwin' ? 'Apple' : vendor,
     modelIdentifier, name, kind, chip, memoryBytes, cpuCores, logicalCpuCount, gpus, formFactor, osVersion: clean(input.osVersion), artwork, artworkMatch: match, source };
+  const unifiedMemory = input.unifiedMemory === true || gb10;
+  if (unifiedMemory) result.unifiedMemory = true;
+  const gpuMemoryLimitBytes = Number(input.gpuMemoryLimitBytes);
+  if (Number.isSafeInteger(gpuMemoryLimitBytes) && gpuMemoryLimitBytes > 0) {
+    result.gpuMemoryLimitBytes = gpuMemoryLimitBytes;
+    result.gpuMemoryLimitProvenance = PROVENANCES.has(input.gpuMemoryLimitProvenance) ? input.gpuMemoryLimitProvenance : 'estimated';
+  } else if (gb10 && memoryBytes > 0) {
+    // DGX Spark / GB10 exposes ~128 GiB coherent LPDDR5x unified memory with ~88% practical GPU working set.
+    result.gpuMemoryLimitBytes = Math.floor((memoryBytes * 0.88) / (1024 * 1024)) * 1024 * 1024;
+    result.gpuMemoryLimitProvenance = 'estimated';
+  }
+  return result;
 }
 
 export function deviceArtwork(hardware, selected) {

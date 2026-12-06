@@ -10,8 +10,9 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { analyzeFileSafety as analyzeSafety } from './format-safety.js';
+import { analyzeFileSafetyInWorker as analyzeSafety } from './format-safety-worker.js';
 import { verifyAgainstUpstream as verifyUpstream } from './upstream-verify.js';
+import { verifyOmsBundle } from './oms-verify.js';
 import { integrityFingerprint } from './aeon-origin-check.js';
 import { CARD_FILE } from '../shared/aeon-origin-status.js';
 
@@ -51,6 +52,14 @@ function validResult(value) {
     if (!Array.isArray(value.upstream.mismatches) || value.upstream.mismatches.length > MAX_LISTED) return false;
     if (value.upstream.mismatches.some(name => typeof name !== 'string' || name.length > MAX_NAME)) return false;
     if (value.upstream.repoId !== undefined && (typeof value.upstream.repoId !== 'string' || value.upstream.repoId.length > 200)) return false;
+    if (value.upstream.upstreamGone !== undefined && typeof value.upstream.upstreamGone !== 'boolean') return false;
+  }
+  if (value.pythonFiles !== undefined) {
+    if (!Array.isArray(value.pythonFiles) || value.pythonFiles.length > MAX_LISTED) return false;
+    if (value.pythonFiles.some(name => typeof name !== 'string' || name.length > MAX_NAME)) return false;
+  }
+  if (value.oms !== undefined && value.oms !== null) {
+    if (typeof value.oms !== 'object' || typeof value.oms.verdict !== 'string' || value.oms.verdict.length > 40) return false;
   }
   return true;
 }
@@ -130,7 +139,19 @@ export class IntegrityRegistry {
         missing: result.upstream.missing,
         mismatches: result.upstream.mismatches,
         ...(result.upstream.repoId ? { repoId: result.upstream.repoId } : {}),
+        ...(result.upstream.upstreamGone ? { upstreamGone: true } : {}),
       } : null,
+      ...(Array.isArray(result.pythonFiles) && result.pythonFiles.length ? { pythonFiles: result.pythonFiles } : {}),
+      ...(result.oms && result.oms.present ? {
+        oms: {
+          present: true,
+          verdict: result.oms.verdict,
+          signer: String(result.oms.signer || '').slice(0, 240),
+          checkedFiles: Number(result.oms.checkedFiles) || 0,
+          rekorLogIndex: result.oms.rekorLogIndex ?? null,
+          detail: String(result.oms.detail || '').slice(0, 300),
+        },
+      } : {}),
     };
   }
 
@@ -174,7 +195,7 @@ export class IntegrityRegistry {
     const cached = this.#cache.get(id);
     if (!force && cached?.status === 'done' && cached.fingerprint === fingerprint && (!upstream || cached.upstream)) return cached;
     try {
-      const risky = [], unknown = [];
+      const risky = [], unknown = [], pythonFiles = [];
       let sawSafe = false;
       for (const file of files) {
         const relative = typeof file?.path === 'string' ? file.path : '';
@@ -185,11 +206,19 @@ export class IntegrityRegistry {
         // that is persisted but discarded on the next boot (which would let
         // the restart re-seed gate miss a confirmed-risky folder).
         const listed = relative.slice(0, MAX_NAME);
+        if (analysis.format === 'python' || /\.py$/i.test(relative)) {
+          if (pythonFiles.length < MAX_LISTED) pythonFiles.push(listed);
+        }
         if (analysis.verdict === 'risky-format') { if (risky.length < MAX_LISTED) risky.push(listed); }
         else if (analysis.verdict === 'safe-format') sawSafe = true;
         else if (unknown.length < MAX_LISTED) unknown.push(listed);
       }
       const verdict = risky.length ? 'risky-format' : (unknown.length || !sawSafe) ? 'unknown' : 'safe-format';
+      let oms = null;
+      try {
+        const omsRes = await verifyOmsBundle(item.path, { signal });
+        if (omsRes?.present) oms = omsRes;
+      } catch { /* OMS check is additive; never breaks core format safety */ }
       let anchor = null;
       if (upstream) {
         const card = item.card ?? await readCard(item.path);
@@ -203,9 +232,18 @@ export class IntegrityRegistry {
           missing: result.missing,
           mismatches: (result.mismatches || []).slice(0, MAX_LISTED).map(name => String(name).slice(0, MAX_NAME)),
           ...(result.repoId ? { repoId: result.repoId } : {}),
+          ...(result.upstreamGone ? { upstreamGone: true } : {}),
         };
       }
-      const result = { status: 'done', scannedAt: Date.now(), fingerprint, format: { verdict, risky, unknown }, upstream: anchor };
+      const result = {
+        status: 'done',
+        scannedAt: Date.now(),
+        fingerprint,
+        format: { verdict, risky, unknown },
+        upstream: anchor,
+        ...(pythonFiles.length ? { pythonFiles } : {}),
+        ...(oms ? { oms } : {}),
+      };
       this.#persist(id, result);
       return result;
     } catch (error) { return this.#fail(id, fingerprint, error); }

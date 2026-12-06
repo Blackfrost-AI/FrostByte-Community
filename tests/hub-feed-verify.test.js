@@ -28,6 +28,14 @@ test('a feed signed by a different key fails verification', () => {
   assert.equal(verifyUpdateFeed({ ...signed, feedPubKey: other.publicKeyHex }), false);
 });
 
+test('pinned expectedPubKeys rejects a self-signed envelope from an attacker keypair', () => {
+  const attacker = generateKeypair();
+  const forged = { ...body, version: 99, signature: signFeedBody({ ...body, version: 99 }, attacker.privateKeyHex), feedPubKey: attacker.publicKeyHex };
+  assert.equal(verifyUpdateFeed(signed, { expectedPubKeys: [key.publicKeyHex] }), true);
+  assert.equal(verifyUpdateFeed(forged, { expectedPubKeys: [key.publicKeyHex] }), false);
+  assert.equal(verifyUpdateFeed(forged, { expectedPubKeys: [] }), false);
+});
+
 test('an unsigned or malformed envelope fails verification', () => {
   assert.equal(verifyUpdateFeed(body), false);
   assert.equal(verifyUpdateFeed(null), false);

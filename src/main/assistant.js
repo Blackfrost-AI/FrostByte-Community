@@ -10,9 +10,12 @@ import { streamChatCompletion } from './assistant-chat.js';
 export function registerAssistant({ handle, devices, modelLibrary }) {
   const remoteStreams = new Map();
   let currentSender = null;
+  const manifestRoot = llamaManifestRoot(process.resourcesPath);
   const managed = new ManagedLlamaRuntime({
     modelLibrary,
-    verify: () => verifyLlamaRuntime({ root: llamaManifestRoot(process.resourcesPath), resourcesPath: process.resourcesPath }),
+    root: manifestRoot,
+    resourcesPath: process.resourcesPath,
+    verify: () => verifyLlamaRuntime({ root: manifestRoot, resourcesPath: process.resourcesPath }),
   });
   const assistant = new AssistantService({
     directory: path.join(app.getPath('userData'), 'assistant'),
@@ -27,8 +30,10 @@ export function registerAssistant({ handle, devices, modelLibrary }) {
         } finally { clearTimeout(timer); }
       }));
       // Managed fallback: saved GGUF models that no running server already offers.
+      // Never let a missing or unreadable managed runtime mark Ollama/LM Studio offline.
       const advertised = new Set(rows.flatMap(row => row.models).map(model => model.name));
-      const managedStatus = managed.status();
+      let managedStatus = { available: false, running: false, model: null };
+      try { managedStatus = managed.status(); } catch { /* fail closed to offline managed runtime */ }
       const managedModels = managedStatus.available
         ? managed.loadableModels().filter(model => !advertised.has(model.name))
             .map(model => runtimeModel('local', MANAGED_PROVIDER, model.name, managedStatus.running && managedStatus.model === model.name ? 'ready' : 'available'))

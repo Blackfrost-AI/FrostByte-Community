@@ -360,6 +360,9 @@ export function userDashboardHtml({
   const hubAccount = state?.hubAccount || {};
   const hubEntitlement = state?.hubEntitlement || {};
   const hubConfig = state?.hubConfig || {};
+  const pres = state?.preservation || null;
+  const impact = pres?.impact || null;
+  const autopilotSummary = pres?.plan?.summary || '';
 
   const greetingName = hubAccount?.signedIn && hubAccount.displayName
     ? `, ${hubAccount.displayName}`
@@ -431,6 +434,19 @@ export function userDashboardHtml({
           <small>Paste a magnet URI, infohash, or .torrent file with selective file preview.</small>
         </button>
       </section>
+
+      ${impact ? `
+      <section class="home-preservation-bar" aria-label="Open AI Preservation Impact">
+        <div class="home-preservation-copy">
+          <span class="device-eyebrow">OPEN AI PRESERVATION · ${esc(impact.rank || 'Seedling').toUpperCase()}</span>
+          <strong>${esc(impact.shareableLine)}</strong>
+          <small>${esc(autopilotSummary || 'Non-transferable local impact — zero tokens, 100% verifiable served bytes.')}</small>
+        </div>
+        <div class="home-preservation-actions">
+          <button type="button" class="btn sm" data-dash-action="copy-impact">Copy impact</button>
+          <button type="button" class="btn sm" data-dash-action="open-preservation">Autopilot…</button>
+        </div>
+      </section>` : ''}
 
       <section class="home-runtime-section" aria-labelledby="home-runtime-title">
         <div class="home-section-head">

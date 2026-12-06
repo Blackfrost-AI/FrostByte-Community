@@ -26,6 +26,20 @@ export function integritySummary(raw) {
   } else if (raw.upstream?.verdict === 'differs') {
     tone = 'warn';
     parts.push(`differs from Hugging Face (${raw.upstream.mismatches?.length || 0} mismatch${raw.upstream.mismatches?.length === 1 ? '' : 'es'})`);
+  } else if (raw.upstream?.upstreamGone) {
+    parts.push('upstream repo removed (404) — local copy rescued');
+  }
+  if (raw.oms?.present) {
+    if (raw.oms.verdict === 'verified-key' || raw.oms.verdict === 'verified-bundle') {
+      parts.push(`OMS signed (${raw.oms.signer || 'verified'})`);
+      if (raw.format === 'safe-format' && tone !== 'warn') { tone = 'ok'; label = 'Integrity: OMS signed'; }
+    } else {
+      tone = 'warn';
+      parts.push(`OMS signature ${raw.oms.verdict || 'failed'}`);
+    }
+  }
+  if (Array.isArray(raw.pythonFiles) && raw.pythonFiles.length) {
+    parts.push(`includes ${raw.pythonFiles.length} .py file${raw.pythonFiles.length === 1 ? '' : 's'} (trust_remote_code)`);
   }
   return { tone, label, detail: parts.join(' · ') };
 }

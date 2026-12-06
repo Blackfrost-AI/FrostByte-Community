@@ -87,7 +87,7 @@ statements are preserved without silently replacing either one.
 | cpus@1.0.3 | MIT | [Files](licenses/npm/cpus@1.0.3) |
 | create-torrent@6.1.3 | MIT | [Files](licenses/npm/create-torrent@6.1.3) |
 | cross-fetch-ponyfill@1.0.3 | MIT | [Files](licenses/npm/cross-fetch-ponyfill@1.0.3) |
-| cross-spawn@7.0.6 | MIT | [Files](licenses/npm/cross-spawn@7.0.6) |
+| cross-spawn@7.1.2 | MIT | [Files](licenses/npm/cross-spawn@7.1.2) |
 | data-uri-to-buffer@4.0.1 | MIT | [Files](licenses/npm/data-uri-to-buffer@4.0.1) |
 | debug@4.4.3 | MIT | [Files](licenses/npm/debug@4.4.3) |
 | decompress-response@6.0.0 | MIT | [Files](licenses/npm/decompress-response@6.0.0) |
@@ -230,7 +230,7 @@ statements are preserved without silently replacing either one.
 | which@2.0.2 | ISC | [Files](licenses/npm/which@2.0.2) |
 | which-runtime@1.4.0 | Apache-2.0 | [Files](licenses/npm/which-runtime@1.4.0) |
 | wrappy@1.0.2 | ISC | [Files](licenses/npm/wrappy@1.0.2) |
-| ws@8.21.3 | MIT | [Files](licenses/npm/ws@8.21.3) |
+| ws@8.23.1 | MIT | [Files](licenses/npm/ws@8.23.1) |
 | xml2js@0.6.2 | MIT | [Files](licenses/npm/xml2js@0.6.2) |
 | xmlbuilder@11.0.1 | MIT | [Files](licenses/npm/xmlbuilder@11.0.1) |
 | zustand@5.0.15 | MIT | [Files](licenses/npm/zustand@5.0.15) |

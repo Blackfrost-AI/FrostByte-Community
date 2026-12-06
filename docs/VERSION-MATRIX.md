@@ -1,6 +1,6 @@
-# FrostByte V3.0 version matrix
+# FrostByte V3.3 version matrix
 
-This is the release-facing version map for the public V3.0 source tree. It
+This is the release-facing version map for the public V3.3 source tree. It
 records the active product version, its derived identities, and the immutable
 records of earlier releases.
 
@@ -8,12 +8,12 @@ records of earlier releases.
 
 | Surface | Expected value | Derivation |
 |---|---|---|
-| `package.json` | `3.0.0` | **Single source of truth** |
-| `package-lock.json` root fields | `3.0.0` | npm lockfile metadata |
-| `docs/RELEASE-NOTES.md` leading entry | `# FrostByte 3.0.0 ...` | Release history |
-| Electron `app.getVersion()` / `Info.plist` | `3.0.0` | Derived from `package.json` at build time |
-| Welcome, About, diagnostics, CLI `--version` | `3.0.0` | Runtime package-derived |
-| Website `PRODUCT_VERSION` | `3.0.0` | Separate site repository; checked when a site checkout is present |
+| `package.json` | `3.3.3` | **Single source of truth** |
+| `package-lock.json` root fields | `3.3.3` | npm lockfile metadata |
+| `docs/RELEASE-NOTES.md` leading entry | `# FrostByte 3.3.3 ...` | Release history |
+| Electron `app.getVersion()` / `Info.plist` | `3.3.3` | Derived from `package.json` at build time |
+| Welcome, About, diagnostics, CLI `--version` | `3.3.3` | Runtime package-derived |
+| Website `PRODUCT_VERSION` | `3.3.3` | Separate site repository; checked when a site checkout is present |
 
 Historical release-note sections, published artifact manifests, dependency
 versions, protocol versions, and the versioned legal acceptance record are not

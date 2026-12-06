@@ -1,7 +1,8 @@
 // Pure helpers for the Hugging Face model page: group download options into weight-format families, label quants,
-// give conservative memory-fit hints, and work out whether this model is already downloading or saved.
-// No DOM, no IPC — unit-tested in tests/hf-variants.test.js.
+// compute geometry-aware memory fit and multi-device routing, and track whether this model is already downloading or saved.
+// No DOM, no IPC — unit-tested in tests/hf-variants.test.js and tests/model-fit.test.js.
 import { detectHfFormats } from '../shared/hf-formats.js';
+import { evaluateModelFit, rankDevicesForModel } from '../shared/model-fit.js';
 
 const FAMILIES = {
   exl3: { label: 'EXL3', primary: true, order: 0, blurb: 'ExLlamaV3 quant · primary FrostByte serving format' },
@@ -69,23 +70,47 @@ export function fitHint(bytes, memoryBytes) {
   return { level: 'too-large', text: 'Larger than device memory' };
 }
 
-export function groupVariants(options, repo = {}, { memoryBytes } = {}) {
+export function groupVariants(options, repo = {}, {
+  memoryBytes,
+  device = null,
+  geometry = null,
+  contextLength = 8192,
+  concurrency = 1,
+  kvCacheQuant = 'fp16',
+  devices = null,
+} = {}) {
   const groups = new Map();
   for (const option of options || []) {
     const family = variantFamily(option, repo);
     if (!groups.has(family.id)) groups.set(family.id, { ...family, items: [] });
+    const bytes = option.unknown ? 0 : option.bytes;
+    let fit = null;
+    if (bytes > 0) {
+      fit = device
+        ? evaluateModelFit({ weightBytes: bytes, device, geometry, contextLength, concurrency, kvCacheQuant, format: family.id })
+        : fitHint(bytes, memoryBytes);
+    }
+    const routing = bytes > 0 && Array.isArray(devices) && devices.length > 1
+      ? rankDevicesForModel({ weightBytes: bytes, devices, geometry, contextLength, concurrency, kvCacheQuant, format: family.id })
+      : null;
     groups.get(family.id).items.push({
-      option, quant: quantLabel(option, repo), fit: fitHint(option.unknown ? 0 : option.bytes, memoryBytes), recommended: false,
+      option, quant: quantLabel(option, repo), fit, routing, recommended: false,
     });
   }
   const ordered = [...groups.values()].sort((a, b) => a.order - b.order);
+  const hasCapacity = Boolean(device) || Number(memoryBytes) > 0;
   for (const group of ordered) {
     if (group.id === 'companion' || group.id === 'incomplete') continue;
     const sized = group.items.filter(item => !item.option.unknown && item.option.bytes > 0);
     let pick;
-    if (Number(memoryBytes) > 0) {
+    if (hasCapacity) {
       const fitting = sized.filter(item => item.fit?.level === 'fits');
       pick = fitting.sort((a, b) => b.option.bytes - a.option.bytes)[0];
+      if (!pick && device) {
+        // When nothing is comfortably 'fits' on a discrete/unified GPU, prefer tight GPU fit before offload.
+        const tight = sized.filter(item => item.fit?.level === 'tight');
+        pick = tight.sort((a, b) => b.option.bytes - a.option.bytes)[0];
+      }
     } else {
       pick = [...sized].sort((a, b) => a.option.bytes - b.option.bytes)[0];
     }

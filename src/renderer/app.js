@@ -8,6 +8,7 @@
 
 import { buildHfOptions, selectionSize, groupRepoFilesForBrowser } from './hf-options.js';
 import { groupVariants, modelLifecycle } from './hf-variants.js';
+import { CONTEXT_PRESETS, deviceMemoryPools, formatGiB } from '../shared/model-fit.js';
 import { serveOptions, SERVE_REGISTRY_SOURCES } from '../shared/serve-recipes.js';
 import { parseHfReference } from '../shared/hf-reference.js';
 import { detectHfFormats, HF_FORMAT_CHIPS } from '../shared/hf-formats.js';
@@ -25,6 +26,7 @@ import { themeCredit } from '../shared/theme-credits.js';
 import { initAssistant } from './assistant.js';
 import { originSummary } from '../shared/aeon-origin-status.js';
 import { integritySummary } from '../shared/aeon-integrity-status.js';
+import { buildSafetyPassport } from '../shared/safety-passport.js';
 import { createIpfsUi, ipfsRows, ipfsInventory, isIpfsInput } from './ipfs-ui.js';
 import { createFrostnet } from './frostnet.js';
 import { createFrostnetHome } from './frostnet-home.js';
@@ -99,7 +101,7 @@ const LICENSE_NOTE = (lic) => {
 
 // Product identity fallback for the short window before the first IPC state
 // snapshot arrives. app.getVersion() is authoritative once state is available.
-const PACKAGE_VERSION = '3.0.0';
+const PACKAGE_VERSION = '3.3.3';
 let state = {
   version: PACKAGE_VERSION,
   torrents: [], catalog: [], library: [], inventory: [], settings: {},
@@ -172,6 +174,7 @@ const store = {
   bindCatalogView();
   bindHfView();
   bindSparkView();
+  bindPersonalMesh();
   bindSettingsView();
   bindNetworkDevices({ api: api.networkDevices, toast,
     goNetwork: () => { goTab('settings'); $('#settings-nav [data-sec="network"]').click(); },
@@ -374,6 +377,7 @@ function renderAll() {
   renderTorrents();
   renderCatalog();
   renderSettings();
+  frostnetHome?.renderPreservationAndWire?.();
   refreshLive();
 }
 
@@ -1227,6 +1231,29 @@ function inventoryMarkup(entry) {
   const origin = originSummary(entry.source === 'ipfs' ? entry.origin : entry.device === 'local' ? state.aeonOrigins?.[entry.id] : null);
   // File-integrity result (format safety + optional HF anchor), keyed like origins.
   const integrity = integritySummary(entry.device === 'local' ? state.aeonIntegrity?.[entry.id] : null);
+  const bench = entry.device === 'local' ? state.benchmarks?.[entry.id] : null;
+  const benchHtml = bench
+    ? `<p class="inventory-bench" title="Measured locally via llama-bench (${esc(bench.backend || 'llama.cpp')}) on ${esc(bench.deviceName || localDeviceLabel())}">⚡ ${bench.genTokPerSec != null ? `${esc(bench.genTokPerSec)} tok/s gen` : ''}${bench.promptTokPerSec != null ? ` · ${esc(bench.promptTokPerSec)} tok/s prompt` : ''} (measured · ${esc(bench.backend || 'llama.cpp')})</p>`
+    : '';
+  const runnerExport = entry.device === 'local' ? state.runnerExports?.[entry.id] : null;
+  const runnerHtml = runnerExport
+    ? `<p class="inventory-origin ok"><strong>Linked to LM Studio</strong> · ${esc(runnerExport.fileCount)} file${runnerExport.fileCount === 1 ? '' : 's'} (${esc((runnerExport.methods || []).join('/'))}, ${fmtBytes(runnerExport.savedBytes || 0)} saved)</p>`
+    : '';
+  const rawInteg = entry.device === 'local' ? state.aeonIntegrity?.[entry.id] : null;
+  const attestation = entry.device === 'local' ? state.attestations?.[entry.id] : null;
+  const health = entry.device === 'local' ? state.preservation?.healthById?.[entry.id] : null;
+  const healthBadgeHtml = health && health.tier !== 'unseeded'
+    ? `<span class="chip health-${esc(health.tone)}" title="${esc(health.detail)}">${esc(health.label)}</span>`
+    : '';
+  const passport = entry.device === 'local' && (rawInteg || attestation)
+    ? buildSafetyPassport({ integrity: rawInteg, oms: rawInteg?.oms, origin, attestation, pythonFiles: rawInteg?.pythonFiles || [] })
+    : null;
+  const passportBadgeHtml = passport && (passport.omsVerified || passport.hasPythonCode || passport.grade === 'blocked')
+    ? `<span class="chip passport-${esc(passport.tone)}" title="Click Options → Model Safety Passport for full details">${esc(passport.badge)}</span>`
+    : '';
+  const attestationHtml = attestation
+    ? `<p class="inventory-origin ${attestation.smokeEvalPass === false || attestation.templateOk === false ? 'warn' : 'ok'}" title="SHA-256 ${esc(attestation.sha256 || '')}"><strong>${attestation.signed ? '✓ Signed Quant Attestation' : '✓ Quant Verified'}</strong> · ${esc(attestation.summary || '')}</p>`
+    : '';
   const magnet = entry.source === 'ipfs' && entry.shareCid ? 'ipfs://' + entry.shareCid : sharing.live.find(t => t.magnetURI)?.magnetURI || entry.magnet;
   const sharingControl = entry.pending ? `<div class="item-sharing">${entry.paused ? 'Transfer paused' : 'Transfer active'}</div>` : `<div class="item-sharing"><span>Sharing</span><button class="share-switch" role="switch" aria-label="Sharing ${esc(entry.name)}" aria-checked="${sharing.on}" data-inventory-action="sharing" ${disabled ? 'disabled' : ''}><span class="share-track"><span></span></span><span>${busy ? 'Working…' : offline ? 'Offline' : sharing.on ? 'On' : 'Off'}</span></button></div>`;
   // Second network: it can be added only while the collection is shared, and turned off at any time.
@@ -1242,7 +1269,7 @@ function inventoryMarkup(entry) {
   // and .cell-share/.cell-acts are display:contents there, so children flow exactly as
   // before. Sheet mode turns .sheet-row into the one-line grid and reveals
   // .sheet-detail as a full-width expanded block under the row.
-  return `<article class="inventory-item" data-inventory-id="${esc(entry.id)}" data-inventory-device="${entry.device}" data-inventory-connection="${esc(entry.deviceId || '')}"><div class="sheet-row"><div class="inventory-main"><div class="inventory-title sheet-cell cell-name"><button class="row-expand" data-inventory-action="expand" aria-expanded="false" aria-label="Show details for ${esc(entry.name || entry.repoId || entry.path)}">▸</button><h4>${esc(entry.name || entry.repoId || entry.path)}</h4><span class="chip card-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}">${esc(label)}</span></div><span class="sheet-cell cell-dev inv-dev"><span class="chip" title="${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}</span></span><span class="sheet-cell cell-size inv-size">${fmtBytes(entry.size)}</span><span class="sheet-cell cell-status"><span class="chip inv-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}" title="${esc(label)}">${esc(statusWord)}</span></span><div class="sheet-detail"><p class="inventory-meta">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())} · ${entry.source === 'hf' ? 'HuggingFace' : entry.source === 'ipfs' ? 'IPFS' : contentType(entry)} · ${count} ${entry.pending ? 'selected' : entry.source === 'scan' ? 'discovered' : 'downloaded'} file${count === 1 ? '' : 's'} · ${fmtBytes(entry.size)}</p><p class="inventory-path" title="${esc(entry.path)}">${esc(entry.path)}</p>${origin ? `<p class="inventory-origin ${origin.tone}" title="${esc(origin.key)}"><strong>${esc(origin.label)}</strong> · ${esc(origin.detail)}</p>` : ''}${integrity ? `<p class="inventory-origin ${integrity.tone}"><strong>${esc(integrity.label)}</strong> · ${esc(integrity.detail)}</p>` : ''}${entry.error && !offline ? `<p class="inventory-error">${esc(entry.error)}</p>` : ''}<div class="item-share-stats" ${sharing.on ? '' : 'hidden'}><span data-share-up></span><span data-share-peers></span><span data-share-total></span><button class="hf-link" data-inventory-action="magnet" ${magnet ? '' : 'disabled'}>${entry.source === 'ipfs' ? 'Copy IPFS link' : 'Copy magnet link'}</button></div>${remote && sharing.online && !sharing.capable ? '<p class="hint item-control-hint">Run device setup and choose Update companion to enable sharing controls.</p>' : ''}${error ? `<p class="inventory-error" role="alert">${esc(error)}</p>` : ''}</div></div><div class="inventory-actions"><div class="sheet-cell cell-share">${sharingControl}${secondControl}</div><div class="sheet-cell cell-acts"><div class="item-buttons">${repairBtn}<button class="btn sm" data-inventory-action="browse" aria-label="${browseLabel}" ${browseUnavailable ? 'disabled' : ''}><span class="lab">${browseLabel}</span><span class="ico" aria-hidden="true">📂</span></button><details class="item-options"><summary class="btn sm" aria-label="Options for ${esc(entry.name)}"><span class="lab">Options ▾</span><span class="ico" aria-hidden="true">⋯</span></summary><div class="item-options-menu"><button data-inventory-action="copy">Copy path</button>${!remote && !entry.pending && entry.available !== false ? `<button data-inventory-action="integrity">${integrity ? 'Re-scan integrity' : 'Scan integrity'}</button>` : ''}<button data-inventory-action="kind" ${busy || offline || !sharing.capable || entry.pending ? 'disabled' : ''}>Move to ${kind === 'model' ? 'Torrents' : 'My Models'}</button>${removal}</div></details></div></div></div></div></article>`;
+  return `<article class="inventory-item" data-inventory-id="${esc(entry.id)}" data-inventory-device="${entry.device}" data-inventory-connection="${esc(entry.deviceId || '')}"><div class="sheet-row"><div class="inventory-main"><div class="inventory-title sheet-cell cell-name"><button class="row-expand" data-inventory-action="expand" aria-expanded="false" aria-label="Show details for ${esc(entry.name || entry.repoId || entry.path)}">▸</button><h4>${esc(entry.name || entry.repoId || entry.path)}</h4><span class="chip card-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}">${esc(label)}</span>${healthBadgeHtml}${passportBadgeHtml}</div><span class="sheet-cell cell-dev inv-dev"><span class="chip" title="${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())}</span></span><span class="sheet-cell cell-size inv-size">${fmtBytes(entry.size)}</span><span class="sheet-cell cell-status"><span class="chip inv-status ${offline || missing || completeness || entry.available === false ? 'inventory-warning' : ''}" title="${esc(label)}">${esc(statusWord)}</span></span><div class="sheet-detail"><p class="inventory-meta">${esc(remote ? remoteName(entry.deviceId) : localDeviceLabel())} · ${entry.source === 'hf' ? 'HuggingFace' : entry.source === 'ipfs' ? 'IPFS' : contentType(entry)} · ${count} ${entry.pending ? 'selected' : entry.source === 'scan' ? 'discovered' : 'downloaded'} file${count === 1 ? '' : 's'} · ${fmtBytes(entry.size)}</p><p class="inventory-path" title="${esc(entry.path)}">${esc(entry.path)}</p>${benchHtml}${attestationHtml}${runnerHtml}${origin ? `<p class="inventory-origin ${origin.tone}" title="${esc(origin.key)}"><strong>${esc(origin.label)}</strong> · ${esc(origin.detail)}</p>` : ''}${integrity ? `<p class="inventory-origin ${integrity.tone}"><strong>${esc(integrity.label)}</strong> · ${esc(integrity.detail)}</p>` : ''}${entry.error && !offline ? `<p class="inventory-error">${esc(entry.error)}</p>` : ''}<div class="item-share-stats" ${sharing.on ? '' : 'hidden'}><span data-share-up></span><span data-share-peers></span><span data-share-total></span><button class="hf-link" data-inventory-action="magnet" ${magnet ? '' : 'disabled'}>${entry.source === 'ipfs' ? 'Copy IPFS link' : 'Copy magnet link'}</button></div>${remote && sharing.online && !sharing.capable ? '<p class="hint item-control-hint">Run device setup and choose Update companion to enable sharing controls.</p>' : ''}${error ? `<p class="inventory-error" role="alert">${esc(error)}</p>` : ''}</div></div><div class="inventory-actions"><div class="sheet-cell cell-share">${sharingControl}${secondControl}</div><div class="sheet-cell cell-acts"><div class="item-buttons">${repairBtn}<button class="btn sm" data-inventory-action="browse" aria-label="${browseLabel}" ${browseUnavailable ? 'disabled' : ''}><span class="lab">${browseLabel}</span><span class="ico" aria-hidden="true">📂</span></button><details class="item-options"><summary class="btn sm" aria-label="Options for ${esc(entry.name)}"><span class="lab">Options ▾</span><span class="ico" aria-hidden="true">⋯</span></summary><div class="item-options-menu"><button data-inventory-action="copy">Copy path</button>${!remote && !entry.pending && entry.available !== false && kind === 'model' ? '<button data-inventory-action="passport">Model Safety Passport…</button>' : ''}${!remote && !entry.pending && entry.available !== false && kind === 'model' ? '<button data-inventory-action="verify-quant">Verify &amp; Benchmark quant (60s)</button>' : ''}${!remote && !entry.pending && entry.available !== false && kind === 'model' ? '<button data-inventory-action="seedbox">Prepare Lab Seedbox Kit…</button>' : ''}${!remote && !entry.pending && entry.available !== false && kind === 'model' ? '<button data-inventory-action="bridge">Use in Ollama / LM Studio…</button>' : ''}${!remote && !entry.pending && entry.available !== false && kind === 'model' && state.benchAvailable ? `<button data-inventory-action="benchmark">${bench ? 'Re-run speed benchmark' : 'Benchmark speed (llama-bench)'}</button>` : ''}${!remote && !entry.pending && entry.available !== false ? `<button data-inventory-action="integrity">${integrity ? 'Re-scan integrity' : 'Scan integrity'}</button>` : ''}<button data-inventory-action="kind" ${busy || offline || !sharing.capable || entry.pending ? 'disabled' : ''}>Move to ${kind === 'model' ? 'Torrents' : 'My Models'}</button>${removal}</div></details></div></div></div></div></article>`;
 }
 function renderInventoryInto(container, entries, empty = '') {
   if (!entries.length) {
@@ -1304,6 +1331,107 @@ async function handleInventoryAction(event) {
     return;
   }
   if (action === 'publish') { publishingUi.prepare(entry); return; }
+  if (action === 'benchmark') {
+    const key = inventoryKey(entry); if (inventoryBusy.has(key)) return; inventoryBusy.add(key);
+    button.disabled = true;
+    toast(`Benchmarking ${entry.name} with llama-bench…`);
+    try {
+      const result = await api.modelBenchmark({ id: entry.id });
+      if (!result.ok) toast(result.error, 'error');
+      else {
+        const b = result.data;
+        toast(`Measured ${entry.name}: ${b.genTokPerSec ?? '—'} tok/s gen · ${b.promptTokPerSec ?? '—'} tok/s prompt (${b.backend})`, 'ok');
+      }
+      await refresh();
+    } catch (error) { toast(error.message, 'error'); }
+    finally { inventoryBusy.delete(key); renderLibrary(); renderTorrents(); }
+    return;
+  }
+  if (action === 'bridge') {
+    const runners = (await api.runnerDetect())?.data || {};
+    const existingExport = state.runnerExports?.[entry.id];
+    openModal({
+      title: `Use ${entry.name} in local runners`,
+      sub: 'Zero-copy bridges expose your FrostByte weights to Ollama and LM Studio without wasting extra disk space.',
+      body: `
+        <div class="field">
+          <label for="bridge-ollama-tag">Ollama model tag (GGUF)</label>
+          <input id="bridge-ollama-tag" value="${esc((entry.name || 'model').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 48))}" />
+          <p class="hf-help">${runners.ollama?.installed ? `Ollama detected (${runners.ollama.running ? 'running' : 'installed'}).` : 'Ollama binary not found — FrostByte can still generate a copy-ready Modelfile command.'}</p>
+        </div>
+        <div class="dl-source-tools">
+          <button class="btn primary sm" id="bridge-do-ollama">${runners.ollama?.installed ? 'Import into Ollama' : 'Copy Ollama Modelfile command'}</button>
+          <button class="btn sm" id="bridge-do-lmstudio">${existingExport ? 'Re-link to LM Studio' : 'Zero-copy link to LM Studio'}</button>
+          ${existingExport ? '<button class="btn sm danger" id="bridge-unlink-lmstudio">Unlink LM Studio copy</button>' : ''}
+        </div>
+        <p id="bridge-status" class="hf-help" aria-live="polite">${existingExport ? `Linked at ${esc(existingExport.targetDir)} (${fmtBytes(existingExport.savedBytes || 0)} disk saved).` : `LM Studio folder: ${esc(runners.lmstudio?.path || '~/.lmstudio/models')}`}</p>`,
+      actions: [{ label: 'Close', kind: 'btn' }],
+      onMount: () => {
+        $('#bridge-do-ollama')?.addEventListener('click', async () => {
+          const btn = $('#bridge-do-ollama');
+          btn.disabled = true;
+          $('#bridge-status').textContent = 'Preparing Ollama bridge…';
+          try {
+            const tag = $('#bridge-ollama-tag')?.value.trim() || entry.name;
+            const res = await api.runnerExportOllama({ id: entry.id, modelTag: tag, execute: Boolean(runners.ollama?.installed) });
+            if (!res.ok) { $('#bridge-status').textContent = res.error; toast(res.error, 'error'); return; }
+            if (res.data?.cancelled) { $('#bridge-status').textContent = 'Cancelled.'; return; }
+            if (res.data?.imported) {
+              $('#bridge-status').textContent = `Registered in Ollama as "${res.data.tag}". Run: ${res.data.command}`;
+              toast(`Imported ${res.data.tag} into Ollama.`);
+            } else if (res.data?.command) {
+              await api.copyText(res.data.command);
+              $('#bridge-status').textContent = `Copied Modelfile command: ${res.data.command}`;
+              toast('Ollama Modelfile command copied.');
+            }
+          } finally { btn.disabled = false; }
+        });
+        $('#bridge-do-lmstudio')?.addEventListener('click', async () => {
+          const btn = $('#bridge-do-lmstudio');
+          btn.disabled = true;
+          $('#bridge-status').textContent = 'Creating zero-copy links for LM Studio…';
+          try {
+            const res = await api.runnerExportLmStudio({ id: entry.id });
+            if (!res.ok) { $('#bridge-status').textContent = res.error; toast(res.error, 'error'); return; }
+            if (res.data?.cancelled) { $('#bridge-status').textContent = 'Cancelled.'; return; }
+            $('#bridge-status').textContent = `Linked ${res.data.fileCount} file(s) to ${res.data.targetDir} via ${(res.data.methods || []).join('/')} — ${fmtBytes(res.data.savedBytes || 0)} disk space saved.`;
+            toast(`Linked ${entry.name} to LM Studio (0 extra bytes).`);
+            await refresh();
+          } finally { btn.disabled = false; }
+        });
+        $('#bridge-unlink-lmstudio')?.addEventListener('click', async () => {
+          const res = await api.runnerUnlink({ id: entry.id });
+          if (res.ok) {
+            toast(`Removed ${res.data?.removed || 0} LM Studio link(s). Original FrostByte files kept.`);
+            closeModal();
+            await refresh();
+          } else toast(res.error, 'error');
+        });
+      },
+    });
+    return;
+  }
+  if (action === 'passport') {
+    await openSafetyPassportModal(entry);
+    return;
+  }
+  if (action === 'seedbox') {
+    await openSeedboxKitModal(entry);
+    return;
+  }
+  if (action === 'verify-quant') {
+    const key = inventoryKey(entry); if (inventoryBusy.has(key)) return; inventoryBusy.add(key);
+    button.disabled = true;
+    toast(`Verifying chat template, SHA-256, and running smoke benchmark on ${entry.name}…`);
+    try {
+      const result = await api.modelVerifyQuant({ id: entry.id, runLiveSmoke: true });
+      if (!result.ok) toast(result.error, 'error');
+      else toast(result.data?.summary || 'Quant verification complete.', result.data?.smokeEvalPass === false ? 'warn' : 'ok');
+      await refresh();
+    } catch (error) { toast(error.message, 'error'); }
+    finally { inventoryBusy.delete(key); renderLibrary(); renderTorrents(); renderSpark(); }
+    return;
+  }
   if (action === 'integrity') {
     const key = inventoryKey(entry); if (inventoryBusy.has(key)) return; inventoryBusy.add(key);
     button.disabled = true;
@@ -1949,6 +2077,41 @@ function renderSettings() {
   chk('#set-ms-listen', st.modelShareListen);
   chk('#set-ms-announce', st.modelShareAnnounce);
 
+  // Preservation Autopilot
+  const pres = state.preservation?.policy || {};
+  chk('#pres-enabled', pres.enabled);
+  num('#pres-budget-gb', pres.budgetGB ?? 50);
+  num('#pres-max-up', pres.maxUploadKBs ?? 0);
+  chk('#pres-schedule-only', pres.scheduleOnly !== false);
+  chk('#pres-pause-abundant', Boolean(pres.autoPauseAbundant));
+  const focusSet = new Set(Array.isArray(pres.focusTags) ? pres.focusTags : ['endangered', 'rescued']);
+  document.querySelectorAll('#pres-focus-tags input[type="checkbox"]').forEach(cb => { cb.checked = focusSet.has(cb.value); });
+  const presSummary = $('#pres-summary');
+  if (presSummary) presSummary.textContent = state.preservation?.plan?.summary || 'Preservation Autopilot is off.';
+
+  // Supply-Chain Governance & Team Policy
+  const gov = state.governance || {};
+  const gp = gov.policy || {};
+  chk('#gov-enabled', gp.enabled);
+  const govOrg = $('#gov-org-name'); if (govOrg && document.activeElement !== govOrg) govOrg.value = gp.orgName || '';
+  chk('#gov-private-swarm', gp.privateSwarmOnly);
+  chk('#gov-require-oms', gp.requireOmsSignature);
+  chk('#gov-block-pickle', gp.blockPickleFormats !== false);
+  chk('#gov-block-py', gp.blockPythonCode);
+  chk('#gov-require-att', gp.requireAttestation);
+  const govLic = $('#gov-licenses'); if (govLic && document.activeElement !== govLic) govLic.value = Array.isArray(gp.allowedLicenses) ? gp.allowedLicenses.join(', ') : '';
+  const govSum = $('#gov-policy-summary');
+  if (govSum) govSum.textContent = gp.enabled ? `Enforcing ${gp.orgName || 'organization'} policy (${gp.privateSwarmOnly ? 'Private LAN/Mesh swarm' : 'Standard swarm'}${gp.allowedLicenses?.length ? ` · Licenses: ${gp.allowedLicenses.join(', ')}` : ''}).` : 'Governance policy enforcement is off.';
+  const govAudit = $('#gov-audit-status');
+  if (govAudit && gov.audit) govAudit.textContent = `${gov.audit.valid ? '✓' : '⚠'} ${gov.audit.detail} · Head: ${(gov.audit.headHash || '').slice(0, 12)}…`;
+  const govRecent = $('#gov-audit-recent');
+  if (govRecent && gov.audit) {
+    const rows = Array.isArray(gov.audit.recent) ? gov.audit.recent : [];
+    govRecent.innerHTML = rows.length
+      ? rows.slice(0, 6).map(r => `<div class="fn-wire-row"><span class="hf-tag">${esc(r.event)}</span><strong>${esc(r.subject || '—')}</strong><span class="hf-help">${esc(r.verdict)} · ${esc(String(r.at || '').slice(0, 19))}</span></div>`).join('')
+      : '<p class="hf-help">No governance audit events recorded yet.</p>';
+  }
+
   // folders
   const dir = $('#set-dir'); if (dir) dir.value = st.downloadDir ?? '';
   chk('#set-move', st.moveCompleted);
@@ -2163,6 +2326,50 @@ function bindSettingsView() {
     if (await saveSettings({ openAtLogin: e.target.checked })) {
       toast(e.target.checked ? 'Will start with the computer.' : 'Will not start with the computer.');
     }
+  });
+
+  // Preservation Autopilot bindings
+  const savePreservation = async patch => {
+    const res = await api.preservationConfigure(patch);
+    if (!res.ok) return toast(res.error || 'Could not update Preservation Autopilot.', 'error');
+    if (res.data?.state) applyState(res.data.state);
+  };
+  $('#pres-enabled')?.addEventListener('change', e => savePreservation({ enabled: e.target.checked }));
+  $('#pres-schedule-only')?.addEventListener('change', e => savePreservation({ scheduleOnly: e.target.checked }));
+  $('#pres-pause-abundant')?.addEventListener('change', e => savePreservation({ autoPauseAbundant: e.target.checked }));
+  $('#pres-budget-gb')?.addEventListener('change', e => savePreservation({ budgetGB: Number(e.target.value) || 50 }));
+  $('#pres-max-up')?.addEventListener('change', e => savePreservation({ maxUploadKBs: Math.max(0, Number(e.target.value) || 0) }));
+  $('#pres-focus-tags')?.addEventListener('change', () => {
+    const tags = [...document.querySelectorAll('#pres-focus-tags input[type="checkbox"]:checked')].map(el => el.value);
+    savePreservation({ focusTags: tags });
+  });
+
+  // Governance policy & audit log bindings
+  const saveGov = async patch => {
+    const res = await api.governanceSetPolicy(patch);
+    if (!res.ok) return toast(res.error || 'Could not update governance policy.', 'error');
+    if (res.data?.state) applyState(res.data.state);
+  };
+  $('#gov-enabled')?.addEventListener('change', e => saveGov({ enabled: e.target.checked }));
+  $('#gov-org-name')?.addEventListener('change', e => saveGov({ orgName: e.target.value.trim() }));
+  $('#gov-private-swarm')?.addEventListener('change', e => saveGov({ privateSwarmOnly: e.target.checked }));
+  $('#gov-require-oms')?.addEventListener('change', e => saveGov({ requireOmsSignature: e.target.checked }));
+  $('#gov-block-pickle')?.addEventListener('change', e => saveGov({ blockPickleFormats: e.target.checked }));
+  $('#gov-block-py')?.addEventListener('change', e => saveGov({ blockPythonCode: e.target.checked }));
+  $('#gov-require-att')?.addEventListener('change', e => saveGov({ requireAttestation: e.target.checked }));
+  $('#gov-licenses')?.addEventListener('change', e => saveGov({ allowedLicenses: e.target.value }));
+  $('#gov-audit-verify')?.addEventListener('click', async () => {
+    const res = await api.governanceVerifyAudit();
+    if (!res.ok) return toast(res.error, 'error');
+    toast(res.data?.detail || 'Verified.', res.data?.valid ? 'ok' : 'error');
+  });
+  $('#gov-audit-copy-jsonl')?.addEventListener('click', async () => {
+    const res = await api.governanceExportAudit({ format: 'jsonl' });
+    if (res.ok && await api.copyText(res.data?.content || '')) toast('Compliance audit JSONL copied.');
+  });
+  $('#gov-audit-copy-csv')?.addEventListener('click', async () => {
+    const res = await api.governanceExportAudit({ format: 'csv' });
+    if (res.ok && await api.copyText(res.data?.content || '')) toast('Compliance audit CSV copied.');
   });
   $('#btn-openappdir').addEventListener('click', () => api.reveal(state.appDir ?? '.'));
   $('#set-modelark')?.addEventListener('change', async (e) => {
@@ -2685,6 +2892,10 @@ const hfUi = {
   customOpen: false,
   optionFilter: '',
   formatFilter: '',
+  fitContext: 8192,
+  fitKvQuant: 'fp16',
+  geometry: null,
+  geometryLoading: false,
   starting: false,
   target: 'mac',
   sortKey: null, sortDir: -1,
@@ -2939,6 +3150,8 @@ async function hfSelect(repoId, revision = 'main', refs = null) {
   }
   if (!r.ok) { $('#hf-detail').innerHTML = `${hfDetailTitle(repoId)}<p class="hf-selinfo" style="color:var(--danger)">${esc(r.error)}</p>`; return; }
   hfUi.selected = r.data;
+  hfUi.geometry = null;
+  hfUi.geometryLoading = true;
   hfUi.options = buildHfOptions(r.data.files);
   const available = hfUi.options.filter(option => !option.incomplete && !option.auxiliary);
   // A sole variant can be ready immediately. Multiple variants need an explicit choice.
@@ -2946,6 +3159,17 @@ async function hfSelect(repoId, revision = 'main', refs = null) {
   hfUi.customOpen = hfUi.options.length === 0;
   renderHfResults();
   renderHfDetail();
+  // Fetch bounded config.json asynchronously for real KV-cache & offload math (never blocks model view).
+  api.hfConfig?.(repoId, r.data.sha || revision).then(cfg => {
+    if (request !== hfSelectionRequest || hfUi.provider !== 'hf' || hfUi.selected !== r.data) return;
+    hfUi.geometryLoading = false;
+    hfUi.geometry = cfg?.ok ? (cfg.data || null) : null;
+    renderHfOptions();
+  }).catch(() => {
+    if (request !== hfSelectionRequest || hfUi.selected !== r.data) return;
+    hfUi.geometryLoading = false;
+    renderHfOptions();
+  });
 }
 
 function hfSizeLabel(files) {
@@ -3205,6 +3429,7 @@ function renderHfDetail() {
         ${hfUi.options.length > 6 ? '<label class="search"><span class="mag">⌕</span><input id="hf-option-filter" aria-label="Filter download options" placeholder="Find a version, e.g. Q4_K_M" /></label>' : ''}
         ${formats.length > 1 ? `<select id="hf-format" aria-label="Download format"><option value="">All formats</option>${formats.map(format => `<option>${esc(format)}</option>`).join('')}</select>` : ''}
       </div>` : ''}
+      <div id="hf-fit-bar" class="hf-fit-bar" aria-live="polite"></div>
       <div id="hf-options" class="hf-options" role="radiogroup" aria-label="Download version"></div>
       <details id="hf-custom" class="hf-custom" ${hfUi.customOpen ? 'open' : ''}>
         <summary>Customize files <span>${m.files.length} files in repository</span></summary>
@@ -3293,19 +3518,96 @@ function renderHfDetail() {
   updateHfSelection();
 }
 
+function hfTargetHardware() {
+  return hfUi.target === 'spark' ? (deviceById(hfUi.deviceId)?.status?.hardware || null) : (state.localDevice || null);
+}
+
+function hfAllDevices() {
+  const list = [];
+  if (state.localDevice) {
+    list.push({ id: 'local', target: 'mac', name: localDeviceLabel(), hardware: state.localDevice, connected: true });
+  }
+  for (const device of remoteDevices()) {
+    const hw = device.status?.hardware;
+    if (hw) list.push({ id: device.id, target: 'spark', name: device.name || device.host || 'Paired device', hardware: hw, connected: device.connected !== false });
+  }
+  return list;
+}
+
+function renderHfFitBar(targetHw) {
+  const bar = $('#hf-fit-bar');
+  if (!bar) return;
+  if (!targetHw) { bar.hidden = true; return; }
+  bar.hidden = false;
+  const pools = deviceMemoryPools(targetHw);
+  const poolSummary = pools.mode === 'discrete'
+    ? `${pools.gpuLabel} · ${formatGiB(pools.gpuPoolBytes)} VRAM (${pools.gpuProvenance})${pools.ramPoolBytes ? ` + ${formatGiB(pools.ramPoolBytes)} RAM` : ''}`
+    : pools.mode === 'unified'
+      ? `${pools.gpuLabel} · ${formatGiB(pools.gpuPoolBytes)} GPU cap (${pools.gpuProvenance}) / ${formatGiB(pools.ramPoolBytes)} unified`
+      : pools.ramPoolBytes ? `${formatGiB(pools.ramPoolBytes)} system RAM${pools.gpuLabel ? ` (${pools.gpuLabel} VRAM unknown)` : ''}` : 'Device memory unknown';
+  const geom = hfUi.geometry;
+  const geomSummary = hfUi.geometryLoading
+    ? 'Inspecting config.json for KV-cache geometry…'
+    : geom
+      ? `${geom.attentionType.toUpperCase()} · ${geom.numLayers}L${geom.moe ? ` · MoE ${geom.moe.activeExperts}/${geom.moe.totalExperts}` : ''}${geom.maxContext ? ` · max ${Math.round(geom.maxContext / 1024)}k ctx` : ''}`
+      : 'Rough estimate (no config.json geometry)';
+  bar.innerHTML = `
+    <div class="hf-fit-bar-meta">
+      <strong>Fit target: ${esc(hfUi.target === 'spark' ? remoteName(hfUi.deviceId) : localDeviceLabel())} · ${esc(poolSummary)}</strong>
+      <span>${esc(geomSummary)}</span>
+    </div>
+    <div class="hf-fit-controls">
+      <label>Context
+        <select id="hf-fit-context" aria-label="Fit context length">
+          ${CONTEXT_PRESETS.map(ctx => `<option value="${ctx}" ${hfUi.fitContext === ctx ? 'selected' : ''}>${Math.round(ctx / 1024)}K</option>`).join('')}
+        </select>
+      </label>
+      <label>KV cache
+        <select id="hf-fit-kv" aria-label="KV cache quantization">
+          <option value="fp16" ${hfUi.fitKvQuant === 'fp16' ? 'selected' : ''}>FP16</option>
+          <option value="q8_0" ${hfUi.fitKvQuant === 'q8_0' ? 'selected' : ''}>Q8_0</option>
+          <option value="q4_0" ${hfUi.fitKvQuant === 'q4_0' ? 'selected' : ''}>Q4_0</option>
+        </select>
+      </label>
+    </div>`;
+  $('#hf-fit-context')?.addEventListener('change', e => { hfUi.fitContext = Number(e.target.value) || 8192; renderHfOptions(); });
+  $('#hf-fit-kv')?.addEventListener('change', e => { hfUi.fitKvQuant = e.target.value || 'fp16'; renderHfOptions(); });
+}
+
 function renderHfOptions() {
   const options = hfUi.options.filter(option => (!hfUi.formatFilter || option.format === hfUi.formatFilter)
     && `${option.label} ${option.detail}`.toLowerCase().includes(hfUi.optionFilter.toLowerCase()));
-  const groups = groupVariants(options, hfUi.selected || {}, { memoryBytes: hfTargetMemory() });
-  const optionHtml = ({ option, quant, fit, recommended }) => {
+  const targetHw = hfTargetHardware();
+  const allDevices = hfAllDevices();
+  renderHfFitBar(targetHw);
+  const currentTargetId = hfUi.target === 'spark' ? (hfUi.deviceId || selectedDeviceId()) : 'local';
+  const groups = groupVariants(options, hfUi.selected || {}, {
+    memoryBytes: hfTargetMemory(),
+    device: targetHw,
+    geometry: hfUi.geometry,
+    contextLength: hfUi.fitContext,
+    kvCacheQuant: hfUi.fitKvQuant,
+    devices: allDevices,
+  });
+  const optionHtml = ({ option, quant, fit, routing, recommended }) => {
     const bundleChip = !option.incomplete && !option.auxiliary
       ? `<span class="hf-tag bundle">${option.weightCount > 1 ? `All ${option.weightCount} shards` : 'Complete weights'}${option.supportCount ? ` + ${option.supportCount} config${option.supportCount === 1 ? '' : 's'}` : ''}</span>`
+      : '';
+    const bestAlt = routing?.best && routing.best.id !== currentTargetId && (fit?.level !== 'fits' || routing.best.score > (routing.ranked.find(r => r.id === currentTargetId)?.score || 0) + 15)
+      ? routing.best : null;
+    const routeBtn = bestAlt
+      ? `<button type="button" class="hf-route-btn" data-route-device="${esc(bestAlt.id)}" data-route-target="${esc(bestAlt.target)}" title="${esc(bestAlt.fit.text)}">Best on ${esc(bestAlt.name)} →</button>`
+      : '';
+    const pct = fit && Number.isFinite(fit.utilization) ? Math.max(2, Math.min(100, Math.round(fit.utilization * 100))) : null;
+    const meterHtml = pct !== null
+      ? `<div class="hf-fit-meter fit-${esc(fit.level)}" title="${esc(fit.detail || fit.text)}"><span style="width:${pct}%"></span></div><span class="hf-fit-detail">${esc(fit.detail || '')}</span>`
       : '';
     return `
     <label class="hf-option ${option.incomplete ? 'unavailable' : ''}">
       <input type="radio" name="hf-version" value="${esc(option.id)}" ${option.incomplete ? 'disabled' : ''} />
       <span class="hf-option-copy"><span class="hf-option-top"><strong>${esc(option.label)}</strong><span class="hf-option-size">${option.unknown ? (option.bytes ? fmtBytes(option.bytes) + ' + ?' : 'Size unknown') : fmtBytes(option.bytes)}</span></span>
-        <span class="hf-option-chips">${quant && quant !== option.label ? `<span class="hf-tag quant">${esc(quant)}</span>` : ''}${recommended ? '<span class="hf-tag recommended">Recommended</span>' : ''}${bundleChip}${fit ? `<span class="hf-tag fit-${esc(fit.level)}">${esc(fit.text)}</span>` : ''}</span>
+        <span class="hf-option-chips">${quant && quant !== option.label ? `<span class="hf-tag quant">${esc(quant)}</span>` : ''}${recommended ? '<span class="hf-tag recommended">Recommended</span>' : ''}${bundleChip}${fit ? `<span class="hf-tag fit-${esc(fit.level)}" title="${esc(fit.detail || fit.text)}">${esc(fit.text)}</span>` : ''}${routeBtn}</span>
+        ${meterHtml}
         <span class="hf-option-format">${esc(option.format)} · ${esc(option.description)}</span>
         <span class="hf-option-path" title="${esc(option.detail)}">${esc(option.detail)}</span>
       </span>
@@ -3321,6 +3623,16 @@ function renderHfOptions() {
     if (!option || option.incomplete) return;
     hfUi.selectedFiles = new Set(option.paths);
     updateHfSelection();
+  }));
+  $('#hf-options').querySelectorAll('[data-route-device]').forEach(btn => btn.addEventListener('click', event => {
+    event.preventDefault();
+    event.stopPropagation();
+    const target = btn.dataset.routeTarget === 'spark' ? 'spark' : 'mac';
+    hfUi.target = target;
+    hfUi.deviceId = target === 'spark' ? btn.dataset.routeDevice : selectedDeviceId();
+    if (target === 'spark') hfUi.sparkDestination = sparkDownloadRoot('', hfUi.deviceId);
+    renderHfDetail();
+    toast(`Target switched to ${target === 'spark' ? remoteName(hfUi.deviceId) : localDeviceLabel()}.`);
   }));
   updateHfSelection();
 }
@@ -3906,7 +4218,9 @@ function renderPfDetail() {
   });
   pane.querySelector('[data-pf-act="inspect"]')?.addEventListener('click', () => {
     if (!activeMagnet || exceedsOneTiB) return;
-    openAddDialog({ magnet: activeMagnet });
+    const pinnedRevision = detail?.revision || summary?.revision || '';
+    const hfWebSeed = repoId && /^[a-f0-9]{40}$/i.test(pinnedRevision) ? { repoId, revision: pinnedRevision.toLowerCase() } : null;
+    openAddDialog({ magnet: activeMagnet, hfWebSeed });
   });
   pane.querySelector('[data-pf-act="accept-terms"]')?.addEventListener('click', () => {
     if (!license?.id) return;
@@ -4997,6 +5311,7 @@ function openAddDialog(prefill, onDismiss) {
       <p id="dl-status" class="hf-help" aria-live="polite">Add a source to see its files.</p>
       <div id="dl-file-picker" hidden><div class="dl-file-tools"><input id="dl-filter" aria-label="Filter torrent files" placeholder="Find a file…" /><button class="hf-link" id="dl-all">Select shown</button><button class="hf-link" id="dl-none">Clear</button></div><div id="dl-files" class="hf-files"></div><p class="hf-help">Downloads run in whole pieces, and one piece can span several files. When files are packed tightly together, picking one fetches all of them — the size above shows exactly what will land on disk.</p></div>
       <label class="download-target">Keep in <select id="dl-kind" aria-label="Download category"><option value="">Automatic — detect model files</option><option value="model">My Models</option><option value="torrent">Torrents</option></select></label>
+      ${prefill?.hfWebSeed ? `<label class="download-target" id="dl-webseed-row"><input type="checkbox" id="dl-hf-webseed" checked /> <span>Accelerate with Hugging Face WebSeed (<code>${esc(prefill.hfWebSeed.repoId)}@${esc(prefill.hfWebSeed.revision.slice(0, 8))}</code> · HTTPS) — starts immediately even with 0 peers, then seeds to the swarm</span></label>` : ''}
       <label class="download-target">Download on <select id="dl-target" aria-label="Torrent download device">${downloadDeviceOptions()}</select></label>
       <label class="download-target spark-download-folder" id="dl-spark-folder" hidden>Folder on the device <select id="dl-spark-destination" aria-label="Torrent folder on the device">${sparkStorageOptions(remoteDestination)}</select></label>
       <div class="hf-destination" id="dl-mac-folder"><span>Save to</span><span id="dl-destination" title="${esc(destination)}">${esc(destination)}</span><button class="hf-link" id="dl-folder">Change</button></div>
@@ -5011,7 +5326,8 @@ function openAddDialog(prefill, onDismiss) {
         const paths = preview && previewSource === source ? [...selected] : undefined;
         if (paths && !paths.length) return;
         if (target === 'spark' && !sparkRootAvailable(remoteDestination, deviceId)) return toast('Choose an available storage folder on the device.', 'warn');
-        const result = await api.add(source, { kind: $('#dl-kind').value || undefined, destination: target === 'spark' ? remoteDestination : destination, target, deviceId: target === 'spark' ? deviceId : undefined, selectedPaths: paths && paths.length < preview.files.length ? paths : undefined });
+        const useWebSeed = prefill?.hfWebSeed && $('#dl-hf-webseed')?.checked && source.trim() === String(prefill?.magnet || '').trim() && target !== 'spark';
+        const result = await api.add(source, { kind: $('#dl-kind').value || undefined, destination: target === 'spark' ? remoteDestination : destination, target, deviceId: target === 'spark' ? deviceId : undefined, selectedPaths: paths && paths.length < preview.files.length ? paths : undefined, ...(useWebSeed ? { hfWebSeed: prefill.hfWebSeed } : {}) });
         if (!result.ok) toast(result.error, 'error');
         else if (!result.data.cancelled) { if (result.data.remote) { sparkUi.root = remoteDestination; sparkUi.relative = ''; } applyState(result.data.state); closeModal(); clearDownloadSearch(); ui.transferDevice = 'all'; goTab('transfers'); if (result.data.remote) refreshSpark(); toast('Download added. Connecting to peers…'); }
       } },
@@ -5776,6 +6092,14 @@ function bindDashboardView() {
         refreshDashboardTelemetry();
         renderDashboard({ force: true });
       }
+      else if (act === 'copy-impact') {
+        const line = state.preservation?.impact?.shareableLine || '';
+        if (line) void api.copyText(line).then(ok => { if (ok) toast('Preservation impact copied.'); }).catch(() => toast('Could not copy impact line.', 'error'));
+      }
+      else if (act === 'open-preservation') {
+        goTab('settings');
+        $('#settings-nav [data-sec="queue"]')?.click();
+      }
       return;
     }
   });
@@ -5806,4 +6130,180 @@ function openFeedback() {
       try { const result = await api.openExternal(COMMUNITY_LINKS.feedback); if (!result.ok) throw new Error(result.error || 'Could not open GitHub.'); closeModal(); }
       catch (error) { $('#feedback-error').textContent = error.message; $('#feedback-error').hidden = false; }
     } }] });
+}
+
+/* --------------------- Phase 2: Safety Passport & Personal Mesh --------------------- */
+
+async function openSafetyPassportModal(entry) {
+  const loadAndShow = async (refreshScan = false) => {
+    const res = await api.modelPassport({ id: entry.id, refresh: refreshScan });
+    if (!res.ok) return toast(res.error || 'Could not load Model Safety Passport.', 'error');
+    const { passport, attestation, governance } = res.data;
+    const rows = (passport.checks || []).map(c => `
+      <div class="passport-row passport-${esc(c.tone)}">
+        <div class="passport-row-head"><strong>${esc(c.label)}</strong><span class="hf-tag passport-${esc(c.tone)}">${esc(c.status)}</span></div>
+        <p class="hf-help">${esc(c.detail)}</p>
+      </div>`).join('');
+    const govHtml = governance?.enforced
+      ? `<div class="passport-row passport-${governance.allowed ? 'ok' : 'danger'}"><div class="passport-row-head"><strong>Organization Governance Policy</strong><span class="hf-tag passport-${governance.allowed ? 'ok' : 'danger'}">${governance.allowed ? 'compliant' : 'blocked'}</span></div><p class="hf-help">${esc(governance.summary)}${governance.violations?.length ? ' · ' + esc(governance.violations.map(v => v.detail).join(' ')) : ''}</p></div>`
+      : '';
+    const attJson = attestation ? JSON.stringify(attestation, null, 2) : '';
+    openModal({
+      title: `Model Safety Passport · ${entry.name}`,
+      sub: `${passport.badge} · 5-pillar local verification`,
+      body: `<div class="passport-list">${rows}${govHtml}</div>
+        ${attestation ? `<div class="passport-att-box"><div class="headacts"><strong>Attestation SHA-256: <code>${esc((attestation.sha256 || '').slice(0, 16))}…</code></strong><button class="btn sm" id="passport-copy-att">Copy signed JSON</button></div></div>` : ''}
+        <p class="hf-help">Format scans run off the main thread in a worker (GGUF Jinja2, Safetensors, Zip64 PyTorch). OpenSSF OMS bundles are verified offline via Node crypto.</p>`,
+      actions: [
+        { label: 'Close' },
+        { label: 'Re-scan + OMS + Upstream', kind: 'btn', onClick: async () => { closeModal(); toast(`Re-scanning ${entry.name}…`); await loadAndShow(true); } },
+        { label: 'Verify & Benchmark (60s)', kind: 'btn primary', onClick: async () => {
+          closeModal();
+          toast(`Running quant verification on ${entry.name}…`);
+          const v = await api.modelVerifyQuant({ id: entry.id, runLiveSmoke: true });
+          if (!v.ok) toast(v.error, 'error');
+          else { toast(v.data?.summary || 'Verified.'); await refresh(); await loadAndShow(false); }
+        } },
+      ],
+      onOpen: () => {
+        $('#passport-copy-att')?.addEventListener('click', async () => {
+          try { if (attJson && await api.copyText(attJson)) toast('Attestation JSON copied.'); }
+          catch { toast('Could not copy attestation.', 'error'); }
+        });
+      },
+    });
+  };
+  await loadAndShow(false);
+}
+
+async function openSeedboxKitModal(entry) {
+  toast(`Preparing AI Lab Seedbox Kit for ${entry.name}…`);
+  const res = await api.seedboxPrepare({ id: entry.id, repoId: entry.repoId || '', revision: entry.revision || '' });
+  if (!res.ok) return toast(res.error || 'Could not prepare Lab Seedbox Kit.', 'error');
+  const { manifest, composeYaml, sha256Sums } = res.data;
+  openModal({
+    title: `AI Lab Release Seedbox Kit · ${entry.name}`,
+    sub: `Canonical swarm "${manifest.swarm.canonicalName}" · ${manifest.swarm.fileCount} files · ${fmtBytes(manifest.swarm.totalBytes)}`,
+    body: `<p class="hf-help"><strong>Safety Pre-Flight:</strong> ${manifest.safety.readyForPublicSwarm ? 'PASS (safe formats)' : `BLOCKED (${esc(manifest.safety.riskyFiles.join(', '))})`} · <strong>OMS:</strong> ${esc(manifest.safety.omsVerdict)} · <strong>Piece length:</strong> ${esc(manifest.swarm.pieceLength)} B</p>
+      <details open><summary>docker-compose.seedbox.yml (BitTorrent + IPFS dual seedbox)</summary><pre class="legal-document">${esc(composeYaml)}</pre></details>
+      <details><summary>SHA256SUMS (${manifest.swarm.fileCount} files)</summary><pre class="legal-document">${esc(sha256Sums)}</pre></details>`,
+    actions: [
+      { label: 'Close' },
+      { label: 'Copy SHA256SUMS', kind: 'btn', onClick: async () => { try { if (await api.copyText(sha256Sums)) toast('SHA256SUMS copied.'); } catch { toast('Could not copy.', 'error'); } } },
+      { label: 'Copy docker-compose.yml', kind: 'btn primary', onClick: async () => { try { if (await api.copyText(composeYaml)) toast('docker-compose.seedbox.yml copied.'); } catch { toast('Could not copy.', 'error'); } } },
+    ],
+  });
+}
+
+async function openMeshQrModal() {
+  const res = await api.meshCreateInvite({ ttlMinutes: 15 });
+  if (!res.ok) return toast(res.error || 'Could not generate Personal Mesh pairing QR.', 'error');
+  const d = res.data;
+  openModal({
+    title: 'Personal Mesh Pairing QR',
+    sub: `${d.deviceName} · ${d.meshKind.toUpperCase()} (${d.host}) · expires in 15 min`,
+    body: `<div class="mesh-qr-wrap">
+      <div class="mesh-qr-svg">${d.qrSvg}</div>
+      <div class="mesh-qr-meta">
+        <p class="hf-help">${d.signed ? `Signed by your FrostByte publisher key (<code>${esc(d.pubKey.slice(0, 12))}…</code>).` : 'Unsigned local invite — unlock your Publisher identity in Settings to sign invites with Ed25519.'}</p>
+        <label class="field"><span>Invite code</span><input id="mesh-invite-uri" readonly value="${esc(d.uri)}" /></label>
+        <p class="hf-help">Scan or paste this code into FrostByte on your laptop or workstation via <b>Devices → Pair with code</b>. Only private LAN, WireGuard, or Tailscale addresses are allowed.</p>
+      </div>
+    </div>`,
+    actions: [
+      { label: 'Close' },
+      { label: 'Copy Invite Code', kind: 'btn primary', onClick: async () => {
+        try { if (await api.copyText(d.uri)) toast('Personal Mesh invite code copied.'); }
+        catch { toast('Could not copy invite code.', 'error'); }
+      } },
+    ],
+  });
+}
+
+function openMeshJoinModal() {
+  openModal({
+    title: 'Pair Device with Personal Mesh Code',
+    sub: 'Paste a frostbyte-pair://v1/ invite from your Mac, DGX Spark, or GPU workstation.',
+    body: `<div class="field"><label for="mesh-join-input">Invite code</label><textarea id="mesh-join-input" rows="3" placeholder="frostbyte-pair://v1/…" spellcheck="false"></textarea></div>
+      <p id="mesh-join-feedback" class="hf-help" role="status"></p>`,
+    actions: [
+      { label: 'Cancel' },
+      { label: 'Verify & Pair →', kind: 'btn primary', onClick: async () => {
+        const uri = $('#mesh-join-input')?.value?.trim() || '';
+        const fb = $('#mesh-join-feedback');
+        if (!uri) { if (fb) fb.textContent = 'Paste an invite code first.'; return; }
+        const res = await api.meshVerifyInvite({ uri });
+        if (!res.ok) { if (fb) fb.textContent = res.error || 'Invalid invite code.'; return; }
+        const info = res.data;
+        if (!info.valid) { if (fb) fb.textContent = info.reason || 'Invite rejected.'; return; }
+        closeModal();
+        await cancelSparkSetup({ keepOpen: true });
+        Object.assign(sparkSetup, {
+          mode: 'password',
+          host: info.host,
+          username: info.sshUser || '',
+          port: String(info.port || 22),
+        });
+        renderSparkSetup();
+        goTab('spark');
+        renderSpark();
+        toast(`Verified ${info.meshKind.toUpperCase()} invite for ${info.deviceName} (${info.host})${info.signatureValid ? ' · Ed25519 signed' : ''}. Review and complete setup.`);
+        $('#spark-setup-host')?.focus();
+      } },
+    ],
+  });
+}
+
+function bindPersonalMesh() {
+  $('#device-pair-qr')?.addEventListener('click', () => openMeshQrModal());
+  $('#device-pair-join')?.addEventListener('click', () => openMeshJoinModal());
+  $('#mesh-show-qr')?.addEventListener('click', () => openMeshQrModal());
+  $('#mesh-join-code')?.addEventListener('click', () => openMeshJoinModal());
+
+  const refreshMesh = async () => {
+    const statusEl = $('#mesh-status');
+    const listEl = $('#mesh-peers');
+    const btn = $('#mesh-refresh');
+    if (btn) btn.disabled = true;
+    if (statusEl) statusEl.textContent = 'Inspecting Tailscale tailnet and local private mesh interfaces…';
+    try {
+      const res = await api.meshStatus();
+      if (!res.ok) throw new Error(res.error || 'Mesh detection failed.');
+      const m = res.data;
+      const ts = m.tailscale || {};
+      if (statusEl) {
+        statusEl.textContent = ts.running
+          ? `Tailscale active (${ts.self?.dnsName || ts.self?.ip || 'connected'}) · ${ts.peers?.length || 0} peer(s) on your tailnet. Preferred host: ${m.preferredHost || '—'}.`
+          : ts.installed
+            ? `Tailscale installed (${ts.backendState || 'stopped'}). Preferred local host: ${m.preferredHost || '—'}.`
+            : `Tailscale not detected. Preferred local mesh host: ${m.preferredHost || 'none detected'}.`;
+      }
+      if (listEl) {
+        const peers = ts.peers || [];
+        listEl.innerHTML = peers.length
+          ? peers.map((p, idx) => `<article class="network-device"><div><h4>${esc(p.hostName)} <span class="chip ${p.online ? 'health-ok' : ''}">${p.online ? 'Online' : 'Offline'}</span></h4><p class="mono">${esc(p.connectHost)}${p.ip && p.ip !== p.connectHost ? ` (${esc(p.ip)})` : ''}</p><p class="hint">Tailscale · ${esc(p.os)}${p.direct ? ' · Direct UDP' : ''}</p></div><div class="network-device-actions">${p.companionSupported ? `<button class="btn sm primary" data-mesh-setup="${idx}">Pair over Mesh</button>` : ''}<button class="btn sm" data-mesh-copy="${idx}">Copy host</button></div></article>`).join('')
+          : '<p class="hint">No Tailscale peers found. Use Show Pairing QR or Pair with Invite Code over LAN, WireGuard, or Tailscale.</p>';
+        listEl.onclick = async e => {
+          const setupBtn = e.target.closest('[data-mesh-setup]');
+          const copyBtn = e.target.closest('[data-mesh-copy]');
+          if (setupBtn) {
+            const p = peers[Number(setupBtn.dataset.meshSetup)];
+            if (p) {
+              await cancelSparkSetup({ keepOpen: true });
+              Object.assign(sparkSetup, { mode: 'password', host: p.connectHost, username: '', port: '22' });
+              renderSparkSetup(); goTab('spark'); renderSpark(); $('#spark-setup-host')?.focus();
+            }
+          } else if (copyBtn) {
+            const p = peers[Number(copyBtn.dataset.meshCopy)];
+            if (p) { try { if (await api.copyText(p.connectHost)) toast('Mesh host copied.'); } catch { toast('Could not copy.', 'error'); } }
+          }
+        };
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = err.message || 'Could not detect Personal Mesh status.';
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+  $('#mesh-refresh')?.addEventListener('click', refreshMesh);
 }

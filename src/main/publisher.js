@@ -7,6 +7,8 @@ import { generateMnemonic, mnemonicToEntropy, entropyToMnemonic, validateMnemoni
 import { CID } from 'multiformats/cid';
 import { normalizePublisherRecord } from './publisher-record.js';
 import { validateRecipe, canonicalDigest, recipeSigningBytes } from '../shared/recipe-manifest.js';
+import { attestationSigningMessage, normalizeAttestationPayload } from '../shared/attestation.js';
+import { meshInviteSigningMessage, normalizeMeshInvitePayload } from '../shared/mesh-invite.js';
 import { wordlist } from '@scure/bip39/wordlists/english';
 
 const SCRYPT_OPTS = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
@@ -242,6 +244,30 @@ export function signRecipe(unlocked, manifest) {
   const bytes = recipeSigningBytes({ digest, pubkey: normalized.publisher, timestamp: normalized.createdAt });
   const sig = cryptoSign(null, bytes, unlocked.privateKey);
   return { manifest: normalized, digest, signature: sig.toString('base64'), pubKey: unlocked.pubKey };
+}
+
+/**
+ * Sign a hash-pinned quant verification attestation (`frostbyte-attestation/1`).
+ * Separate domain from publication, bind-challenge, and recipe signatures.
+ */
+export function signAttestation(unlocked, payload) {
+  if (!unlocked?.privateKey) throw new Error('Unlock the publisher identity before signing.');
+  const normalized = normalizeAttestationPayload(payload);
+  const bytes = Buffer.from(attestationSigningMessage(unlocked.pubKey, normalized), TEXT);
+  const sig = cryptoSign(null, bytes, unlocked.privateKey);
+  return { payload: normalized, signature: sig.toString('base64'), pubKey: unlocked.pubKey };
+}
+
+/**
+ * Sign a Personal Mesh pairing invite (`frostbyte-mesh-invite/1`).
+ * Separate domain so a pairing invite can never be replayed as a publication or bind challenge.
+ */
+export function signMeshInvite(unlocked, invite) {
+  if (!unlocked?.privateKey) throw new Error('Unlock the publisher identity before signing.');
+  const normalized = normalizeMeshInvitePayload(invite);
+  const bytes = Buffer.from(meshInviteSigningMessage(unlocked.pubKey, normalized), TEXT);
+  const sig = cryptoSign(null, bytes, unlocked.privateKey);
+  return { invite: normalized, signature: sig.toString('base64'), pubKey: unlocked.pubKey };
 }
 
 export function fingerprint(pubKey, size = 12) {

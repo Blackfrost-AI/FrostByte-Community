@@ -1,6 +1,6 @@
-# FrostByte 3.0 privacy and feedback
+# FrostByte 3.3 privacy and feedback
 
-FrostByte 3.0.0 does not collect analytics, automatic diagnostic reports or in-app
+FrostByte 3.3.3 does not collect analytics, automatic diagnostic reports or in-app
 feedback. This is an enforced backend boundary, not a default-off checkbox.
 Previous diagnostics opt-ins cannot activate collection.
 
@@ -45,7 +45,7 @@ Community source is public at
 https://github.com/Blackfrost-AI/FrostByte-Community under the owner-approved
 November 23 legal revision, terms `frostbyte-terms-2026-11-23-v1`; updates and
 pull requests are managed by Blackfrost AI/SI. The privacy notice remains
-`frostbyte-privacy-2026-10-12-v1`. FrostByte Community 3.0.0 is licensed under
+`frostbyte-privacy-2026-10-12-v1`. FrostByte Community 3.3.3 is licensed under
 Apache-2.0; this does not relicense private historical Founders releases,
 artifacts or documentation.
 

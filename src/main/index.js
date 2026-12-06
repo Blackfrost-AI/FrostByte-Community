@@ -15,6 +15,8 @@ import { UpdateChecker, downloadUrlForChannel } from './updates.js';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import NatAPI from '@silentbot1/nat-api';
 import { TorrentEngine, extractInfoHash, isMagnet, parseTrackerList, normalizeTorrentSelection } from './torrent.js';
+import { canonicalTorrentName } from './canonical-torrent.js';
+import { validateHfWebSeedSpec } from './hf-webseed.js';
 import { Catalog, normalizeCatalogEntry } from './catalog.js';
 import { fetchCatalogJson, persistCatalogImport, validateCatalogUrl } from './catalog-import.js';
 import { Store } from './store.js';
@@ -31,7 +33,19 @@ import { RateManager, QueueManager, SeedGoalManager, UpnpManager, moveCompleted,
   completionPathIdentity, sameCompletionIdentity, completionRecoveryDisposition,
   removeOwnedCompletionPathSync, sameLocalPath } from './managers.js';
 import { fetchCardImage } from './card-images.js';
-import { hfBrowse, hfFacets, hfRefs, hfModelInfo, hfReadme, hfWhoami, hfDownloadFile, hfStatFile, hfDestination, hfDestinationPathKeys, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfRepoId, HfAuthError, planHfRetry, sha256File } from './hf.js';
+import { hfBrowse, hfFacets, hfRefs, hfModelInfo, hfReadme, hfModelConfig, hfWhoami, hfDownloadFile, hfStatFile, hfDestination, hfDestinationPathKeys, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfRepoId, HfAuthError, planHfRetry, sha256File } from './hf.js';
+import { parseConfigGeometry } from '../shared/model-fit.js';
+import { LlamaBenchService, trimBenchmarks } from './llama-bench.js';
+import { detectLocalRunners, exportToOllama, exportToLmStudio, unlinkLmStudioExport } from './runner-bridge.js';
+import { verifyOmsBundle } from './oms-verify.js';
+import { buildSafetyPassport } from '../shared/safety-passport.js';
+import { PreservationService } from './preservation-service.js';
+import { verifyAndBenchmarkQuant, verifyAttestationEnvelope } from './quant-verify.js';
+import { createMeshPairingInvite, detectMeshStatus, verifyMeshInviteUri } from './mesh-pairing.js';
+import { GovernanceService } from './governance-service.js';
+import { prepareLabSeedboxKit } from './seedbox-kit.js';
+import { shutdownFormatSafetyWorker } from './format-safety-worker.js';
+import { sha256File as hashSingleFile } from './file-hash.js';
 import { normalizePirateFaceQuery, pirateFaceRepoTorrents, pirateFaceSearch, pirateFaceTorrentsEndpoint } from './pirateface.js';
 import { createHfDownloadAuthorization, describeHfToken, describeSavedHfCredential, hfAuthenticatedEndpoint, hfCredentialStateSnapshot, hfTransferAuthorization, HF_WHOAMI_ENDPOINT, normalizeHfRevision, verifyHfTransferAuthorization } from './hf-authorizations.js';
 import { hfResumeRecordSnapshot, prepareHfResume, validateHfResumeIds } from './hf-resume.js';
@@ -244,6 +258,23 @@ const privacy = new PrivacyService({ directory: store.appDir, version: app.getVe
 const legalDocuments = JSON.parse(fs.readFileSync(path.join(here, '../shared/legal.json'), 'utf8'));
 const inventory = new DownloadInventory(store);
 const origins = new OriginRegistry({ store, inventory });
+const llamaBench = new LlamaBenchService();
+const preservation = new PreservationService(store);
+const governance = new GovernanceService(store);
+function resolveLocalModelTarget(id) {
+  const inv = inventory.list({ refresh: true }).find(row => row.id === id && row.device === 'local' && row.available !== false);
+  if (inv?.path) {
+    const files = Array.isArray(inv.files) && inv.files.length ? inv.files : (Array.isArray(inv.fileNames) ? inv.fileNames : null);
+    return { id: inv.id, name: inv.name, path: inv.path, repoId: inv.repoId || '', revision: inv.revision || '', files };
+  }
+  const scanned = modelLibrary.entry(id);
+  if (scanned && scanned.device === 'local' && scanned.available !== false) {
+    return { id: scanned.id, name: scanned.name, path: scanned.path, repoId: '', revision: '', files: scanned.files || null };
+  }
+  const shared = store.getLibrary().find(row => ('shared:' + row.infohash) === id && row.path);
+  if (shared?.path) return { id, name: shared.name || path.basename(shared.path), path: shared.path, repoId: '', revision: '', files: null };
+  return null;
+}
 const entryLifecycle = new EntryLifecycle(store);
 try { entryLifecycle.recover(inventory); } catch (error) { console.error('Entry reconciliation needs retry:', error.message); }
 const ipfs = new IpfsTransfers({ isolated: allowTestPeerAddresses, directory: path.join(store.appDir, 'ipfs'), binaryDirectory: app.isPackaged ? path.join(process.resourcesPath, 'ipfs-runtime') : path.join(appRoot, 'build/ipfs-runtime', `${process.platform}-${process.arch}`) });
@@ -1934,6 +1965,20 @@ function currentState() {
     aeonOrigins: origins.snapshot(),
     modelShare: modelShare.status(),
     aeonIntegrity: integrity.snapshot(),
+    benchmarks: store.state.benchmarks || {},
+    benchAvailable: llamaBench.available(),
+    runnerExports: store.state.runnerExports || {},
+    attestations: store.state.attestations || {},
+    preservation: preservation.snapshot({
+      torrents,
+      library: store.getLibrary(),
+      inventory: inventory.list(),
+      integritySnapshot: integrity.snapshot(),
+      ipfsSnapshot: ipfs.snapshot(),
+      modelShareEntries: typeof modelShare.entries === 'function' ? modelShare.entries() : [],
+      inScheduleWindow: rates ? (rates.mode === 'schedule' ? rates.inAltMode() : true) : true,
+    }),
+    governance: governance.snapshot(),
     itemKinds: store.getItemKinds(),
     sparkInventory: devices.list().find(device => device.id === devices.selectedId)?.status,
     devices: devices.list(), selectedDeviceId: devices.selectedId, localDevice,
@@ -2774,8 +2819,12 @@ const changeItemSharing = ({ device, deviceId = devices.selectedId, id, enabled 
       await withTransferMutation(async () => {
         let seeded;
         try {
+          const isHfOrigin = entry.source === 'hf' && Boolean(entry.repoId);
           seeded = await engine.seed(entry.path, {
-            ...(manifest ? { files: manifest.files } : {}), inventoryId: id, announce: extraTrackers(),
+            ...(manifest ? { files: manifest.files } : {}),
+            ...(isHfOrigin ? { canonical: true, canonicalName: canonicalTorrentName({ repoId: entry.repoId, fallbackName: entry.name }) } : {}),
+            inventoryId: id,
+            announce: extraTrackers(),
           });
           commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
         } catch (error) {
@@ -2859,8 +2908,15 @@ async function setTorrentTwin(id, enabled, { automatic = false } = {}) {
   await withTransferMutation(async () => {
     let seeded;
     try {
-      // Bound to the collection's own id, so it stays one library item with two networks.
-      seeded = await engine.seed(job.dest, { files, inventoryId: id, announce: extraTrackers() });
+      // Bound to the collection's own id, using a deterministic canonical root name
+      // so peers cross-seeding the same IPFS collection join one BitTorrent swarm.
+      seeded = await engine.seed(job.dest, {
+        files,
+        canonical: true,
+        canonicalName: canonicalTorrentName({ fallbackName: job.name }),
+        inventoryId: id,
+        announce: extraTrackers(),
+      });
       commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
     } catch (error) {
       if (seeded) {
@@ -2955,6 +3011,7 @@ handle('torrent:add', async (source, options = {}) => {
     if (requested !== path.resolve(destination)) pathCapabilities.consume(options.destinationCapability, requested, 'save');
     destination = requested;
   }
+  const hfWebSeed = options.hfWebSeed ? validateHfWebSeedSpec(options.hfWebSeed) : undefined;
   const t = await withTransferMutation(async () => {
     let added;
     try {
@@ -2963,6 +3020,7 @@ handle('torrent:add', async (source, options = {}) => {
         selectedPaths,
         kind: options.kind,
         announce: extraTrackers(),
+        ...(hfWebSeed ? { hfWebSeed } : {}),
       });
       commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
       return added;
@@ -3137,7 +3195,13 @@ async function shareLocalFolder({ targetPath, name, remember = true, pathCapabil
     let seeded;
     const previousTransfers = store.state.transfers, previousMoves = store.state.completionMoves;
     try {
-      seeded = await engine.seed(p, { name: name || path.basename(p), announce: extraTrackers(), ...(owned ? { inventoryId: owned.id, files: inventory.shareManifest(owned.id).files } : scanManifest ? { files: scanManifest.files } : {}) });
+      const ownedHf = owned?.source === 'hf' && Boolean(owned.repoId);
+      seeded = await engine.seed(p, {
+        name: name || path.basename(p),
+        announce: extraTrackers(),
+        ...(owned ? { inventoryId: owned.id, files: inventory.shareManifest(owned.id).files } : scanManifest ? { files: scanManifest.files } : {}),
+        ...(ownedHf ? { canonical: true, canonicalName: canonicalTorrentName({ repoId: owned.repoId, fallbackName: owned.name }) } : {}),
+      });
       store.state.transfers = transferSessionRecords();
       store.state.completionMoves = completionMoveRecords();
       if (remember) store.addToLibrary({ path: p, name: seeded.name, infohash: seeded.infoHash, magnet: seeded.magnetURI });
@@ -3545,6 +3609,244 @@ handle('hf:readme', async (repoId, revision) => {
   const rev = revision === undefined || revision === null || revision === '' ? 'main' : normalizeHfRevision(revision);
   return hfReadme(repo, { revision: rev });
 }, { notifyErrors: false });
+handle('hf:config', async (repoId, revision) => {
+  const repo = validateHfRepoId(repoId);
+  const rev = revision === undefined || revision === null || revision === '' ? 'main' : normalizeHfRevision(revision);
+  const raw = await hfModelConfig(repo, { revision: rev });
+  return raw ? parseConfigGeometry(raw) : null;
+}, { notifyErrors: false });
+handle('model:benchmark', async ({ id, promptTokens, genTokens, gpuLayers } = {}) => {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a local model to benchmark.');
+  const target = resolveLocalModelTarget(id);
+  if (!target) throw new Error('That model is not available on this computer.');
+  llamaBench.deviceName = localDevice?.name || 'This computer';
+  const result = await llamaBench.run({ targetPath: target.path, allowedFiles: target.files, promptTokens, genTokens, gpuLayers });
+  const next = trimBenchmarks({ ...(store.state.benchmarks || {}), [id]: result });
+  store.state.benchmarks = next;
+  store.saveState();
+  push('state:changed', currentState());
+  return result;
+});
+handle('model:benchmark:cancel', () => ({ cancelled: llamaBench.cancel() }));
+handle('runner:detect', () => detectLocalRunners(), { notifyErrors: false });
+handle('runner:export:ollama', async ({ id, modelTag, execute = true } = {}) => {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a local model to export to Ollama.');
+  const target = resolveLocalModelTarget(id);
+  if (!target) throw new Error('That model is not available on this computer.');
+  if (execute) {
+    const preview = await exportToOllama({ targetPath: target.path, allowedFiles: target.files, modelTag: modelTag || target.name, execute: false });
+    if (preview.reason === 'ollama-not-installed') return { ...preview, cancelled: false };
+    const approval = await showReview({
+      type: 'question',
+      buttons: ['Cancel', 'Import into Ollama'],
+      defaultId: 0,
+      cancelId: 0,
+      message: `Register ${preview.tag} with Ollama?`,
+      summary: `Creates Ollama model "${preview.tag}" referencing your local GGUF file.`,
+      detail: `Model file: ${preview.ggufPath}\n\nFrostByte keeps your original weights in place so you can continue seeding.`,
+    });
+    if (approval.response !== 1) return { cancelled: true };
+  }
+  return { ...(await exportToOllama({ targetPath: target.path, allowedFiles: target.files, modelTag: modelTag || target.name, execute })), cancelled: false };
+});
+handle('runner:export:lmstudio', async ({ id } = {}) => {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a local model to link into LM Studio.');
+  const target = resolveLocalModelTarget(id);
+  if (!target) throw new Error('That model is not available on this computer.');
+  const detected = await detectLocalRunners();
+  const approval = await showReview({
+    type: 'question',
+    buttons: ['Cancel', 'Link to LM Studio (0 extra bytes)'],
+    defaultId: 0,
+    cancelId: 0,
+    message: `Link ${target.name} into LM Studio?`,
+    summary: `Zero-copy hardlink / APFS clone into ${detected.lmstudio.path}.`,
+    detail: `Source: ${target.path}\n\nUses zero extra disk space and keeps your FrostByte seeding files untouched.`,
+  });
+  if (approval.response !== 1) return { cancelled: true };
+  const record = await exportToLmStudio({ targetPath: target.path, allowedFiles: target.files, repoId: target.repoId, modelName: target.name });
+  store.state.runnerExports = { ...(store.state.runnerExports || {}), [id]: record };
+  store.saveState();
+  push('state:changed', currentState());
+  return { ...record, cancelled: false };
+});
+handle('runner:unlink', async ({ id } = {}) => {
+  const existing = store.state.runnerExports?.[id];
+  if (!existing) return { removed: 0 };
+  const result = unlinkLmStudioExport(existing);
+  const next = { ...(store.state.runnerExports || {}) };
+  delete next[id];
+  store.state.runnerExports = next;
+  store.saveState();
+  push('state:changed', currentState());
+  return result;
+});
+handle('model:passport', async ({ id, refresh = false } = {}) => {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a local model to inspect.');
+  const target = resolveLocalModelTarget(id);
+  if (!target) throw new Error('That model is not available on this computer.');
+  if (refresh) {
+    try { await integrity.ensure(id, { upstream: true, force: true }); } catch { /* surface honest verdict below */ }
+  }
+  const integ = integrity.summary(id);
+  let oms = integ?.oms || null;
+  if (!oms || refresh) {
+    try { oms = await verifyOmsBundle(target.path); } catch { oms = null; }
+  }
+  const pyFiles = Array.isArray(integ?.pythonFiles) && integ.pythonFiles.length
+    ? integ.pythonFiles
+    : (Array.isArray(target.files) ? target.files.map(f => typeof f === 'string' ? f : (f?.relative || f?.path || '')).filter(n => /\.py$/i.test(n)) : []);
+  const originSnap = origins.snapshot()?.[id] || null;
+  const attestation = store.state.attestations?.[id] || null;
+  const passport = buildSafetyPassport({
+    integrity: integ,
+    oms,
+    origin: originSnap,
+    attestation,
+    pythonFiles: pyFiles,
+  });
+  if (passport.upstreamGone) {
+    preservation.recordWireEvent({ kind: 'rescued', title: target.name, detail: 'Upstream repo returned 404 — preserved locally', repoId: target.repoId, tier: 'rescued' });
+  }
+  const governanceVerdict = governance.evaluate({
+    id,
+    modelName: target.name,
+    passport,
+    integrity: integ,
+    oms,
+    attestation,
+  }, { log: Boolean(refresh) });
+  if (refresh) push('state:changed', currentState());
+  return { id, name: target.name, path: target.path, oms, attestation, passport, governance: governanceVerdict };
+});
+handle('model:verify-quant', async ({ id, runLiveSmoke = true } = {}) => {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a local model to verify.');
+  const target = resolveLocalModelTarget(id);
+  if (!target) throw new Error('That model is not available on this computer.');
+  llamaBench.deviceName = localDevice?.name || 'This computer';
+  const result = await verifyAndBenchmarkQuant({
+    targetPath: target.path,
+    allowedFiles: target.files,
+    llamaBench,
+    hardwareLabel: [localDevice?.name, localDevice?.chip].filter(Boolean).join(' · ') || 'This computer',
+    publisherManager: publisher,
+    runLiveSmoke: runLiveSmoke !== false,
+  });
+  const nextAtt = { ...(store.state.attestations || {}), [id]: result };
+  // Bound persisted attestations to 500 newest records
+  const entries = Object.entries(nextAtt);
+  if (entries.length > 500) {
+    entries.sort((a, b) => Date.parse(b[1]?.createdAt || 0) - Date.parse(a[1]?.createdAt || 0));
+    store.state.attestations = Object.fromEntries(entries.slice(0, 500));
+  } else {
+    store.state.attestations = nextAtt;
+  }
+  if (result.genTokPerSec != null || result.promptTokPerSec != null) {
+    store.state.benchmarks = trimBenchmarks({
+      ...(store.state.benchmarks || {}),
+      [id]: {
+        promptTokPerSec: result.promptTokPerSec,
+        genTokPerSec: result.genTokPerSec,
+        backend: result.backend,
+        modelType: result.modelName,
+        fileSizeBytes: result.fileSizeBytes,
+        provenance: 'measured',
+        deviceName: llamaBench.deviceName,
+        measuredAt: Date.now(),
+        runtimeTag: result.runtimeTag,
+      },
+    });
+  }
+  store.saveState();
+  preservation.recordWireEvent({
+    kind: 'attestation',
+    title: target.name,
+    detail: result.summary,
+    repoId: target.repoId,
+    tier: result.smokeEvalPass ? 'ok' : 'warn',
+    size: result.fileSizeBytes,
+  });
+  push('state:changed', currentState());
+  return result;
+});
+handle('attestation:import', async ({ id, envelope } = {}) => {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a local model.');
+  const target = resolveLocalModelTarget(id);
+  if (!target) throw new Error('That model is not available on this computer.');
+  let expectedSha256 = '';
+  try {
+    const stat = fs.lstatSync(target.path);
+    if (stat.isFile()) expectedSha256 = await hashSingleFile(target.path);
+  } catch { /* directory models match via envelope sha256 if file check omitted */ }
+  const verified = verifyAttestationEnvelope(envelope, { expectedSha256 });
+  if (!verified.valid) throw new Error(verified.reason || 'Attestation verification failed.');
+  const record = {
+    ...verified.payload,
+    signed: verified.signed,
+    publisherPubKey: verified.publisherPubKey || '',
+    signature: verified.signed ? String(envelope.signature || '') : '',
+    importedAt: Date.now(),
+    summary: verified.reason,
+  };
+  store.state.attestations = { ...(store.state.attestations || {}), [id]: record };
+  store.saveState();
+  push('state:changed', currentState());
+  return record;
+});
+handle('preservation:configure', async patch => {
+  preservation.setPolicy(patch || {});
+  const next = currentState();
+  push('state:changed', next);
+  return { policy: preservation.getPolicy(), state: next };
+});
+handle('mesh:status', () => detectMeshStatus(), { notifyErrors: false });
+handle('mesh:create-invite', async ({ host, port, deviceName, meshKind, sshUser, ttlMinutes } = {}) => {
+  const mesh = await detectMeshStatus();
+  const chosenHost = (typeof host === 'string' && host.trim()) ? host.trim() : mesh.preferredHost;
+  if (!chosenHost) throw new Error('No private LAN, WireGuard, or Tailscale address was detected on this computer.');
+  return createMeshPairingInvite({
+    host: chosenHost,
+    port: port || 22,
+    deviceName: deviceName || localDevice?.name || mesh.hostname,
+    meshKind: meshKind || mesh.preferredKind,
+    sshUser: sshUser || mesh.username,
+    ttlMinutes: ttlMinutes || 15,
+    publisherManager: publisher,
+  });
+});
+handle('mesh:verify-invite', ({ uri } = {}) => verifyMeshInviteUri(uri), { notifyErrors: false });
+handle('governance:set-policy', async patch => {
+  governance.setPolicy(patch || {});
+  const next = currentState();
+  push('state:changed', next);
+  return { policy: governance.getPolicy(), state: next };
+});
+handle('governance:audit-verify', () => governance.verifyAuditChain(), { notifyErrors: false });
+handle('governance:audit-export', ({ format = 'jsonl' } = {}) => ({
+  format: format === 'csv' ? 'csv' : 'jsonl',
+  content: governance.exportAuditLog({ format }),
+}), { notifyErrors: false });
+handle('seedbox:prepare', async ({ id, repoId = '', revision = '', license = '' } = {}) => {
+  if (typeof id !== 'string' || !id) throw new Error('Choose a local model folder for a Lab Seedbox kit.');
+  const target = resolveLocalModelTarget(id);
+  if (!target) throw new Error('That model is not available on this computer.');
+  const targetDir = fs.lstatSync(target.path).isDirectory() ? target.path : path.dirname(target.path);
+  const kit = await prepareLabSeedboxKit({
+    targetDir,
+    repoId: repoId || target.repoId || '',
+    revision: revision || target.revision || '',
+    orgName: governance.getPolicy().orgName || '',
+    license,
+  });
+  governance.record({
+    event: 'seedbox.prepared',
+    subject: target.name,
+    verdict: kit.manifest.safety.readyForPublicSwarm ? 'ready' : 'blocked',
+    detail: `canonical=${kit.manifest.swarm.canonicalName} pieceLen=${kit.manifest.swarm.pieceLength} files=${kit.manifest.swarm.fileCount} oms=${kit.manifest.safety.omsVerdict}`,
+  });
+  push('state:changed', currentState());
+  return kit;
+});
 handle('hf:card-image', async url => {
   if (store.getSettings().modelCardImages === false) throw new Error('Model card images are turned off in Settings.');
   return fetchCardImage(url);
@@ -3911,8 +4213,21 @@ function verifiedUpdateFeed(data) {
   if (!data || typeof data !== 'object' || typeof data.signature !== 'string' || typeof data.feedPubKey !== 'string') {
     throw refuse('Hub update feed is not signed.', 'hub_unsigned_feed');
   }
-  if (!verifyUpdateFeed(data)) {
-    throw refuse('Hub update feed signature is invalid.', 'hub_bad_signature');
+  const envPin = String(process.env.FROSTBYTE_HUB_FEED_PUBKEY || '').trim().toLowerCase();
+  const pinnedKey = /^[a-f0-9]{64}$/.test(envPin)
+    ? envPin
+    : (/^[a-f0-9]{64}$/i.test(String(store.state.pinnedHubFeedPubKey || '')) ? store.state.pinnedHubFeedPubKey.toLowerCase() : null);
+  if (!verifyUpdateFeed(data, pinnedKey ? { expectedPubKeys: [pinnedKey] } : {})) {
+    throw refuse(
+      pinnedKey && data.feedPubKey.toLowerCase() !== pinnedKey
+        ? 'Hub update feed was signed by an unexpected key (pinned key mismatch).'
+        : 'Hub update feed signature is invalid.',
+      'hub_bad_signature',
+    );
+  }
+  if (!pinnedKey) {
+    store.state.pinnedHubFeedPubKey = data.feedPubKey.toLowerCase();
+    store.saveState();
   }
   const feed = normalizeUpdateFeed(data);
   if (!feed) throw refuse('Hub returned no usable update feed.', 'hub_bad_feed');
@@ -4847,6 +5162,7 @@ function finishGracefulShutdown(options) {
 
 app.on('before-quit', (e) => {
   publisher.lock();
+  shutdownFormatSafetyWorker().catch(() => {});
   if (forceQuit || !engine || engine._destroyed) return;
   e.preventDefault();
 

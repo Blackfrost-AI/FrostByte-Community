@@ -29599,7 +29599,7 @@ const text = await res.text()
 }
 
 
-===== npm/cross-spawn@7.0.6/LICENSE =====
+===== npm/cross-spawn@7.1.2/LICENSE =====
 
 The MIT License (MIT)
 
@@ -29624,11 +29624,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-===== npm/cross-spawn@7.0.6/upstream-package.json =====
+===== npm/cross-spawn@7.1.2/upstream-package.json =====
 
 {
   "name": "cross-spawn",
-  "version": "7.0.6",
+  "version": "7.1.2",
   "license": "MIT",
   "author": "André Cruz <andre@moxy.studio>",
   "repository": {
@@ -37393,7 +37393,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 }
 
 
-===== npm/ws@8.21.3/LICENSE =====
+===== npm/ws@8.23.1/LICENSE =====
 
 Copyright (c) 2011 Einar Otto Stangvik <einaros@gmail.com>
 Copyright (c) 2013 Arnout Kazemier and contributors
@@ -37417,11 +37417,11 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-===== npm/ws@8.21.3/upstream-package.json =====
+===== npm/ws@8.23.1/upstream-package.json =====
 
 {
   "name": "ws",
-  "version": "8.21.3",
+  "version": "8.23.1",
   "license": "MIT",
   "author": "Einar Otto Stangvik <einaros@gmail.com> (http://2x.io)",
   "repository": {

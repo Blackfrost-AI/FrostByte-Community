@@ -27,16 +27,76 @@ test('device details are allowlisted and artwork cannot be an external URL or pa
   assert.equal(value.memoryBytes, 0); assert.doesNotMatch(JSON.stringify(value), /secret|tracker/);
   assert.equal(deviceArtwork(value, '../../private'), 'mac-mini-2024');
 });
-test('Mac hardware keeps GPU model/core counts and discards unrelated display metadata', async () => {
+test('Mac hardware keeps GPU model/core counts, wired GPU limit, and discards unrelated display metadata', async () => {
   const calls = [];
   const info = await readDeviceInfo({ platform: 'darwin', architecture: 'arm64', memoryBytes: 16 * 1024 ** 3, cpuCores: 10,
-    run: async (file, args) => { calls.push([file, args]); return { stdout: args.includes('SPDisplaysDataType') ? JSON.stringify({ SPDisplaysDataType: [{ sppci_model: 'Apple M4', sppci_cores: '10', serialNumber: 'private', spdisplays_ndrvs: [{ serial: 'private-display' }] }] }) : args.includes('hw.model') ? 'Mac16,10\n' : args.includes('machdep.cpu.brand_string') ? 'Apple M4\n' : args.includes('hw.physicalcpu') ? '10\n' : '26.0\n' }; },
+    run: async (file, args) => {
+      calls.push([file, args]);
+      if (args.includes('SPDisplaysDataType')) return { stdout: JSON.stringify({ SPDisplaysDataType: [{ sppci_model: 'Apple M4', sppci_cores: '10', serialNumber: 'private', spdisplays_ndrvs: [{ serial: 'private-display' }] }] }) };
+      if (args.includes('hw.model')) return { stdout: 'Mac16,10\n' };
+      if (args.includes('machdep.cpu.brand_string')) return { stdout: 'Apple M4\n' };
+      if (args.includes('hw.physicalcpu')) return { stdout: '10\n' };
+      if (args.includes('iogpu.wired_limit_mb')) return { stdout: '12288\n' };
+      return { stdout: '26.0\n' };
+    },
   });
   assert.equal(info.name, 'Mac mini (2024)'); assert.equal(info.chip, 'Apple M4'); assert.equal(info.cpuCores, 10);
-  assert.equal(calls.length, 5);
+  assert.equal(calls.length, 6);
   assert.deepEqual(info.gpus, [{ name: 'Apple M4', cores: 10, source: 'system' }]);
+  assert.equal(info.unifiedMemory, true);
+  assert.equal(info.gpuMemoryLimitBytes, 12288 * 1024 * 1024);
+  assert.equal(info.gpuMemoryLimitProvenance, 'measured');
   assert.ok(calls.some(([, args]) => args.includes('SPDisplaysDataType') && args.includes('mini')));
   assert.doesNotMatch(JSON.stringify(info), /private|serial|ndrvs/);
+});
+
+test('Linux NVIDIA VRAM probe falls through missing paths and parses multi-GPU VRAM + compute_cap', async () => {
+  const tried = [];
+  const info = await readDeviceInfo({
+    platform: 'linux',
+    architecture: 'x64',
+    memoryBytes: 64 * 1024 ** 3,
+    env: {},
+    read: async () => '',
+    run: async (file, args) => {
+      tried.push(file);
+      if (file === '/usr/bin/nvidia-smi') throw new Error('ENOENT');
+      if (file === '/usr/local/bin/nvidia-smi' && args.some(a => a.includes('memory.total'))) {
+        return { stdout: 'NVIDIA GeForce RTX 4090, 24564, 22000, 8.9\nNVIDIA GeForce RTX 4070, 12282, 11000, 8.9\n' };
+      }
+      return { stdout: '' };
+    },
+  });
+  assert.deepEqual(tried, ['/usr/bin/nvidia-smi', '/usr/local/bin/nvidia-smi']);
+  assert.equal(info.gpus.length, 2);
+  assert.equal(info.gpus[0].name, 'NVIDIA GeForce RTX 4090');
+  assert.equal(info.gpus[0].vramBytes, 24564 * 1024 * 1024);
+  assert.equal(info.gpus[0].vramFreeBytes, 22000 * 1024 * 1024);
+  assert.equal(info.gpus[0].vramProvenance, 'measured');
+  assert.equal(info.gpus[0].computeCap, '8.9');
+  assert.equal(info.gpus[1].vramBytes, 12282 * 1024 * 1024);
+});
+
+test('Linux AMD sysfs fallback reads VRAM without external binaries', async () => {
+  const sysfs = {
+    '/sys/class/drm/card0/device/vendor': '0x1002\n',
+    '/sys/class/drm/card0/device/product_name': 'AMD Radeon RX 7900 XTX\n',
+    '/sys/class/drm/card0/device/mem_info_vram_total': String(24 * 1024 ** 3),
+    '/sys/class/drm/card0/device/mem_info_vram_used': String(2 * 1024 ** 3),
+  };
+  const info = await readDeviceInfo({
+    platform: 'linux',
+    architecture: 'x64',
+    memoryBytes: 64 * 1024 ** 3,
+    env: {},
+    read: async file => sysfs[file] || '',
+    run: async () => { throw new Error('ENOENT'); },
+  });
+  assert.equal(info.gpus.length, 1);
+  assert.equal(info.gpus[0].name, 'AMD Radeon RX 7900 XTX');
+  assert.equal(info.gpus[0].vramBytes, 24 * 1024 ** 3);
+  assert.equal(info.gpus[0].vramFreeBytes, 22 * 1024 ** 3);
+  assert.equal(info.gpus[0].vramProvenance, 'measured');
 });
 
 test('Linux companions identify the host OS rather than the Docker base image', async () => {

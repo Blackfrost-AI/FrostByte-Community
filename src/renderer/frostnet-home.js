@@ -54,7 +54,7 @@ export function createFrostnetHome({ api, toast, getState, goTab, openRecipeInSe
     const verified = creator.verified ? ' <span class="fn-verified" title="Bound publisher key">✓</span>' : '';
     const bytes = Number(row.totalBytes || 0);
     const fit = bytes > 0 ? fitHint(bytes, memoryBytes()) : null;
-    const fitBadge = fit ? `<span class="hf-fit fit-${fit.cls}" title="${esc(fit.title)}">${esc(fit.label)}</span>` : '';
+    const fitBadge = fit ? `<span class="hf-tag fit-${esc(fit.level)}" title="${esc(fit.detail || fit.text)}">${esc(fit.text)}</span>` : '';
     return `<div class="fn-home-card" role="button" tabindex="0" data-home-recipe="${esc(row.id)}" data-home-pubkey="${esc(row.publisher || '')}">
       <div class="fn-home-card-title">${esc(row.title || row.id)}</div>
       <div class="fn-home-card-meta">
@@ -200,7 +200,41 @@ export function createFrostnetHome({ api, toast, getState, goTab, openRecipeInSe
     serverFollows = Array.isArray(result.data?.follows) ? result.data.follows : [];
   }
 
+  function renderPreservationAndWire() {
+    const pres = state().preservation || {};
+    const wireEl = document.getElementById('fn-home-wire-list');
+    if (wireEl) {
+      const events = Array.isArray(pres.wireFeed) ? pres.wireFeed : [];
+      wireEl.innerHTML = events.length
+        ? events.slice(0, 12).map(ev => `<div class="fn-wire-row">
+            <span class="hf-tag wire-${esc(ev.tier || 'neutral')}">${esc(ev.kind === 'orb' ? 'Orb' : ev.kind === 'rescued' ? 'Rescued' : ev.kind === 'attestation' ? 'Verified' : 'Seeding')}</span>
+            <strong class="fn-wire-title">${esc(ev.title)}</strong>
+            <span class="hf-help">${esc(ev.detail)}${ev.size > 0 ? ` · ${esc(fmtBytes(ev.size))}` : ''}</span>
+          </div>`).join('')
+        : '<p class="hf-help">No live swarm events yet. Share a verified model from My Models or join the AEON Orb index in Settings.</p>';
+    }
+    const impactEl = document.getElementById('fn-home-impact-body');
+    if (impactEl) {
+      const imp = pres.impact;
+      if (!imp) {
+        impactEl.innerHTML = '<p class="hf-help">Seed open-source weights to track your verifiable preservation impact.</p>';
+      } else {
+        impactEl.innerHTML = `<div class="fn-impact-card">
+          <div class="fn-impact-rank"><span class="hf-tag fit-good">${esc(imp.rank)}</span> <strong>${esc(imp.totalBytesServedFormatted)} served</strong></div>
+          <p class="hf-help">${imp.modelsKeptAlive} kept alive · ${imp.endangeredKeptAlive} endangered${imp.rescuedCount ? ` · ${imp.rescuedCount} rescued` : ''}</p>
+          <p class="hf-help">${esc(pres.plan?.summary || '')}</p>
+          <button class="btn sm" id="fn-copy-impact">Copy impact line</button>
+        </div>`;
+        document.getElementById('fn-copy-impact')?.addEventListener('click', async () => {
+          try { if (await api.copyText(imp.shareableLine)) toast?.('Preservation impact copied.'); }
+          catch { toast?.('Could not copy impact line.', 'error'); }
+        });
+      }
+    }
+  }
+
   async function load({ refresh = false } = {}) {
+    renderPreservationAndWire();
     if (loading) return;
     loading = true;
     setStatus('Loading FrostNet…');
@@ -270,5 +304,5 @@ export function createFrostnetHome({ api, toast, getState, goTab, openRecipeInSe
     });
   }
 
-  return { wire, load, renderMigrateBanner, get lastFeed() { return lastFeed; } };
+  return { wire, load, renderMigrateBanner, renderPreservationAndWire, get lastFeed() { return lastFeed; } };
 }

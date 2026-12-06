@@ -1,3 +1,66 @@
+# FrostByte 3.3.3 — Hardware-Fit Engine, Model Safety Passport, Open-AI Preservation & Team Governance
+
+FrostByte 3.3.3 delivers a major leap for local open-source AI discovery,
+cryptographic model safety, swarm preservation, personal mesh pairing, and
+open-core team governance — while keeping all public discovery, P2P transfers,
+Hardware-Fit, Safety Passports, Personal Mesh, and Preservation 100% free.
+
+## Added
+
+- **Geometry-Aware Hardware-Fit Engine & Multi-Device Router:** Real VRAM and
+  Apple Silicon unified GPU working-set detection across macOS, Linux
+  (NVIDIA/AMD), and Windows, paired with a pure zero-dependency fit engine
+  covering GQA/MQA/MHA/MLA/sliding-window/hybrid-SSM and MoE memory math,
+  interactive `4K–128K` context and `FP16 | Q8 | Q4` KV cache selectors, and
+  one-click `Best on [Device]` routing.
+- **Measured Local `llama-bench` Throughput & Zero-Copy Runner Bridges:**
+  Hash-verified bundled `llama-bench` benchmarking in My Models (with
+  directory-fingerprint verification caching), zero-copy APFS clone / hardlink
+  export to LM Studio, Modelfile registration for Ollama, EXL3/TabbyAPI serve
+  recipes, and a drop-in Python `frostbyte-hub` shim.
+- **Allowlisted Hugging Face WebSeeds & Canonical Cross-Machine Swarms:**
+  Deterministic piece lengths and canonical torrent naming so independent peers
+  and IPFS/BitTorrent mirrors converge on one swarm, backed by allowlisted
+  `VerifiedHfWebSeed` HTTPS acceleration on pinned revisions.
+- **Model Safety Passport & OpenSSF Model Signing (OMS v1.0):** Offline
+  verification of OpenSSF Sigstore DSSE bundles (`model.sig`), GGUF Jinja2 chat
+  template SSTI detection, streaming Zip64 (>4 GiB PyTorch `.pt`/`.bin`)
+  scanning, explicit `.py` (`trust_remote_code`) warnings, and worker-thread
+  format scanning so multi-GB scans never stall the UI.
+- **Keep Open AI Alive (Preservation Autopilot & Seeder Impact):** Extinction
+  Risk & Swarm Health badges (`Rescued · Upstream Gone`, `Endangered`,
+  `Vulnerable`, `Healthy`, `Abundant`), configurable Preservation Autopilot
+  storage/schedule budgets, non-transferable Seeder Impact stats, and a live
+  "Fresh on the Wire" feed.
+- **Hash-Pinned Quant Verification & Signed Attestations:** One-click GGUF
+  template/BOS-EOS/coherence smoke verification (`frostbyte.attestation.v1`)
+  pinned to exact SHA-256 and signed with Ed25519 publisher identities.
+- **Zero-Config Personal Mesh Pairing:** Read-only Tailscale tailnet and
+  WireGuard endpoint detection with domain-separated Ed25519-signed
+  `frostbyte-pair://v1/` invite codes and offline inline SVG QR codes.
+- **Open-Core Team Governance & AI Lab Seedbox Kits:** Declarative supply-chain
+  governance policies (require OMS, ban pickle/`.py`, SPDX license allowlists,
+  private LAN/WireGuard swarms), tamper-evident hash-chained compliance audit
+  logs (JSONL/CSV), turnkey AI Lab day-one BitTorrent + IPFS release seedbox
+  kits, plus expanded `frostbyte` CLI and `frostbyte-mcp` tools.
+
+## Fixed
+
+- Packaged macOS `llama-runtime.json` resolution in `Contents/Resources`,
+  restoring bundled `llama-server` and `llama-bench` in installed builds.
+- Hub update-feed Ed25519 key pinning (explicit env pin + TOFU persistence).
+- Linux multi-GPU `nvidia-smi` detection loop, FrostNet home `fitHint` badges,
+  and CLI/MCP Hugging Face search/info argument signatures.
+
+## Verification
+
+- Full unit and integration suites, Python `frostbyte-hub` shim tests,
+  Playwright Electron desktop E2E, packaged native startup/lifecycle smoke,
+  production dependency audit, and `release:check` pass.
+- Packaged macOS, Windows, and Linux artifacts are built from one frozen source
+  commit and verified against `SHA256SUMS-3.3.3` and its detached publisher
+  signature before the website is updated.
+
 # FrostByte 3.0.0 — Recovery, Accessibility, and Transfer Reliability
 
 FrostByte 3.0.0 focuses on making the everyday app more resilient and easier to

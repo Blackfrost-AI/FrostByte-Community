@@ -4,13 +4,25 @@
  * No auto-transfer: transfer_start returns an intent for user confirmation (mirrors src/main/transfers).
  */
 import { createHubClient } from '../main/hub-client.js';
-import { hfSearch, hfModelInfo } from '../main/hf.js';
+import { hfSearch, hfModelInfo, hfModelConfig } from '../main/hf.js';
 import { buildHfOptions } from '../renderer/hf-options.js';
+import { groupVariants } from '../renderer/hf-variants.js';
+import { readDeviceInfo } from '../main/device-info.js';
+import { parseConfigGeometry, deviceMemoryPools } from '../shared/model-fit.js';
+import { Store } from '../main/store.js';
 import { serveOptions } from '../shared/serve-recipes.js';
+import { analyzeFileSafety } from '../main/format-safety.js';
+import { verifyOmsBundle } from '../main/oms-verify.js';
+import { listFolderFiles } from '../main/integrity-service.js';
+import { buildSafetyPassport } from '../shared/safety-passport.js';
+import { PreservationService } from '../main/preservation-service.js';
+import { detectMeshStatus } from '../main/mesh-pairing.js';
+import { GovernanceService } from '../main/governance-service.js';
+import { prepareLabSeedboxKit } from '../main/seedbox-kit.js';
 import { validateRecipe } from '../shared/recipe-manifest.js';
 import { checkUpdates } from '../main/hub-updates.js';
 import { createInterface } from 'node:readline';
-import { readFileSync } from 'node:fs';
+import { readFileSync, lstatSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -29,6 +41,14 @@ const SERVER_VERSION = packageVersion();
 
 const tools = [
   { name: 'hub_search', description: 'Search Hub for models/recipes (exact, quant-preserving).', inputSchema: { type: 'object', properties: { q: { type: 'string' }, kind: { type: 'string' }, quant: { type: 'string' }, limit: { type: 'number' } }, required: [] } },
+  { name: 'hardware_info', description: 'Inspect local machine CPU, RAM, discrete GPU VRAM, and Apple/DGX unified GPU working-set pools with provenance.', inputSchema: { type: 'object', properties: {}, required: [] } },
+  { name: 'model_fit', description: 'Evaluate geometry-aware hardware fit (weights + KV cache + offload split) for a Hugging Face model on this computer.', inputSchema: { type: 'object', properties: { repoId: { type: 'string' }, contextLength: { type: 'number' }, kvCacheQuant: { type: 'string', enum: ['fp16', 'q8_0', 'q4_0'] } }, required: ['repoId'] } },
+  { name: 'local_library', description: 'List models already downloaded or shared in the local FrostByte library.', inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: [] } },
+  { name: 'model_safety_passport', description: 'Inspect a local model file or folder and return its 5-pillar Model Safety Passport (format safety, GGUF Jinja2, Zip64, .py trust_remote_code, OpenSSF OMS v1.0).', inputSchema: { type: 'object', properties: { targetPath: { type: 'string' } }, required: ['targetPath'] } },
+  { name: 'preservation_status', description: 'Return local Preservation Autopilot policy, swarm extinction-risk counts, and non-transferable Seeder Impact.', inputSchema: { type: 'object', properties: {}, required: [] } },
+  { name: 'mesh_status', description: 'Inspect read-only Tailscale tailnet peers and private local Personal Mesh pairing endpoints.', inputSchema: { type: 'object', properties: {}, required: [] } },
+  { name: 'governance_check', description: 'Evaluate a local model directory against supply-chain governance policies (OMS signature, pickle ban, .py ban, SPDX license allowlist) and return audit status.', inputSchema: { type: 'object', properties: { targetPath: { type: 'string' }, license: { type: 'string' }, requireOmsSignature: { type: 'boolean' }, blockPythonCode: { type: 'boolean' }, allowedLicenses: { type: 'array', items: { type: 'string' } } }, required: ['targetPath'] } },
+  { name: 'seedbox_plan', description: 'Generate an AI Lab day-one BitTorrent + IPFS release seedbox manifest and SHA256SUMS for a local model folder.', inputSchema: { type: 'object', properties: { targetDir: { type: 'string' }, repoId: { type: 'string' }, revision: { type: 'string' }, license: { type: 'string' } }, required: ['targetDir'] } },
   { name: 'hf_search', description: 'Search Hugging Face models with full file tree and grouped checkpoint options.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, limit: { type: 'number' } }, required: ['query'] } },
   { name: 'hf_model_options', description: 'Inspect a Hugging Face repository and return auto-bundled checkpoint/quant options (all shards + companion files) and serve recipes.', inputSchema: { type: 'object', properties: { repoId: { type: 'string' }, target: { type: 'string' }, localPath: { type: 'string' } }, required: ['repoId'] } },
   { name: 'recipe_get', description: 'Fetch a signed recipe manifest by id.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] } },
@@ -50,12 +70,122 @@ async function handleTool(name, args) {
     const res = await client.search({ q: args.q, kind: args.kind, quant: args.quant, limit: args.limit });
     return { content: [{ type: 'text', text: JSON.stringify(res?.data ?? res, null, 2) }] };
   }
+  if (name === 'hardware_info') {
+    const hardware = await readDeviceInfo();
+    return { content: [{ type: 'text', text: JSON.stringify({ hardware, pools: deviceMemoryPools(hardware) }, null, 2) }] };
+  }
+  if (name === 'model_fit') {
+    const token = process.env.HF_TOKEN || undefined;
+    const contextLength = Number(args.contextLength) || 8192;
+    const kvCacheQuant = args.kvCacheQuant || 'fp16';
+    const [hardware, info, rawConfig] = await Promise.all([
+      readDeviceInfo(),
+      hfModelInfo(args.repoId, { token }),
+      hfModelConfig(args.repoId, { token }),
+    ]);
+    const geometry = rawConfig ? parseConfigGeometry(rawConfig, info) : null;
+    const options = buildHfOptions(info.files || []);
+    const groups = groupVariants(options, info, { device: hardware, geometry, contextLength, kvCacheQuant });
+    const variants = groups.flatMap(g => g.items.map(item => ({
+      family: g.id, label: item.option.label, quant: item.quant, bytes: item.option.bytes, recommended: item.recommended, fit: item.fit,
+    })));
+    return { content: [{ type: 'text', text: JSON.stringify({ id: info.id, sha: info.sha, device: hardware.name, pools: deviceMemoryPools(hardware), geometry, variants }, null, 2) }] };
+  }
+  if (name === 'local_library') {
+    const store = new Store();
+    const q = String(args.query || '').trim().toLowerCase();
+    const items = [...(store.state.downloadedItems || []), ...(store.getLibrary() || [])]
+      .filter(row => !q || `${row.name || ''} ${row.repoId || ''} ${row.path || ''}`.toLowerCase().includes(q))
+      .slice(0, 200)
+      .map(row => ({ id: row.id || row.infohash, name: row.name, repoId: row.repoId || '', path: row.path, size: row.size || 0 }));
+    return { content: [{ type: 'text', text: JSON.stringify({ count: items.length, items }, null, 2) }] };
+  }
+  if (name === 'model_safety_passport') {
+    const abs = path.resolve(String(args.targetPath || ''));
+    const stat = lstatSync(abs);
+    const rootDir = stat.isDirectory() ? abs : path.dirname(abs);
+    const files = stat.isDirectory() ? await listFolderFiles(abs) : [{ path: path.basename(abs), size: stat.size }];
+    const risky = [], unknown = [], pythonFiles = [];
+    let sawSafe = false;
+    for (const f of files) {
+      const a = await analyzeFileSafety(path.join(rootDir, f.path));
+      if (a.format === 'python' || /\.py$/i.test(f.path)) pythonFiles.push(f.path);
+      if (a.verdict === 'risky-format') risky.push(f.path);
+      else if (a.verdict === 'safe-format') sawSafe = true;
+      else unknown.push(f.path);
+    }
+    const formatVerdict = risky.length ? 'risky-format' : (unknown.length || !sawSafe) ? 'unknown' : 'safe-format';
+    const oms = await verifyOmsBundle(rootDir);
+    const passport = buildSafetyPassport({
+      integrity: { status: 'done', format: formatVerdict, risky, unknown, upstream: null, pythonFiles, oms },
+      oms,
+      pythonFiles,
+    });
+    return { content: [{ type: 'text', text: JSON.stringify({ path: abs, passport, oms }, null, 2) }] };
+  }
+  if (name === 'preservation_status') {
+    const store = new Store();
+    const svc = new PreservationService(store);
+    const snap = svc.snapshot({
+      library: store.getLibrary(),
+      inventory: store.state.downloadedItems || [],
+      integritySnapshot: store.state.aeonIntegrity || {},
+    });
+    return { content: [{ type: 'text', text: JSON.stringify(snap, null, 2) }] };
+  }
+  if (name === 'mesh_status') {
+    const status = await detectMeshStatus();
+    return { content: [{ type: 'text', text: JSON.stringify(status, null, 2) }] };
+  }
+  if (name === 'governance_check') {
+    const abs = path.resolve(String(args.targetPath || ''));
+    const stat = lstatSync(abs);
+    const rootDir = stat.isDirectory() ? abs : path.dirname(abs);
+    const files = stat.isDirectory() ? await listFolderFiles(abs) : [{ path: path.basename(abs), size: stat.size }];
+    const risky = [], unknown = [], pythonFiles = [];
+    let sawSafe = false;
+    for (const f of files) {
+      const a = await analyzeFileSafety(path.join(rootDir, f.path));
+      if (a.format === 'python' || /\.py$/i.test(f.path)) pythonFiles.push(f.path);
+      if (a.verdict === 'risky-format') risky.push(f.path);
+      else if (a.verdict === 'safe-format') sawSafe = true;
+      else unknown.push(f.path);
+    }
+    const formatVerdict = risky.length ? 'risky-format' : (unknown.length || !sawSafe) ? 'unknown' : 'safe-format';
+    const oms = await verifyOmsBundle(rootDir);
+    const passport = buildSafetyPassport({
+      integrity: { status: 'done', format: formatVerdict, risky, unknown, upstream: null, pythonFiles, oms },
+      oms,
+      pythonFiles,
+      license: args.license || '',
+    });
+    const store = new Store();
+    const gov = new GovernanceService(store);
+    const policy = {
+      ...gov.getPolicy(),
+      enabled: true,
+      ...(args.requireOmsSignature !== undefined ? { requireOmsSignature: Boolean(args.requireOmsSignature) } : {}),
+      ...(args.blockPythonCode !== undefined ? { blockPythonCode: Boolean(args.blockPythonCode) } : {}),
+      ...(Array.isArray(args.allowedLicenses) ? { allowedLicenses: args.allowedLicenses } : {}),
+    };
+    const evaluation = gov.evaluate({ modelName: path.basename(abs), passport, integrity: { format: formatVerdict, pythonFiles }, oms, license: args.license || '', policy }, { log: false });
+    return { content: [{ type: 'text', text: JSON.stringify({ path: abs, evaluation, passport, audit: gov.verifyAuditChain() }, null, 2) }] };
+  }
+  if (name === 'seedbox_plan') {
+    const kit = await prepareLabSeedboxKit({
+      targetDir: path.resolve(String(args.targetDir || '')),
+      repoId: args.repoId || '',
+      revision: args.revision || '',
+      license: args.license || '',
+    });
+    return { content: [{ type: 'text', text: JSON.stringify(kit, null, 2) }] };
+  }
   if (name === 'hf_search') {
-    const results = await hfSearch(args.query || '', { limit: args.limit || 10 });
+    const results = await hfSearch(String(args.query || ''), { limit: Number(args.limit) || 10, token: process.env.HF_TOKEN || undefined });
     return { content: [{ type: 'text', text: JSON.stringify(results, null, 2) }] };
   }
   if (name === 'hf_model_options') {
-    const info = await hfModelInfo(args.repoId, { token: process.env.HF_TOKEN || '' });
+    const info = await hfModelInfo(args.repoId, { token: process.env.HF_TOKEN || undefined });
     const options = buildHfOptions(info.files || []);
     const serve = serveOptions(info, { target: args.target === 'spark' ? 'spark' : 'local', localPath: args.localPath || '', includeAlternatives: true });
     return { content: [{ type: 'text', text: JSON.stringify({ id: info.id, sha: info.sha, options, serve }, null, 2) }] };

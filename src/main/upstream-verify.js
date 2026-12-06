@@ -39,13 +39,18 @@ export function upstreamRepoFromSource(source) {
  * inventory row: {path: root, files: [{relative, size}], card}. Fetcher and
  * hasher are injectable for tests; defaults are the real HF + streaming hash. */
 export async function verifyAgainstUpstream(item, { getUpstreamHashes = fetchUpstreamHashes, sha256File = hashFile, signal } = {}) {
-  const unknown = (compared = 0, missing = 0, repoId) => ({ verdict: 'unknown', compared, missing, mismatches: [], ...(repoId ? { repoId } : {}) });
+  const unknown = (compared = 0, missing = 0, repoId, extra = {}) => ({ verdict: 'unknown', compared, missing, mismatches: [], ...(repoId ? { repoId } : {}), ...extra });
   const repo = upstreamRepoFromSource(item?.card?.source);
   const files = Array.isArray(item?.files) ? item.files : [];
   if (!repo || !item?.path || !files.length) return unknown();
   let upstream;
   try { upstream = await getUpstreamHashes(repo.repoId, { revision: repo.revision, signal }); }
-  catch { return unknown(0, 0, repo.repoId); } // 404 / gated / offline: no anchor, honest unknown
+  catch (err) {
+    // 404 / gated / offline: honest unknown, while tagging genuine 404 removals so
+    // Preservation badges can highlight Rescued (deleted upstream) models.
+    const gone = err?.status === 404 || err?.statusCode === 404 || /\b404\b/.test(String(err?.message || ''));
+    return unknown(0, 0, repo.repoId, gone ? { upstreamGone: true } : {});
+  }
   if (!(upstream instanceof Map)) return unknown(0, 0, repo.repoId);
 
   let compared = 0, missing = 0, unreadable = 0;

@@ -25,7 +25,32 @@ const MAX_ZIP_ENTRIES = 10_000;
 const MAX_HEADER_BYTES = 32 * 1024 * 1024;       // practical header ceiling; a 100MB JSON.parse would block the main process
 const MAX_GGUF_META_BYTES = 64 * 1024 * 1024;    // KV walk budget
 const MAX_GGUF_STRING = 8 * 1024 * 1024;
+const MAX_CHAT_TEMPLATE_INSPECT = 256 * 1024;
 const MAX_COUNT = 1_000_000;
+
+/**
+ * Inspect a GGUF `tokenizer.chat_template` Jinja2 string for known server-side
+ * template injection (SSTI) / Python object-escape payloads that can execute
+ * arbitrary code in Python-based Jinja2 loaders (transformers, vLLM, etc.).
+ */
+const DANGEROUS_JINJA_PATTERNS = [
+  { re: /\b__(?:class|mro|subclasses|globals|builtins|import|base|bases|dict|init|reduce|reduce_ex|getattribute)__\b/i, label: 'Python dunder introspection' },
+  { re: /\b(?:cycler|joiner|namespace|lipsum)\s*\.\s*(?:__init__|__globals__)/i, label: 'Jinja2 gadget chain' },
+  { re: /\b(?:os\s*\.\s*(?:system|popen|exec\w*|spawn\w*)|subprocess\s*\.\s*(?:Popen|run|call|check_output)|builtins\s*\.\s*(?:eval|exec|__import__))\b/i, label: 'direct command/code execution call' },
+  { re: /(?:\|\s*attr\s*\(\s*['"]__(?:class|globals|builtins|init|subclasses|mro)__['"]\s*\))/i, label: 'Jinja2 attr() dunder escape' },
+];
+
+export function inspectJinjaChatTemplate(template) {
+  if (typeof template !== 'string' || !template) return [];
+  const findings = [];
+  for (const { re, label } of DANGEROUS_JINJA_PATTERNS) {
+    const match = re.exec(template);
+    if (match) {
+      findings.push(finding('template', `GGUF chat template contains dangerous Jinja2 construct (${label}: "${match[0].slice(0, 60)}").`));
+    }
+  }
+  return findings;
+}
 const MAX_FINDINGS = 20;
 const MAX_STACK = 100_000;
 const MAX_LINE = 1024 * 1024;
@@ -150,15 +175,38 @@ async function checkGguf(reader) {
     if (width === undefined) throw new Error('unknown metadata type');
     await skip(width);
   };
+  const templateFindings = [];
+  const readKey = async () => {
+    const keyLen = await len();
+    if (keyLen <= 256) {
+      if (pos + keyLen > reader.size || pos + keyLen > 24 + MAX_GGUF_META_BYTES) throw new Error('metadata out of bounds');
+      const key = (await reader.at(pos, keyLen)).toString('utf8');
+      pos += keyLen;
+      return key;
+    }
+    await skip(keyLen);
+    return '';
+  };
   try {
     for (let i = 0; i < kvs; i++) {
-      const keyLen = await len(); await skip(keyLen);
+      const key = await readKey();
       const type = (await reader.at(pos, 4)).readUInt32LE(0); pos += 4;
-      await value(type);
+      if (type === 8 && (key === 'tokenizer.chat_template' || key.startsWith('tokenizer.chat_template.'))) {
+        const n = await len();
+        if (pos + n > reader.size || pos + n > 24 + MAX_GGUF_META_BYTES) throw new Error('metadata out of bounds');
+        if (n <= MAX_CHAT_TEMPLATE_INSPECT) {
+          const tpl = (await reader.at(pos, n)).toString('utf8');
+          templateFindings.push(...inspectJinjaChatTemplate(tpl));
+        }
+        pos += n;
+      } else {
+        await value(type);
+      }
     }
   } catch (error) {
     return result('unknown', 'gguf', [finding('structure', `GGUF metadata walk failed: ${error.message}.`)]);
   }
+  if (templateFindings.length) return result('risky-format', 'gguf', templateFindings);
   return result('safe-format', 'gguf');
 }
 
@@ -343,6 +391,219 @@ function inspectNpy(bytes) {
   return {}; // numeric dtype: data-only payload
 }
 
+/** Parse a Zip64 Extended Information Extra Field (0x0001) per APPNOTE 4.5.3. */
+function parseZip64Extra(extraBuf, { needUsize, needCsize, needOffset }) {
+  let pos = 0;
+  while (pos + 4 <= extraBuf.length) {
+    const headerId = extraBuf.readUInt16LE(pos);
+    const dataSize = extraBuf.readUInt16LE(pos + 2);
+    pos += 4;
+    if (pos + dataSize > extraBuf.length) break;
+    if (headerId === 0x0001) {
+      let cur = pos;
+      const take64 = () => {
+        if (cur + 8 > pos + dataSize) throw new Error('truncated zip64 extra field');
+        const v = Number(extraBuf.readBigUInt64LE(cur));
+        cur += 8;
+        if (!Number.isSafeInteger(v) || v < 0) throw new Error('zip64 value exceeds safe integer range');
+        return v;
+      };
+      return {
+        usize: needUsize ? take64() : null,
+        csize: needCsize ? take64() : null,
+        localOffset: needOffset ? take64() : null,
+      };
+    }
+    pos += dataSize;
+  }
+  throw new Error('zip64 sentinel without matching 0x0001 extra field');
+}
+
+/**
+ * Streaming Zip / Zip64 reader over a bounded positional `Reader`.
+ * Handles multi-GB (>4 GiB) PyTorch `.pt`/`.bin` Zip64 checkpoints without
+ * buffering tensor blobs into RAM while preserving every CD↔local anti-evasion check.
+ */
+async function zipPickleStreamsFromReader(reader) {
+  const streams = [];
+  let totalInflated = 0;
+  const addStream = buf => {
+    if (streams.length >= MAX_ZIP_PICKLE_STREAMS) throw new Error('too many pickle streams in zip');
+    totalInflated += buf.length;
+    if (totalInflated > MAX_PICKLE_SCAN_BYTES) throw new Error('zip pickle streams exceed the scan budget');
+    streams.push(buf);
+  };
+
+  if (reader.size < 22) throw new Error('zip archive truncated');
+  const tailLen = Math.min(reader.size, 65536 + 22);
+  const tailStart = reader.size - tailLen;
+  const tail = await reader.at(tailStart, tailLen);
+  const eocdRel = tail.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (eocdRel < 0 || eocdRel + 22 > tail.length) throw new Error('zip end-of-central-directory missing');
+  const eocdPos = tailStart + eocdRel;
+  const commentLen = tail.readUInt16LE(eocdRel + 20);
+  if (eocdPos + 22 + commentLen !== reader.size) throw new Error('trailing bytes after zip end-of-central-directory');
+
+  let diskNum = tail.readUInt16LE(eocdRel + 4);
+  let cdDisk = tail.readUInt16LE(eocdRel + 6);
+  let diskTotal = tail.readUInt16LE(eocdRel + 8);
+  let total = tail.readUInt16LE(eocdRel + 10);
+  let cdSize = tail.readUInt32LE(eocdRel + 12);
+  let cdOffset = tail.readUInt32LE(eocdRel + 16);
+  let cdEndExpected = eocdPos;
+
+  // Check for Zip64 EOCD Locator immediately preceding EOCD.
+  const hasZip64Sentinel = diskNum === 0xffff || cdDisk === 0xffff || diskTotal === 0xffff
+    || total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff;
+  if (eocdPos >= 20) {
+    const loc = await reader.at(eocdPos - 20, 20);
+    if (loc.readUInt32LE(0) === 0x07064b50) {
+      const z64Disk = loc.readUInt32LE(4);
+      const z64Offset = Number(loc.readBigUInt64LE(8));
+      const z64TotalDisks = loc.readUInt32LE(16);
+      if (z64Disk !== 0 || z64TotalDisks !== 1) throw new Error('multi-disk zip64 not supported');
+      if (!Number.isSafeInteger(z64Offset) || z64Offset < 0 || z64Offset + 56 > eocdPos - 20) {
+        throw new Error('zip64 EOCD offset out of bounds');
+      }
+      const z64 = await reader.at(z64Offset, 56);
+      if (z64.readUInt32LE(0) !== 0x06064b50) throw new Error('zip64 EOCD signature invalid');
+      const z64RecordSize = Number(z64.readBigUInt64LE(4));
+      if (!Number.isSafeInteger(z64RecordSize) || z64Offset + 12 + z64RecordSize !== eocdPos - 20) {
+        throw new Error('zip64 EOCD size disagrees with locator position');
+      }
+      diskNum = z64.readUInt32LE(16);
+      cdDisk = z64.readUInt32LE(20);
+      diskTotal = Number(z64.readBigUInt64LE(24));
+      total = Number(z64.readBigUInt64LE(32));
+      cdSize = Number(z64.readBigUInt64LE(40));
+      cdOffset = Number(z64.readBigUInt64LE(48));
+      if (![diskTotal, total, cdSize, cdOffset].every(v => Number.isSafeInteger(v) && v >= 0)) {
+        throw new Error('zip64 EOCD field exceeds safe integer range');
+      }
+      cdEndExpected = z64Offset;
+    } else if (hasZip64Sentinel) {
+      throw new Error('zip64 sentinel present without zip64 locator');
+    }
+  } else if (hasZip64Sentinel) {
+    throw new Error('zip64 sentinel present without zip64 locator');
+  }
+
+  if (diskNum !== 0 || cdDisk !== 0) throw new Error('multi-disk zip not supported');
+  if (diskTotal !== total) throw new Error('zip disk entry count disagrees');
+  if (total > MAX_ZIP_ENTRIES) throw new Error('too many zip entries');
+  if (cdSize > MAX_HEADER_BYTES) throw new Error('zip central directory exceeds header budget');
+  if (cdOffset + cdSize !== cdEndExpected) throw new Error('zip central directory does not end at EOCD');
+
+  const cdBuf = await reader.at(cdOffset, cdSize);
+  let cdPos = 0;
+  let cdCount = 0;
+  const cdEntries = [];
+  const seenOffsets = new Set();
+
+  while (cdPos + 46 <= cdBuf.length && cdBuf.readUInt32LE(cdPos) === 0x02014b50) {
+    if (++cdCount > MAX_ZIP_ENTRIES) throw new Error('too many zip entries');
+    const flags = cdBuf.readUInt16LE(cdPos + 8);
+    const method = cdBuf.readUInt16LE(cdPos + 10);
+    let csize = cdBuf.readUInt32LE(cdPos + 20);
+    let usize = cdBuf.readUInt32LE(cdPos + 24);
+    const nameLen = cdBuf.readUInt16LE(cdPos + 28);
+    const extraLen = cdBuf.readUInt16LE(cdPos + 30);
+    const commentLen = cdBuf.readUInt16LE(cdPos + 32);
+    let localOffset = cdBuf.readUInt32LE(cdPos + 42);
+    if (flags & 1) throw new Error('encrypted zip entry');
+    if (flags & 8) throw new Error('zip data descriptor not supported');
+    if (cdPos + 46 + nameLen + extraLen + commentLen > cdBuf.length) throw new Error('truncated central directory entry');
+    const name = cdBuf.toString('utf8', cdPos + 46, cdPos + 46 + nameLen);
+    const extra = cdBuf.subarray(cdPos + 46 + nameLen, cdPos + 46 + nameLen + extraLen);
+    if (usize === 0xffffffff || csize === 0xffffffff || localOffset === 0xffffffff) {
+      const z64 = parseZip64Extra(extra, {
+        needUsize: usize === 0xffffffff,
+        needCsize: csize === 0xffffffff,
+        needOffset: localOffset === 0xffffffff,
+      });
+      if (z64.usize !== null) usize = z64.usize;
+      if (z64.csize !== null) csize = z64.csize;
+      if (z64.localOffset !== null) localOffset = z64.localOffset;
+    }
+    if (seenOffsets.has(localOffset)) throw new Error('zip central directory claims an unknown or duplicate local entry');
+    seenOffsets.add(localOffset);
+    cdEntries.push({ flags, method, csize, usize, name, localOffset });
+    cdPos += 46 + nameLen + extraLen + commentLen;
+  }
+  if (cdPos !== cdBuf.length) throw new Error('zip central directory does not end at EOCD');
+  if (cdCount !== total) throw new Error('zip central directory disagrees with local entries');
+
+  // Verify every local header in file order with strict contiguity (no hidden entries or gaps).
+  cdEntries.sort((a, b) => a.localOffset - b.localOffset);
+  let expectedOffset = 0;
+  for (const entry of cdEntries) {
+    if (entry.localOffset !== expectedOffset) {
+      throw new Error('zip central directory disagrees with local entries');
+    }
+    if (entry.localOffset + 30 > cdOffset) throw new Error('truncated zip entry');
+    const lh = await reader.at(entry.localOffset, 30);
+    if (lh.readUInt32LE(0) !== 0x04034b50) throw new Error('zip central directory claims an unknown or duplicate local entry');
+    const lFlags = lh.readUInt16LE(6);
+    const lMethod = lh.readUInt16LE(8);
+    let lCsize = lh.readUInt32LE(18);
+    let lUsize = lh.readUInt32LE(22);
+    const lNameLen = lh.readUInt16LE(26);
+    const lExtraLen = lh.readUInt16LE(28);
+    if (lFlags & 1) throw new Error('encrypted zip entry');
+    if (lFlags & 8) throw new Error('zip data descriptor not supported');
+    const dataStart = entry.localOffset + 30 + lNameLen + lExtraLen;
+    if (dataStart > cdOffset) throw new Error('truncated zip entry');
+    const lVar = await reader.at(entry.localOffset + 30, lNameLen + lExtraLen);
+    const lName = lVar.toString('utf8', 0, lNameLen);
+    const lExtra = lVar.subarray(lNameLen);
+    if (lUsize === 0xffffffff || lCsize === 0xffffffff) {
+      const z64 = parseZip64Extra(lExtra, {
+        needUsize: lUsize === 0xffffffff,
+        needCsize: lCsize === 0xffffffff,
+        needOffset: false,
+      });
+      if (z64.usize !== null) lUsize = z64.usize;
+      if (z64.csize !== null) lCsize = z64.csize;
+    }
+    if (lFlags !== entry.flags || lMethod !== entry.method || lCsize !== entry.csize || lUsize !== entry.usize || lName !== entry.name) {
+      throw new Error('zip central directory disagrees with local header');
+    }
+    if (dataStart + entry.csize > cdOffset) throw new Error('truncated zip entry');
+    expectedOffset = dataStart + entry.csize;
+
+    const isPkl = /\.pkl$/i.test(entry.name);
+    const isNpy = /\.npy$/i.test(entry.name);
+    if (!isPkl && !isNpy) continue;
+
+    if (entry.csize > MAX_PICKLE_SCAN_BYTES || entry.usize > MAX_PICKLE_SCAN_BYTES) {
+      throw new Error('zip pickle streams exceed the scan budget');
+    }
+    const raw = await reader.at(dataStart, entry.csize);
+    let memberBytes;
+    if (entry.method === 0) {
+      memberBytes = raw;
+    } else if (entry.method === 8) {
+      try {
+        memberBytes = zlib.inflateRawSync(raw, { maxOutputLength: MAX_PICKLE_SCAN_BYTES - totalInflated + 1 });
+      } catch (error) {
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') throw new Error('zip pickle streams exceed the scan budget');
+        throw error;
+      }
+    } else {
+      throw new Error(`unsupported zip compression ${entry.method}`);
+    }
+    if (isPkl) {
+      addStream(memberBytes);
+    } else if (isNpy) {
+      const npy = inspectNpy(memberBytes);
+      if (npy.objectStream) addStream(npy.objectStream);
+      else if (npy.finding) throw new Error(npy.finding);
+    }
+  }
+  if (expectedOffset !== cdOffset) throw new Error('zip central directory disagrees with local entries');
+  return streams;
+}
+
 /** Torch >= 1.6 saves a zip archive whose code lives in data.pkl. Walk every
  * pickle entry; stored and deflate entries only, everything else is unknown. */
 function zipPickleStreams(bytes) {
@@ -444,6 +705,28 @@ async function checkPickleFamily(reader, { extensionRoute = false } = {}) {
   // extension is authority enough to attempt the walk (it fails closed on
   // garbage); without that hint we stay unknown to avoid text-file noise.
   if (!looksZip && !looksPickle && !looksNpy && !looksCompressed && !extensionRoute) return result('unknown', 'pickle', [finding('structure', 'File does not look like a pickle or torch zip; renamed or unsupported container.')]);
+  // Streaming Zip / Zip64 path: inspect PyTorch .pt/.bin archives of arbitrary size (>4 GiB)
+  // without buffering raw tensor blobs into RAM.
+  if (looksZip) {
+    let streams;
+    try { streams = await zipPickleStreamsFromReader(reader); }
+    catch (error) {
+      const budget = /scan budget/.test(error.message);
+      return result('unknown', 'pickle', [finding(budget ? 'size' : 'structure', `Zip container could not be inspected: ${error.message}.`)]);
+    }
+    if (!streams.length) return result('unknown', 'pickle', [finding('structure', 'Zip container holds no pickle stream to inspect.')]);
+    const findings = [];
+    let verdict = 'safe-format';
+    for (const stream of streams) {
+      let walked;
+      try { walked = walkPickle(stream); }
+      catch (error) { walked = { verdict: 'unknown', findings: [finding('structure', `Pickle walk failed: ${error.message}.`)] }; }
+      findings.push(...walked.findings);
+      if (walked.verdict === 'risky-format') verdict = 'risky-format';
+      else if (walked.verdict === 'unknown' && verdict === 'safe-format') verdict = 'unknown';
+    }
+    return result(verdict, 'pickle', findings);
+  }
   if (reader.size > MAX_PICKLE_SCAN_BYTES) {
     return result('unknown', 'pickle', [finding('size', `Pickle-family file is too large to scan (${reader.size} bytes > ${MAX_PICKLE_SCAN_BYTES} cap).`)]);
   }
@@ -539,6 +822,9 @@ export async function analyzeFileSafety(filePath) {
     const looksCompressed = head.length >= 2 && ((head[0] === 0x1f && head[1] === 0x8b) || (head[0] === 0x78 && (head[1] === 0x01 || head[1] === 0x9c || head[1] === 0xda)));
     if (looksZip || looksPickle || looksNpy || looksCompressed) return await checkPickleFamily(reader, { extensionRoute: extFormat === 'pickle' });
     if (extFormat === 'pickle') return await checkPickleFamily(reader, { extensionRoute: true });
+    if (ext === '.py') {
+      return result('unknown', 'python', [finding('remote-code', 'Executable Python source (.py) — executes only if your loader enables trust_remote_code=True.')]);
+    }
     return result('unknown', 'unknown', [finding('structure', `No structural check exists for "${ext || 'extensionless'}" files.`)]);
   } catch (error) {
     return result('unknown', extFormat, [finding('read', `File could not be read: ${error.code || error.message}.`)]);

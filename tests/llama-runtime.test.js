@@ -305,3 +305,35 @@ test('llamaManifestRoot prefers a packaged Resources manifest and falls back to 
   await fs.writeFile(path.join(dir, 'llama-runtime.json'), '{}');
   assert.equal(llamaManifestRoot(dir), dir);
 });
+
+test('verifyLlamaRuntime loads llama-runtime.json directly from packaged Resources root without a build/ subdir', async t => {
+  const resDir = await fs.mkdtemp(path.join(os.tmpdir(), 'frostbyte-llama-pkg-'));
+  t.after(() => fs.rm(resDir, { recursive: true, force: true }));
+  const runtimeDir = path.join(resDir, 'llama-runtime');
+  await fs.mkdir(runtimeDir, { recursive: true });
+  const serverBytes = Buffer.from('#!/bin/sh\necho ok\n');
+  const benchBytes = Buffer.from('#!/bin/sh\necho []\n');
+  await fs.writeFile(path.join(runtimeDir, 'llama-server'), serverBytes, { mode: 0o755 });
+  await fs.writeFile(path.join(runtimeDir, 'llama-bench'), benchBytes, { mode: 0o755 });
+  const hash = b => createHash('sha256').update(b).digest('hex');
+  const platform = `${process.platform}-${process.arch}`;
+  const manifest = {
+    schemaVersion: 1, tag: 'b-pkg',
+    platforms: {
+      [platform]: {
+        archiveSha256: 'a'.repeat(64),
+        server: 'llama-server',
+        files: { 'llama-server': hash(serverBytes), 'llama-bench': hash(benchBytes) },
+        links: {},
+      },
+    },
+  };
+  await fs.writeFile(path.join(resDir, 'llama-runtime.json'), JSON.stringify(manifest));
+  await fs.writeFile(path.join(runtimeDir, 'runtime.json'), JSON.stringify({ tag: 'b-pkg', archiveSha256: 'a'.repeat(64) }));
+  const root = llamaManifestRoot(resDir);
+  assert.equal(root, resDir);
+  const result = verifyLlamaRuntime({ root, platform, resourcesPath: resDir });
+  assert.equal(result.available, true);
+  assert.equal(result.server, path.join(runtimeDir, 'llama-server'));
+  assert.equal(result.bench, path.join(runtimeDir, 'llama-bench'));
+});

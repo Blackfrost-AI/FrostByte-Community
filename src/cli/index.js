@@ -5,12 +5,25 @@
  * Auth: `frostbyte login` stores Hub JWT via OS keychain pattern (env fallback for CI).
  */
 import { createHubClient } from '../main/hub-client.js';
-import { hfSearch, hfModelInfo } from '../main/hf.js';
+import { hfSearch, hfModelInfo, hfModelConfig, hfDownloadFile } from '../main/hf.js';
 import { buildHfOptions } from '../renderer/hf-options.js';
+import { groupVariants } from '../renderer/hf-variants.js';
+import { readDeviceInfo } from '../main/device-info.js';
+import { parseConfigGeometry, deviceMemoryPools, formatGiB } from '../shared/model-fit.js';
+import { exportToOllama, exportToLmStudio, detectLocalRunners } from '../main/runner-bridge.js';
+import { analyzeFileSafety } from '../main/format-safety.js';
+import { verifyOmsBundle } from '../main/oms-verify.js';
+import { listFolderFiles } from '../main/integrity-service.js';
+import { buildSafetyPassport } from '../shared/safety-passport.js';
+import { verifyAndBenchmarkQuant } from '../main/quant-verify.js';
+import { LlamaBenchService } from '../main/llama-bench.js';
+import { detectMeshStatus, createMeshPairingInvite, verifyMeshInviteUri } from '../main/mesh-pairing.js';
+import { evaluateModelAgainstPolicy } from '../shared/org-policy.js';
+import { prepareLabSeedboxKit } from '../main/seedbox-kit.js';
 import { serveOptions } from '../shared/serve-recipes.js';
 import { validateRecipe } from '../shared/recipe-manifest.js';
 import { checkUpdates } from '../main/hub-updates.js';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, lstatSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -28,11 +41,24 @@ function packageVersion() {
 const USAGE = `frostbyte — Hub + offline bundle CLI
 
 Usage:
+  frostbyte hw [--json]
+  frostbyte fit <owner/repo> [--ctx 8192] [--kv fp16|q8_0|q4_0] [--json]
   frostbyte search "<query>" [--limit 10] [--json]
   frostbyte hf search "<query>" [--limit 10] [--json]
   frostbyte hf info <owner/repo> [--json]
   frostbyte hf options <owner/repo> [--json]
+  frostbyte hf pull <owner/repo> [--quant Q4_K_M] [--to <dir>] [--json]
   frostbyte hf serve <owner/repo> [--target local|spark] [--local-path <dir>] [--json]
+  frostbyte bridge detect [--json]
+  frostbyte bridge ollama <model-path> [--name <tag>] [--dry-run] [--json]
+  frostbyte bridge lmstudio <model-path> [--repo <owner/repo>] [--dir <models-dir>] [--json]
+  frostbyte passport <model-path> [--json]
+  frostbyte verify <gguf-path> [--no-smoke] [--json]
+  frostbyte mesh status [--json]
+  frostbyte mesh invite [--host <host>] [--ttl 15] [--svg <file>] [--json]
+  frostbyte mesh verify <frostbyte-pair-uri> [--json]
+  frostbyte policy check <model-path> [--require-oms] [--block-py] [--licenses apache-2.0,mit] [--json]
+  frostbyte seedbox prepare <model-dir> [--repo <owner/repo>] [--rev <sha>] [--out <dir>] [--json]
   frostbyte recipe show <id> [--json]
   frostbyte recipe pull <id> --to <dir>
   frostbyte recipe validate <id> | --file <path>
@@ -82,7 +108,7 @@ function positionals(args, valueFlags) {
   return out;
 }
 
-const VALUE_FLAGS = new Set(['--limit', '--file', '--to', '--out', '--dir', '--port', '--feed', '--installed', '--engine', '--version', '--token', '--host', '--target', '--local-path']);
+const VALUE_FLAGS = new Set(['--limit', '--file', '--to', '--out', '--dir', '--port', '--feed', '--installed', '--engine', '--version', '--token', '--host', '--target', '--local-path', '--ctx', '--kv', '--quant', '--name', '--repo', '--ttl', '--svg', '--licenses', '--license', '--rev', '--org']);
 
 function print(obj, json) {
   if (json) console.log(JSON.stringify(obj, null, 2));
@@ -128,6 +154,92 @@ async function main() {
     process.exit(0);
   }
 
+  if (cmd === 'hw') {
+    const hw = await readDeviceInfo();
+    const pools = deviceMemoryPools(hw);
+    if (json) { print({ hardware: hw, pools }, true); return; }
+    console.log(`${hw.name} (${hw.platform}/${hw.architecture})`);
+    console.log(`  CPU: ${hw.chip || 'Unknown'} (${hw.cpuCores || hw.logicalCpuCount || '?'} cores)`);
+    console.log(`  RAM: ${formatGiB(hw.memoryBytes)}`);
+    for (const gpu of hw.gpus || []) {
+      const vram = gpu.vramBytes ? ` · ${formatGiB(gpu.vramBytes)} VRAM (${gpu.vramProvenance || 'declared'})` : '';
+      console.log(`  GPU: ${gpu.name}${vram}${gpu.computeCap ? ` · CC ${gpu.computeCap}` : ''}`);
+    }
+    if (pools.mode === 'unified') {
+      console.log(`  GPU Pool: ${formatGiB(pools.gpuPoolBytes)} unified working-set cap (${pools.gpuProvenance})`);
+    }
+    return;
+  }
+
+  if (cmd === 'fit') {
+    const repoId = pos[1];
+    if (!repoId) { console.error('fit <owner/repo> [--ctx 8192] [--kv fp16|q8_0|q4_0]'); process.exit(2); }
+    requireNetwork(offline, 'fit');
+    const token = flagValue(args, '--token', process.env.HF_TOKEN || '') || undefined;
+    const contextLength = Number(flagValue(args, '--ctx', 8192)) || 8192;
+    const kvCacheQuant = flagValue(args, '--kv', 'fp16');
+    const [hw, info, rawConfig] = await Promise.all([
+      readDeviceInfo(),
+      hfModelInfo(repoId, { token }),
+      hfModelConfig(repoId, { token }),
+    ]);
+    const geometry = rawConfig ? parseConfigGeometry(rawConfig, info) : null;
+    const options = buildHfOptions(info.files || []);
+    const groups = groupVariants(options, info, { device: hw, geometry, contextLength, kvCacheQuant });
+    const summary = {
+      repoId: info.id,
+      sha: info.sha,
+      device: { name: hw.name, pools: deviceMemoryPools(hw) },
+      geometry,
+      contextLength,
+      kvCacheQuant,
+      variants: groups.flatMap(g => g.items.map(item => ({
+        family: g.id,
+        label: item.option.label,
+        quant: item.quant,
+        bytes: item.option.bytes,
+        recommended: item.recommended,
+        fit: item.fit,
+      }))),
+    };
+    if (json) { print(summary, true); return; }
+    console.log(`${info.id} @ ${info.sha?.slice(0, 8) || 'main'} on ${hw.name} (ctx=${Math.round(contextLength / 1024)}K, kv=${kvCacheQuant.toUpperCase()})`);
+    if (geometry) console.log(`Geometry: ${geometry.attentionType.toUpperCase()} · ${geometry.numLayers}L${geometry.moe ? ` · MoE ${geometry.moe.activeExperts}/${geometry.moe.totalExperts}` : ''}`);
+    for (const row of summary.variants) {
+      const star = row.recommended ? '*' : ' ';
+      console.log(` ${star} [${row.family.toUpperCase()}] ${row.label} (${formatGiB(row.bytes)}) — ${row.fit?.text || 'Unknown'}`);
+    }
+    return;
+  }
+
+  if (cmd === 'bridge') {
+    if (sub === 'detect') {
+      const runners = await detectLocalRunners();
+      print(runners, true);
+      return;
+    }
+    if (sub === 'ollama') {
+      const targetPath = pos[2];
+      if (!targetPath) { console.error('bridge ollama <model-path> [--name <tag>] [--dry-run]'); process.exit(2); }
+      const modelTag = flagValue(args, '--name', '');
+      const dryRun = args.includes('--dry-run');
+      const res = await exportToOllama({ targetPath, modelTag, execute: !dryRun });
+      print(res, true);
+      return;
+    }
+    if (sub === 'lmstudio') {
+      const targetPath = pos[2];
+      if (!targetPath) { console.error('bridge lmstudio <model-path> [--repo <owner/repo>] [--dir <models-dir>]'); process.exit(2); }
+      const repoId = flagValue(args, '--repo', '');
+      const lmStudioModelsDir = flagValue(args, '--dir', '');
+      const res = await exportToLmStudio({ targetPath, repoId, lmStudioModelsDir });
+      print(res, true);
+      return;
+    }
+    console.error('Unknown bridge command: ' + sub);
+    process.exit(2);
+  }
+
   if (cmd === 'search') {
     const q = pos.slice(1).join(' ');
     if (!q) { console.error('search "<query>"'); process.exit(2); }
@@ -140,13 +252,13 @@ async function main() {
   }
 
   if (cmd === 'hf') {
-    const token = flagValue(args, '--token', process.env.HF_TOKEN || '');
+    const token = flagValue(args, '--token', process.env.HF_TOKEN || '') || undefined;
     if (sub === 'search') {
       const q = pos.slice(2).join(' ');
       if (!q) { console.error('hf search "<query>"'); process.exit(2); }
       requireNetwork(offline, 'hf search');
       const limit = Number(flagValue(args, '--limit', 15));
-      const results = await hfSearch(q, { limit });
+      const results = await hfSearch(q, { limit, token });
       print(results, true);
       return;
     }
@@ -167,6 +279,30 @@ async function main() {
       print({ id: info.id, sha: info.sha, options }, true);
       return;
     }
+    if (sub === 'pull') {
+      const repoId = pos[2];
+      if (!repoId) { console.error('hf pull <owner/repo> [--quant Q4_K_M] [--to <dir>]'); process.exit(2); }
+      requireNetwork(offline, 'hf pull');
+      const quant = flagValue(args, '--quant', '');
+      const outDir = path.resolve(flagValue(args, '--to', path.join(process.cwd(), repoId.replace('/', '--'))));
+      const info = await hfModelInfo(repoId, { token });
+      const options = buildHfOptions(info.files || []).filter(o => !o.incomplete && !o.auxiliary);
+      const chosen = quant
+        ? options.find(o => o.label.toLowerCase().includes(quant.toLowerCase()) || o.detail.toLowerCase().includes(quant.toLowerCase()))
+        : options[0];
+      if (!chosen) { console.error(`No matching checkpoint variant found in ${repoId}${quant ? ` for "${quant}"` : ''}.`); process.exit(2); }
+      mkdirSync(outDir, { recursive: true });
+      const downloaded = [];
+      for (const relPath of chosen.paths) {
+        const dest = path.join(outDir, ...relPath.split('/'));
+        mkdirSync(path.dirname(dest), { recursive: true });
+        const meta = info.files.find(f => f.path === relPath);
+        await hfDownloadFile({ repoId: info.id, revision: info.sha || 'main', filePath: relPath, dest, approvedRoot: outDir, token, expectedSha256: meta?.sha256 || undefined });
+        downloaded.push({ path: relPath, dest });
+      }
+      print({ ok: true, repoId: info.id, revision: info.sha || 'main', variant: chosen.label, directory: outDir, files: downloaded }, true);
+      return;
+    }
     if (sub === 'serve') {
       const repoId = pos[2];
       if (!repoId) { console.error('hf serve <owner/repo>'); process.exit(2); }
@@ -179,6 +315,176 @@ async function main() {
       return;
     }
     console.error('Unknown hf command: ' + sub);
+    process.exit(2);
+  }
+
+  if (cmd === 'passport') {
+    const target = pos[1];
+    if (!target) { console.error('passport <model-path>'); process.exit(2); }
+    const abs = path.resolve(target);
+    const stat = lstatSync(abs);
+    let files;
+    let rootDir;
+    if (stat.isDirectory()) {
+      rootDir = abs;
+      files = await listFolderFiles(abs);
+    } else if (stat.isFile()) {
+      rootDir = path.dirname(abs);
+      files = [{ path: path.basename(abs), size: stat.size }];
+    } else {
+      console.error('Model path must be a regular file or directory.');
+      process.exit(2);
+    }
+    const risky = [], unknown = [], pythonFiles = [];
+    let sawSafe = false;
+    for (const f of files) {
+      const a = await analyzeFileSafety(path.join(rootDir, f.path));
+      if (a.format === 'python' || /\.py$/i.test(f.path)) pythonFiles.push(f.path);
+      if (a.verdict === 'risky-format') risky.push(f.path);
+      else if (a.verdict === 'safe-format') sawSafe = true;
+      else unknown.push(f.path);
+    }
+    const formatVerdict = risky.length ? 'risky-format' : (unknown.length || !sawSafe) ? 'unknown' : 'safe-format';
+    const oms = await verifyOmsBundle(rootDir);
+    const passport = buildSafetyPassport({
+      integrity: { status: 'done', format: formatVerdict, risky, unknown, upstream: null, pythonFiles, oms },
+      oms,
+      pythonFiles,
+    });
+    if (json) { print({ path: abs, passport, oms }, true); return; }
+    console.log(`Model Safety Passport: ${passport.badge} (${passport.grade})`);
+    for (const c of passport.checks) console.log(`  [${c.status.toUpperCase()}] ${c.label}: ${c.detail}`);
+    return;
+  }
+
+  if (cmd === 'verify') {
+    const target = pos[1];
+    if (!target) { console.error('verify <gguf-path>'); process.exit(2); }
+    const noSmoke = args.includes('--no-smoke');
+    const hw = await readDeviceInfo();
+    const bench = new LlamaBenchService({ deviceName: hw.name || 'CLI' });
+    const res = await verifyAndBenchmarkQuant({
+      targetPath: path.resolve(target),
+      llamaBench: bench,
+      hardwareLabel: [hw.name, hw.chip].filter(Boolean).join(' · '),
+      runLiveSmoke: !noSmoke,
+    });
+    if (json) { print(res, true); return; }
+    console.log(`${res.summary}`);
+    console.log(`SHA-256: ${res.sha256}`);
+    for (const c of res.checks) console.log(`  [${c.pass ? 'PASS' : 'FAIL'}] ${c.id}: ${c.detail}`);
+    return;
+  }
+
+  if (cmd === 'mesh') {
+    if (sub === 'status') {
+      const m = await detectMeshStatus();
+      if (json) { print(m, true); return; }
+      console.log(`Preferred mesh host: ${m.preferredHost || 'none'} (${m.preferredKind})`);
+      console.log(`Tailscale: ${m.tailscale.running ? `running (${m.tailscale.peers.length} peers)` : m.tailscale.installed ? 'installed (stopped)' : 'not installed'}`);
+      for (const p of m.tailscale.peers.slice(0, 16)) {
+        console.log(`  ${p.online ? '●' : '○'} ${p.hostName} · ${p.connectHost} (${p.os})`);
+      }
+      return;
+    }
+    if (sub === 'invite') {
+      const m = await detectMeshStatus();
+      const host = flagValue(args, '--host', m.preferredHost);
+      if (!host) { console.error('No private LAN, WireGuard, or Tailscale host detected. Pass --host <private-ip-or-ts-dns>.'); process.exit(2); }
+      const ttlMinutes = Number(flagValue(args, '--ttl', '15')) || 15;
+      const svgOut = flagValue(args, '--svg', '');
+      const invite = createMeshPairingInvite({ host, deviceName: m.hostname, meshKind: m.preferredKind, sshUser: m.username, ttlMinutes });
+      if (svgOut) writeFileSync(path.resolve(svgOut), invite.qrSvg, 'utf8');
+      if (json) { print({ ...invite, ...(svgOut ? { svgFile: path.resolve(svgOut) } : {}) }, true); return; }
+      console.log(`Invite URI (${invite.meshKind}, expires ${new Date(invite.expiresAt * 1000).toISOString()}):`);
+      console.log(invite.uri);
+      if (svgOut) console.log(`QR SVG written to ${path.resolve(svgOut)}`);
+      return;
+    }
+    if (sub === 'verify') {
+      const uri = pos[2];
+      if (!uri) { console.error('mesh verify <frostbyte-pair-uri>'); process.exit(2); }
+      const verified = verifyMeshInviteUri(uri);
+      if (json) { print(verified, true); return; }
+      console.log(`${verified.valid ? 'VALID' : 'INVALID'}: ${verified.deviceName} → ${verified.host}:${verified.port} (${verified.meshKind}) · ${verified.reason}`);
+      if (!verified.valid) process.exit(1);
+      return;
+    }
+    console.error('Unknown mesh command: ' + sub + ' (use: mesh status | invite | verify)');
+    process.exit(2);
+  }
+
+  if (cmd === 'policy') {
+    if (sub === 'check') {
+      const target = pos[2];
+      if (!target) { console.error('policy check <model-path>'); process.exit(2); }
+      const abs = path.resolve(target);
+      const stat = lstatSync(abs);
+      const rootDir = stat.isDirectory() ? abs : path.dirname(abs);
+      const files = stat.isDirectory() ? await listFolderFiles(abs) : [{ path: path.basename(abs), size: stat.size }];
+      const risky = [], unknown = [], pythonFiles = [];
+      let sawSafe = false;
+      for (const f of files) {
+        const a = await analyzeFileSafety(path.join(rootDir, f.path));
+        if (a.format === 'python' || /\.py$/i.test(f.path)) pythonFiles.push(f.path);
+        if (a.verdict === 'risky-format') risky.push(f.path);
+        else if (a.verdict === 'safe-format') sawSafe = true;
+        else unknown.push(f.path);
+      }
+      const formatVerdict = risky.length ? 'risky-format' : (unknown.length || !sawSafe) ? 'unknown' : 'safe-format';
+      const oms = await verifyOmsBundle(rootDir);
+      const passport = buildSafetyPassport({
+        integrity: { status: 'done', format: formatVerdict, risky, unknown, upstream: null, pythonFiles, oms },
+        oms,
+        pythonFiles,
+        license: flagValue(args, '--license', ''),
+      });
+      const result = evaluateModelAgainstPolicy({
+        modelName: path.basename(abs),
+        passport,
+        integrity: { format: formatVerdict, pythonFiles },
+        oms,
+        license: flagValue(args, '--license', ''),
+        policy: {
+          enabled: true,
+          orgName: flagValue(args, '--org', 'CLI Policy'),
+          requireOmsSignature: args.includes('--require-oms'),
+          blockPickleFormats: true,
+          blockPythonCode: args.includes('--block-py'),
+          allowedLicenses: flagValue(args, '--licenses', ''),
+        },
+      });
+      if (json) { print({ path: abs, result, passport }, true); }
+      else {
+        console.log(`${result.allowed ? 'ALLOWED' : 'BLOCKED'}: ${result.summary}`);
+        for (const v of result.violations) console.log(`  - [${v.rule}] ${v.detail}`);
+      }
+      if (!result.allowed) process.exit(1);
+      return;
+    }
+    console.error('Unknown policy command: ' + sub + ' (use: policy check <model-path>)');
+    process.exit(2);
+  }
+
+  if (cmd === 'seedbox') {
+    if (sub === 'prepare') {
+      const target = pos[2];
+      if (!target) { console.error('seedbox prepare <model-dir>'); process.exit(2); }
+      const kit = await prepareLabSeedboxKit({
+        targetDir: path.resolve(target),
+        repoId: flagValue(args, '--repo', ''),
+        revision: flagValue(args, '--rev', ''),
+        orgName: flagValue(args, '--org', ''),
+        license: flagValue(args, '--license', ''),
+        outDir: flagValue(args, '--out', ''),
+      });
+      if (json) { print(kit, true); return; }
+      console.log(`Lab Seedbox Kit ready: ${kit.manifest.swarm.canonicalName} (${kit.manifest.swarm.fileCount} files, pieceLength=${kit.manifest.swarm.pieceLength})`);
+      console.log(`Safety: ${kit.manifest.safety.readyForPublicSwarm ? 'PASS' : 'BLOCKED'} · OMS: ${kit.manifest.safety.omsVerdict}`);
+      if (kit.written.length) console.log(`Wrote to ${kit.outDir}: ${kit.written.join(', ')}`);
+      return;
+    }
+    console.error('Unknown seedbox command: ' + sub + ' (use: seedbox prepare <model-dir>)');
     process.exit(2);
   }
 

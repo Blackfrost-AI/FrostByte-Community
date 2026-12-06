@@ -1,6 +1,6 @@
 # Community development and releases
 
-Current Community version: **3.0.0**, licensed under Apache-2.0. The default
+Current Community version: **3.3.3**, licensed under Apache-2.0. The default
 checkout and packaging identity are Community. Founders is retired and private.
 See [VERSIONING.md](VERSIONING.md) for provenance and immutable artifacts and
 [RELEASE-NOTES.md](RELEASE-NOTES.md) for the current product release.
@@ -17,7 +17,7 @@ skips website-only checks.
 
 ## Licensing
 
-FrostByte Community 3.0.0 uses Apache-2.0 in `LICENSE`.
+FrostByte Community 3.3.3 uses Apache-2.0 in `LICENSE`.
 `NOTICE` records attribution and historical-release boundaries. The npm metadata
 is `Apache-2.0` with `private: true` to prevent accidental package publication.
 Historical private Founders releases retain their original supplied license;
@@ -81,7 +81,7 @@ The canonical website is `frostbyte.si`, maintained in the separate
 this repository's GitHub Releases page. FrostNet community work is part of the
 product direction, not a separate deployment target.
 
-FrostByte Community 3.0.0 downloads require no invite, account, acceptance form or browser
+FrostByte Community 3.3.3 downloads require no invite, account, acceptance form or browser
 session. Keep the artifact bucket private: allowlisted files receive short-lived,
 generation-pinned URLs only after byte count and checksum metadata match.
 Publish the checksum list, detached signature and public key alongside the

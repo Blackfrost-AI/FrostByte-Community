@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createPublisherAccount, importPublisherAccount, unlockPublisherAccount, exportMnemonic, fingerprint, signPublication, signChallenge, signRecipe, signPeerBinding } from './publisher.js';
+import { createPublisherAccount, importPublisherAccount, unlockPublisherAccount, exportMnemonic, fingerprint, signPublication, signChallenge, signRecipe, signPeerBinding, signAttestation, signMeshInvite } from './publisher.js';
 import { normalizePublisherRecord } from './publisher-record.js';
 
 export const PUBLISHER_REVEAL_MS = 60_000;
@@ -144,6 +144,18 @@ export class PublisherManager {
   signRecipe(manifest) {
     if (!this.status().unlocked) throw new Error('Finish backup and unlock your publisher identity before signing.');
     return signRecipe(this.session, manifest);
+  }
+
+  /** Phase 2: sign a hash-pinned quant verification attestation. */
+  signAttestation(payload) {
+    if (!this.status().unlocked) throw new Error('Finish backup and unlock your publisher identity before signing.');
+    return signAttestation(this.session, payload);
+  }
+
+  /** Phase 2: sign a Personal Mesh pairing invite. */
+  signMeshInvite(invite) {
+    if (!this.status().unlocked) throw new Error('Finish backup and unlock your publisher identity before signing.');
+    return signMeshInvite(this.session, invite);
   }
 
   async clear() {

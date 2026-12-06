@@ -27,13 +27,20 @@ export function isMachO(bytes) {
 }
 
 export function llamaRuntimeManifest(root = repoRoot) {
-  return JSON.parse(fs.readFileSync(path.join(root, 'build/llama-runtime.json'), 'utf8'));
+  const direct = path.join(root, 'llama-runtime.json');
+  const candidate = fs.existsSync(direct) ? direct : path.join(root, 'build/llama-runtime.json');
+  return JSON.parse(fs.readFileSync(candidate, 'utf8'));
 }
 
 /** Verify the archive pin plus every extracted file before anything executes. */
 export function verifyLlamaRuntime({ root = repoRoot, platform = `${process.platform}-${process.arch}`, resourcesPath } = {}) {
-  const manifest = llamaRuntimeManifest(root);
-  const entry = manifest.platforms[platform];
+  let manifest;
+  try {
+    manifest = llamaRuntimeManifest(root);
+  } catch {
+    return { available: false, reason: 'manifest-missing' };
+  }
+  const entry = manifest?.platforms?.[platform];
   if (!entry) return { available: false, reason: 'unsupported-platform' };
   const candidates = [
     resourcesPath ? path.join(resourcesPath, 'llama-runtime') : null,
@@ -81,7 +88,15 @@ export function verifyLlamaRuntime({ root = repoRoot, platform = `${process.plat
       if (!ok) continue;
       const server = path.join(directory, entry.server);
       fs.accessSync(server, fs.constants.X_OK);
-      return { available: true, directory, server, tag: manifest.tag };
+      const benchCandidate = path.join(directory, 'llama-bench');
+      let bench = null;
+      try {
+        if (Object.hasOwn(entry.files, 'llama-bench')) {
+          fs.accessSync(benchCandidate, fs.constants.X_OK);
+          bench = benchCandidate;
+        }
+      } catch { bench = null; }
+      return { available: true, directory, server, bench, tag: manifest.tag };
     } catch { /* Missing or drifted runtime: fail closed, try the next candidate. */ }
   }
   return { available: false, reason: 'runtime-missing' };
