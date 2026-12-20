@@ -82,7 +82,7 @@
     "parse-torrent": "^11.0.24",
     "socks": "^2.8.10",
     "ssh2": "^1.17.0",
-    "undici": "^7.30.5",
+    "undici": "^8.12.2",
     "webtorrent": "^3.0.21"
   },
   "devDependencies": {
