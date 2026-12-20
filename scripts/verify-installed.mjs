@@ -183,7 +183,7 @@ try {
   check('discover view mounted', ui.discoverView);
   check('media grid mounts exactly once', ui.mediaGrids === 1, ui.mediaGrids);
   check('hf nav tab is labelled Search', ui.searchTabLabel === 'Search' && !ui.bareModelsNav, ui);
-  check('FrostNet nav marked coming soon', ui.frostnetNavDisabled && ui.frostnetSoonBadge === 'soon', ui);
+  check('FrostNet nav is enabled for the community home', !ui.frostnetNavDisabled, ui);
   check('FrostNet community home shown, duplicate search UI removed', ui.frostnetHome && ui.frostnetOpenSearch && ui.frostnetSearchUiRemoved, ui);
 
   const terms = await page.evaluate(async () => {
