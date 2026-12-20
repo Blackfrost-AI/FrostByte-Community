@@ -7,10 +7,35 @@ import ssh2 from 'ssh2';
 import { SPARK_PAIR_COMMAND, SPARK_RPC_COMMAND, pairingIdentity } from './spark-pairing.js';
 import { sanitizeSparkResponse } from './spark-schema.js';
 import { SPARK_HOSTD_COMMAND } from './spark-hostd.js';
+import { assertSparkNetworkAllowed } from './spark-egress.js';
+import { assertNetworkWorkAllowed } from './torrent-policy.js';
+export { setSparkEgressGuard, isSparkNetworkTransfer, assertSparkNetworkAllowed } from './spark-egress.js';
 const { Client, utils } = ssh2;
 const MAX_OUTPUT = 8 * 1024 ** 2;
 const MAX_ERROR_OUTPUT = 1024 * 1024;
 const MAX_INPUT = 12 * 1024 ** 2;
+const TRANSPORT_POLICY_CODES = new Set([
+  'FROSTBYTE_NETWORK_MIGRATION_REQUIRED',
+  'FROSTBYTE_NETWORK_RESTART_REQUIRED',
+  'FROSTBYTE_REMOTE_EGRESS_UNPROTECTED',
+]);
+
+/** Fail closed at the final transport boundary, after any asynchronous preflight. */
+export function assertSparkTransportAllowed(request) {
+  assertNetworkWorkAllowed();
+  assertSparkNetworkAllowed(request);
+}
+
+function checkSparkTransport(request, signal) {
+  // Policy errors retain their stable codes even when a policy-aware signal also
+  // reports aborted. Real cancellation is checked only after policy evaluation.
+  assertSparkTransportAllowed(request);
+  if (signal?.aborted) throw abortError();
+}
+
+function isTransportPolicyError(error) {
+  return TRANSPORT_POLICY_CODES.has(error?.code);
+}
 // Successful restrictions are cached by pairing identity AND a key digest so
 // re-pairing the same endpoint with a new key never inherits the old key's
 // unrestricted/restricted state. Entries are bounded and expire; failed probes
@@ -104,6 +129,7 @@ const connectError = error => {
 
 /** Obtain only the public host key. Authentication is rejected before any credentials are sent. */
 export function inspectSparkHost(profile, { signal, timeout = 15000 } = {}) {
+  assertSparkTransportAllowed({ action: 'spark:inspect-host' });
   const address = validateDirectProfile(profile);
   return new Promise((resolve, reject) => {
     const client = new Client();
@@ -117,7 +143,8 @@ export function inspectSparkHost(profile, { signal, timeout = 15000 } = {}) {
     signal?.addEventListener('abort', abort, { once: true });
     client.on('error', error => finish(connectError(error)));
     client.on('close', () => finish());
-    if (signal?.aborted) return abort();
+    try { checkSparkTransport({ action: 'spark:inspect-host' }, signal); }
+    catch (error) { return finish(error); }
     client.connect({ ...address, readyTimeout: timeout, hostVerifier: key => {
       keyInfo = { hostKey: key.toString('base64'), fingerprint: keyFingerprint(key), hostKeyType: utils.parseKey(key).type || 'SSH' };
       queueMicrotask(() => finish());
@@ -126,8 +153,20 @@ export function inspectSparkHost(profile, { signal, timeout = 15000 } = {}) {
   });
 }
 
+function sparkExecuteRequest(input) {
+  if (typeof input === 'string' && Buffer.byteLength(input) <= MAX_INPUT) {
+    try {
+      const request = JSON.parse(input);
+      if (request && typeof request === 'object' && !Array.isArray(request) && typeof request.action === 'string') return request;
+    } catch { /* Direct mode retains the transport's existing malformed-input behavior. */ }
+  }
+  return { action: 'spark:execute:unknown' };
+}
+
 /** Internal executor: callers supply fixed commands and put variable data on stdin. */
 export function sparkExecute(profile, command, { input, signal, onOutput, timeout = 40000 } = {}) {
+  const request = sparkExecuteRequest(input);
+  assertSparkTransportAllowed(request);
   const native = typeof profile === 'string' || profile?.mode === 'ssh';
   if (native) profile = { mode: 'ssh', host: validateSparkHost(typeof profile === 'string' ? profile : profile.host) };
   else validateDirectProfile(profile || {});
@@ -161,8 +200,11 @@ export function sparkExecute(profile, command, { input, signal, onOutput, timeou
       onOutput?.(text, isError ? 'stderr' : 'stdout');
     };
     signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) return abort();
+    try { checkSparkTransport(request, signal); }
+    catch (error) { return finish(error); }
     if (native) {
+      try { checkSparkTransport(request, signal); }
+      catch (error) { return finish(error); }
       child = spawn(sshExecutable, ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=8', '--', profile.host, command], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
       child.on('error', error => finish(error));
       child.stdout.on('data', data => output(data)); child.stderr.on('data', data => output(data, true));
@@ -173,20 +215,27 @@ export function sparkExecute(profile, command, { input, signal, onOutput, timeou
       let hostRejected = false;
       client.on('error', error => finish(hostRejected ? new Error('The device SSH identity changed. Verify the device and set up the connection again.') : connectError(error)));
       client.on('close', () => { if (!settled) finish(new Error('The device SSH connection closed.')); });
-      client.on('ready', () => client.exec(command, (error, stream) => {
+      client.on('ready', () => {
+        try { checkSparkTransport(request, signal); }
+        catch (error) { return finish(error); }
+        client.exec(command, (error, stream) => {
         if (error) return finish(error);
         stream.on('data', data => output(data)); stream.stderr.on('data', data => output(data, true));
         stream.on('error', error => finish(error)); stream.on('close', code => finish(null, code ?? 1));
         stream.end(input);
-      }));
-      client.connect({ ...validateDirectProfile(profile), password: profile.password, privateKey: profile.privateKey,
+        });
+      });
+      const connectOptions = { ...validateDirectProfile(profile), password: profile.password, privateKey: profile.privateKey,
         readyTimeout: Math.min(timeout, 20000), keepaliveInterval: 15000, keepaliveCountMax: 3,
         hostVerifier: key => {
           const expected = Buffer.from(profile.hostKey || '', 'base64');
           const valid = key.length === expected.length && timingSafeEqual(key, expected);
           hostRejected = !valid; return valid;
         },
-      });
+      };
+      try { checkSparkTransport(request, signal); }
+      catch (error) { return finish(error); }
+      client.connect(connectOptions);
     }
   });
 }
@@ -199,7 +248,8 @@ function parseSparkResult({ stdout, stderr, code }) {
   return result.data;
 }
 
-async function restrictedRpc(profile, request, options = {}) {
+async function restrictedRpc(profile, request, options = {}, transportRequest = request) {
+  checkSparkTransport(transportRequest, options.signal);
   return parseSparkResult(await sparkExecute(profile, SPARK_RPC_COMMAND, { ...options, input: encodeSparkRequest(request) }));
 }
 
@@ -211,52 +261,109 @@ function encodeSparkRequest(request) {
 }
 
 /** Upgrade beta.11-beta.15 app keys before using them for another operation. */
-async function ensureRestrictedPairing(profile, options = {}) {
+async function ensureRestrictedPairing(profile, options = {}, request = { action: 'pairing:ping' }) {
   const key = restrictedPairingKey(profile);
   if (!key) return false;
+  checkSparkTransport(request, options.signal);
   const cached = restrictedPairings.get(key);
   if (cached && !(cached instanceof Promise)) {
-    if (Date.now() - cached.at < RESTRICTED_TTL_MS) return true;
+    if (Date.now() - cached.at < RESTRICTED_TTL_MS) {
+      checkSparkTransport(request, options.signal);
+      return true;
+    }
     restrictedPairings.delete(key);
   }
   if (!restrictedPairings.has(key)) {
+    const controller = new AbortController();
     const task = (async () => {
       try {
-        const ping = sanitizeSparkResponse('pairing:ping', await restrictedRpc(profile, { action: 'pairing:ping' }, { signal: options.signal, timeout: 20000 }));
-        if (ping?.restricted === true) return true;
-      } catch { /* A legacy unrestricted key cannot run the RPC marker yet. */ }
+        const ping = sanitizeSparkResponse('pairing:ping', await restrictedRpc(profile, { action: 'pairing:ping' }, { signal: controller.signal, timeout: 20000 }, request));
+        if (ping?.restricted === true) {
+          checkSparkTransport(request, controller.signal);
+          return true;
+        }
+      } catch (error) {
+        // Only a genuine legacy RPC failure may enter migration. Policy, egress,
+        // and cancellation failures must never trigger another SSH operation.
+        if (isTransportPolicyError(error) || controller.signal.aborted) throw error;
+        checkSparkTransport(request, controller.signal);
+      }
+      checkSparkTransport(request, controller.signal);
       const migrated = await sparkExecute(profile, SPARK_PAIR_COMMAND, {
-        signal: options.signal, timeout: 20000,
+        signal: controller.signal, timeout: 20000,
         input: JSON.stringify({ action: 'migrate', publicKey: profile.publicKey }) + '\n',
       });
       if (migrated.code) throw new Error(migrated.stderr.trim() || 'Could not restrict the legacy FrostByte device key. Pair this device again.');
-      const ping = sanitizeSparkResponse('pairing:ping', await restrictedRpc(profile, { action: 'pairing:ping' }, { signal: options.signal, timeout: 20000 }));
+      const ping = sanitizeSparkResponse('pairing:ping', await restrictedRpc(profile, { action: 'pairing:ping' }, { signal: controller.signal, timeout: 20000 }, request));
       if (ping?.restricted !== true) throw new Error('The device did not confirm its restricted FrostByte key. Pair this device again.');
+      checkSparkTransport(request, controller.signal);
       return true;
     })();
+    // Share the operation, not any one caller's abort lifetime.
+    task.controller = controller; task.ownerSignal = options.signal; task.ownerAction = request.action; task.waiters = 0; task.settled = false;
+    task.then(
+      () => { task.settled = true; },
+      () => { task.settled = true; if (restrictedPairings.get(key) === task) restrictedPairings.delete(key); },
+    );
     if (restrictedPairings.size >= RESTRICTED_MAX_ENTRIES) {
       for (const [entryKey, entry] of restrictedPairings) {
         if (!(entry instanceof Promise)) { restrictedPairings.delete(entryKey); break; }
       }
     }
     restrictedPairings.set(key, task);
-    task.then(
-      () => { if (restrictedPairings.get(key) === task) restrictedPairings.set(key, { at: Date.now() }); },
-      () => { if (restrictedPairings.get(key) === task) restrictedPairings.delete(key); },
-    );
   }
-  await restrictedPairings.get(key);
+  const task = restrictedPairings.get(key);
+  task.waiters += 1;
+  let abort;
+  const cancelled = options.signal ? new Promise((resolve, reject) => {
+    abort = () => reject(abortError());
+    if (options.signal.aborted) abort();
+    else options.signal.addEventListener('abort', abort, { once: true });
+  }) : null;
+  // Cancel belongs to the chat start whose signal owns this preflight. Let that
+  // start's abort release cancel locally without cancelling other waiters.
+  let ownerAbort, ownerCancelled;
+  if (request.action === 'assistant:chat:cancel' && task.ownerAction === 'assistant:chat:start' && task.ownerSignal && task.ownerSignal !== options.signal) {
+    ownerCancelled = new Promise((resolve, reject) => {
+      ownerAbort = () => reject(abortError());
+      if (task.ownerSignal.aborted) ownerAbort();
+      else task.ownerSignal.addEventListener('abort', ownerAbort, { once: true });
+    });
+  }
+  try { await Promise.race([task, cancelled, ownerCancelled].filter(Boolean)); }
+  catch (error) {
+    // A shared task may reject with the first caller's abort. Re-evaluate this
+    // waiter's current policy so a gate flip keeps its coded failure closed.
+    checkSparkTransport(request, options.signal);
+    throw error;
+  }
+  finally {
+    if (abort) options.signal.removeEventListener('abort', abort);
+    if (ownerAbort) task.ownerSignal.removeEventListener('abort', ownerAbort);
+    task.waiters -= 1;
+    if (task.waiters === 0 && !task.settled) {
+      // Do not let a fresh caller join an already-aborted task during the
+      // rejection-handler microtask window. Identity checks protect replacements.
+      if (restrictedPairings.get(key) === task) restrictedPairings.delete(key);
+      task.controller.abort();
+    }
+  }
+  // Each waiter revalidates after shared preflight. Cache success only after this
+  // waiter's final check; a blocked waiter can never inherit an earlier approval.
+  checkSparkTransport(request, options.signal);
+  if (restrictedPairings.get(key) === task) restrictedPairings.set(key, { at: Date.now() });
   return true;
 }
 
 export async function sparkRequest(profile, request, options = {}) {
   if (!request || typeof request !== 'object' || Array.isArray(request) || typeof request.action !== 'string') throw new Error('Invalid companion request.');
+  assertSparkTransportAllowed(request);
   profile = normalizeManagedSparkProfile(profile);
   // Hashing model weights can take minutes. Model lifecycle requests also need
   // enough time for hostd's bounded Docker operation; status reads stay short.
   const sharing = request.action === 'ipfs:sharing' || request.action === 'seed' || request.action === 'hf:peer' || (request.action === 'inventory:sharing' && request.enabled === true);
   const requestTimeout = sharing || request.action === 'assistant:chat:start' ? { timeout: 30 * 60 * 1000 } : request.action === 'device:control' ? { timeout: 90_000 } : {};
-  const managed = await ensureRestrictedPairing(profile, options);
+  const managed = await ensureRestrictedPairing(profile, options, request);
   if (managed) {
     try {
       if (request.action === 'assistant:chat:start') {

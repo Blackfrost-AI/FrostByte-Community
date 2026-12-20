@@ -9,7 +9,7 @@ import WebConn from 'webtorrent/lib/webconn.js';
 import {
   hfFetchRange, hfModelInfo, hfStatFile, validateHfFilePath, validateHfRepoId,
 } from './hf.js';
-import { usePairedDiscovery } from './torrent.js';
+import { prepareTorrentForNetworkTeardown, usePairedDiscovery } from './torrent.js';
 import SafeTorrentStore, { validateLocalStorageRoot } from './safe-torrent-store.js';
 
 const active = new Set();
@@ -394,10 +394,11 @@ function writeManifest(file, value, boundary, expected) {
   }
 }
 
-function removeClientTorrent(client, infoHash) {
+function removeClientTorrent(client, torrent) {
+  prepareTorrentForNetworkTeardown(torrent);
   return new Promise((resolve, reject) => {
     try {
-      const result = client.remove(infoHash, { destroyStore: false }, error => error ? reject(error) : resolve());
+      const result = client.remove(torrent, { destroyStore: false }, error => error ? reject(error) : resolve());
       result?.catch?.(reject);
     } catch (error) { reject(error); }
   });
@@ -764,7 +765,7 @@ export async function downloadHybrid({ identity: identityValue, plan: planValue,
     torrent._hybridCleanup?.();
     onProgress({ phase: 'verifying', downloaded: identity.size, total: identity.size, speedBps: 0,
       hfBytes, peerBytes, resumedBytes: initialBytes, sourceMode: 'hybrid' });
-    await removeClientTorrent(client, torrent.infoHash);
+    await removeClientTorrent(client, torrent);
     torrent = null;
     signal.throwIfAborted();
     verifyLayout(boundary, fileName, { allowMissingData: false });
@@ -791,7 +792,7 @@ export async function downloadHybrid({ identity: identityValue, plan: planValue,
         try { checkpoint?.(); }
         finally {
           torrent._hybridCleanup?.();
-          if (await client.get(torrent.infoHash)) await removeClientTorrent(client, torrent.infoHash);
+          if (client.torrents.includes(torrent)) await removeClientTorrent(client, torrent);
         }
       }
     } finally { active.delete(activeKey); }

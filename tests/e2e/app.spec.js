@@ -74,6 +74,10 @@ test.describe.serial('FrostByte desktop end to end', () => {
     });
     await new Promise(resolve => tracker.listen(0, '127.0.0.1', resolve));
     const savedSettings = JSON.parse(fs.readFileSync(path.join(home, 'settings.json'), 'utf8'));
+    // This isolated user already completed tracker review; legacy nonempty
+    // extraTrackers without consent intentionally activates migration instead.
+    savedSettings.publicTrackers = true;
+    savedSettings.publicTrackersConsent = true;
     savedSettings.extraTrackers = `http://127.0.0.1:${tracker.address().port}/announce`;
     fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify(savedSettings));
     await launch();

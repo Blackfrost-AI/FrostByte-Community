@@ -15,6 +15,7 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { assertNetworkWorkAllowed } from './torrent-policy.js';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -106,7 +107,10 @@ export class QueueManager {
     const max = Number(this.getSettings().maxActiveDownloads);
     if (!(max > 0)) {
       // No limit configured: release anything the queue parked earlier.
-      for (const h of [...this.engine.autoQueued]) await this.engine.resume(h);
+      for (const h of [...this.engine.autoQueued]) {
+        assertNetworkWorkAllowed();
+        await this.engine.resume(h);
+      }
       return { active: this.countActive(), queued: 0 };
     }
 
@@ -128,6 +132,7 @@ export class QueueManager {
     for (const t of queuedNow.sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0))) {
       if (slots <= 0) break;
       if (t.done) continue; // finished while queued; seed-goal logic owns it now
+      assertNetworkWorkAllowed();
       await this.engine.resume(t.infoHash);
       slots--;
     }
@@ -200,10 +205,14 @@ export class UpnpManager {
     if (this.mappedPort === port && this.mappedProtocols.has('TCP')) return true;
     if (Date.now() < (this.retryAt || 0)) return false;
     this.pending = (async () => {
-      if (this.client) await this.destroyClient();
       try {
+        if (this.client) await this.destroyClient();
+        // Client destruction is an awaited teardown boundary. A gate opened
+        // during it must not release construction or a new TCP router request.
+        assertNetworkWorkAllowed();
         const c = this.client = new this.NatAPI({ upnpPermanentFallback: true });
         let tcpMapped;
+        assertNetworkWorkAllowed();
         try { tcpMapped = await c.map({ publicPort: port, privatePort: port, protocol: 'TCP' }); }
         catch (error) {
           // A lost response can leave a real router rule. Retain it as an
@@ -219,6 +228,9 @@ export class UpnpManager {
         // fact visible until an explicit unmap confirms its removal.
         this.mappedProtocols.add('TCP');
         this.mappedPort = port;
+        // TCP may have completed while the privacy gate opened. Do not start
+        // the second router request; the existing catch performs mapping cleanup.
+        assertNetworkWorkAllowed();
         let udpMapped;
         try { udpMapped = await c.map({ publicPort: port, privatePort: port, protocol: 'UDP' }); }
         catch (error) {

@@ -430,7 +430,19 @@
               <div class="card">
                 <h4>Extra trackers</h4>
                 <label class="slab" for="set-trackers">Extra trackers</label><textarea id="set-trackers" rows="3" placeholder="udp://tracker.opentrackr.org:1337/announce"></textarea>
-                <p class="note">Optional supported tracker: udp://tracker.opentrackr.org:1337/announce. Other tracker addresses are rejected to protect local networks.</p>
+                <p class="note">Optional approved trackers: udp://tracker.opentrackr.org:1337/announce and http://tracker.opentrackr.org:1337/announce. Other tracker addresses are rejected to protect local networks.</p>
+                <label class="check"><input type="checkbox" id="set-public-trackers" /> Announce to the curated OpenTrackr service for faster peer discovery</label>
+                <p class="note">Off by default. Enabling this discloses torrent info hashes and your IP address (or proxy exit address) to OpenTrackr. FrostByte asks for confirmation before saving this choice. Opting out stops existing announces immediately.</p>
+              </div>
+              <div class="card">
+                <h4>Optional SOCKS5 torrent proxy <span class="rr" data-for="set-torrent-proxy">restart required</span></h4>
+                <label class="slab" for="set-torrent-proxy">SOCKS5 proxy</label>
+                <input type="text" id="set-torrent-proxy" placeholder="127.0.0.1:9050" autocomplete="off" spellcheck="false" />
+                <p class="note">Route only this computer’s local BitTorrent peer TCP, metadata previews, HTTP(S) trackers and Hugging Face requests through a SOCKS5 proxy such as Tor (127.0.0.1:9050). Remote DNS is used. DHT, uTP, LSD and UDP/WebSocket trackers are disabled; inbound TCP is loopback-only; covered connections fail rather than using a direct fallback.</p>
+                <p class="note">Remote Spark transfer startup is blocked while enabled; stop existing remote activity yourself. Remote Spark companions, local/remote IPFS, Hub, updater traffic, other applications and OS DNS are not proxied. Interface/VPN binding is not in this release. Public OpenTrackr announces are off by default and require explicit opt-in. The proxy operator can observe traffic, and anonymity is not guaranteed. Proxy credentials in URLs are not supported. Changes take effect after restart.</p>
+                <div class="kv"><span class="k">Torrent egress</span><span class="v mono" id="con-torrent-network">—</span></div>
+                <p class="note" id="torrent-restart-notice" hidden>Restart required: existing transfers retain their previous reviewed policy and new network activity is blocked until restart.</p>
+                <div id="torrent-migration-notice" class="note" hidden>Networking and saved-transfer restore are paused because the saved network policy needs review.<br /><button type="button" class="btn" id="review-torrent-migration">Review network migration</button></div>
               </div>
             </div>
 

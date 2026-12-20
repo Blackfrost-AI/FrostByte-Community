@@ -19,7 +19,7 @@ import { canonicalTorrentName } from './canonical-torrent.js';
 import { validateHfWebSeedSpec } from './hf-webseed.js';
 import { Catalog, normalizeCatalogEntry } from './catalog.js';
 import { fetchCatalogJson, persistCatalogImport, validateCatalogUrl } from './catalog-import.js';
-import { Store } from './store.js';
+import { Store, PUBLIC_TRACKERS } from './store.js';
 import { readWindowState, saveWindowState } from './window-state.js';
 import { ConfirmationService } from './confirmations.js';
 import { IpfsTransfers } from './ipfs.js';
@@ -34,7 +34,7 @@ import { RateManager, QueueManager, SeedGoalManager, UpnpManager, moveCompleted,
   completionPathIdentity, sameCompletionIdentity, completionRecoveryDisposition,
   removeOwnedCompletionPathSync, sameLocalPath } from './managers.js';
 import { fetchCardImage } from './card-images.js';
-import { hfBrowse, hfFacets, hfRefs, hfModelInfo, hfReadme, hfModelConfig, hfWhoami, hfDownloadFile, hfStatFile, hfDestination, hfDestinationPathKeys, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfRepoId, HfAuthError, planHfRetry, sha256File } from './hf.js';
+import { hfBrowse, hfFacets, hfRefs, hfModelInfo, hfReadme, hfModelConfig, hfWhoami, hfDownloadFile, hfFetchRange, hfStatFile, hfDestination, hfDestinationPathKeys, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfRepoId, HfAuthError, planHfRetry, sha256File, setHfDispatcher } from './hf.js';
 import { parseConfigGeometry } from '../shared/model-fit.js';
 import { LlamaBenchService, trimBenchmarks, resolvePrimaryGguf } from './llama-bench.js';
 import { detectLocalRunners, exportToOllama, exportToLmStudio, unlinkLmStudioExport } from './runner-bridge.js';
@@ -52,7 +52,7 @@ import { createHfDownloadAuthorization, describeHfToken, describeSavedHfCredenti
 import { hfResumeRecordSnapshot, prepareHfResume, validateHfResumeIds } from './hf-resume.js';
 import { getHybridIdentity, downloadHybrid, identityKey } from './hf-hybrid.js';
 import { normalizeSource, inspectTorrent, readTorrent } from './torrent-source.js';
-import { sparkRequest, validateSparkHost, validateDirectProfile, keyFingerprint } from './spark.js';
+import { sparkRequest, validateSparkHost, validateDirectProfile, keyFingerprint, setSparkEgressGuard, isSparkNetworkTransfer } from './spark.js';
 import {
   modelarkRequest,
   resolveSocketPath,
@@ -119,7 +119,10 @@ import { TorrentDiscoveryAuthorizations } from './torrent-authorizations.js';
 import { classifyExternalUrl } from './external-links.js';
 import { allowDebugHfProbe, isAuthorizedAppIpc, lockDownAppWebContents, resolveAppAsset } from './app-protocol.js';
 import { approvedRevealPath } from './reveal-path.js';
-import { authenticatedHfRequestReview, catalogImportReview, clipboardWriteReview, deviceAccessRemovalReview, exactReviewText, externalUrlReview, hfCredentialChangeReview, hfDownloadReview, hfTokenValidationReview, localTorrentFileReview, pairedPeerEndpointsReview, pirateFaceBrowseReview, pirateFaceTermsReview, privacyAcceptanceReview, remoteHfDownloadReview, reviewLabel, secondNetworkReview, sensitiveSettingsReview, torrentDiscoveryReview } from './native-review.js';
+import { authenticatedHfRequestReview, catalogImportReview, clipboardWriteReview, deviceAccessRemovalReview, exactReviewText, externalUrlReview, hfCredentialChangeReview, hfDownloadReview, hfTokenValidationReview, localTorrentFileReview, pairedPeerEndpointsReview, pirateFaceBrowseReview, pirateFaceTermsReview, privacyAcceptanceReview, remoteHfDownloadReview, reviewLabel, secondNetworkReview, sensitiveSettingsReview, torrentDiscoveryReview, torrentPrivacyReview } from './native-review.js';
+import { normalizeSocks5Proxy } from './torrent-network.js';
+import { activeProxy, assertNetworkActionAllowed, assertNetworkWorkAllowed, authorizedAnnounce, migrationRequired, NETWORK_MIGRATION_BLOCKED, NETWORK_RESTART_REQUIRED, networkWorkBlocked, publishNetworkWorkTransition, restartRequired, setNetworkActivityPolicy } from './torrent-policy.js';
+import { applySettingsNetworkTransition, reconcileModelShareNetworkIntent } from './settings-network.js';
 import { setOpenAtLogin } from './linux-autostart.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -191,6 +194,9 @@ function focusWindow() {
 function receiveSource(value) {
   const source = pendingSources.capture(value);
   if (!source) return;
+  try {
+    assertNetworkActionAllowed({ engine, settings: store.getSettings(), channel: 'app:source', starting: true });
+  } catch (error) { note(error.message, 'error'); return; }
   if (!pendingSources.enqueue(source)) {
     note('The launch queue is full. Finish or dismiss a queued item, then open it again.', 'warn');
     focusWindow();
@@ -206,13 +212,17 @@ function receiveSource(value) {
   focusWindow();
 }
 function flushPendingAuthUrls() {
-  if (!startupReady) return;
+  const settings = store.getSettings();
+  if (!startupReady || migrationRequired(settings) || networkRestartPending || restartRequired(engine, settings)) return;
   for (const authUrl of pendingAuthUrls.splice(0)) {
     completeDesktopAuthUrl(authUrl).catch((err) => push('hub:auth-status', { status: 'error', message: err.message }));
   }
 }
 function receiveDesktopAuthUrl(value) {
   if (!isDesktopAuthCandidate(value)) return;
+  try {
+    assertNetworkActionAllowed({ engine, settings: store.getSettings(), channel: 'hub:auth', starting: true });
+  } catch (error) { note(error.message, 'error'); return; }
   if (startupReady) {
     focusWindow();
     flushPendingAuthUrls();
@@ -237,7 +247,22 @@ app.on('second-instance', (_event, argv, workingDirectory) => {
   for (const source of downloadSourcesFromArguments(argv, { isPackaged: app.isPackaged, cwd: workingDirectory })) receiveSource(source);
   focusWindow();
 });
+let engine;
+// Set by reviewed proxy/migration changes and cleared only after a replacement
+// engine exists. This keeps the no-engine post-review window fail-closed.
+let networkRestartPending = false;
 const store = new Store();
+// Derive remote-transfer protection from the active engine, not a newly saved
+// setting during the restart-required window. The guard is side-effect free
+// and fails closed for unknown companion actions.
+setSparkEgressGuard(request => Boolean(activeProxy(engine)) && isSparkNetworkTransfer(request));
+setNetworkActivityPolicy(() => {
+  const settings = store.getSettings();
+  return {
+    migration: migrationRequired(settings),
+    restart: restartRequired(engine, settings, networkRestartPending),
+  };
+});
 const confirmations = new ConfirmationService({
   directory: store.appDir,
   showMessageBox: (window, options) => dialog.showMessageBox(window, options),
@@ -611,6 +636,7 @@ async function ensureHubIdToken() {
  * or throws into app startup.
  */
 async function restoreHubSession() {
+  if (networkWorkBlocked()) return;
   try {
     if (!privacy.accepted) return;
     if (evictStaleTenantHubSession()) {
@@ -720,12 +746,22 @@ async function modelSharePeerBinding(peerId) {
   return binding;
 }
 const modelShare = new ModelShare({ transfers: ipfs, collections: async () => servedCollections(), binding: modelSharePeerBinding,
-  label: () => publisher.status().username || 'FrostByte' });
-{
-  const saved = store.getSettings();
-  if (saved.modelShareListen) modelShare.setListening(true).catch(error => note(`Could not join the AEON Model Share network: ${error.message}`, 'warn'));
-  if (saved.modelShareAnnounce) modelShare.setAnnouncing(true).catch(error => note(`Could not start announcing to the AEON Model Share network: ${error.message}`, 'warn'));
+  label: () => publisher.status().username || 'FrostByte',
+  durableIntent: () => {
+    // Read current durable settings for every reconciliation, never a snapshot
+    // captured during startup or a previous settings transaction.
+    const saved = store.getSettings();
+    return { listen: saved.modelShareListen === true, announce: saved.modelShareAnnounce === true };
+  },
+});
+function reconcileSavedModelShareIntent() {
+  return reconcileModelShareNetworkIntent({
+    modelShare, publishTransition: publishNetworkWorkTransition, note,
+  });
 }
+// Startup may begin blocked (including a saved proxy before engine creation).
+// Arm durable intent without RPC; a later allowed publication starts it once.
+void reconcileSavedModelShareIntent();
 ipfs.on('change', value => push('ipfs:progress', value));
 ipfs.on('change', () => modelShare.changed());
 ipfs.on('failure', error => note(error.message, 'error'));
@@ -733,6 +769,8 @@ ipfs.on('failure', error => note(error.message, 'error'));
 // large library do continuous metadata I/O. Poll stats frequently, but stat
 // files at most every 30 seconds unless transfer state actually changed.
 const ipfsTimer = setInterval(() => {
+  const settings = store.getSettings();
+  if (migrationRequired(settings) || networkRestartPending || restartRequired(engine, settings)) return;
   try {
     Promise.resolve(ipfs.sampleStats()).catch(() => {});
     Promise.resolve(ipfs.sampleInventoryLazy()).catch(() => {});
@@ -854,6 +892,7 @@ async function approveSparkTarget(input) {
     detail: `${exactReviewDetails({ endpoint: label })}\n\nFrostByte will contact this exact address on your local network to check or install its restricted companion.`,
   });
   if (result.response !== 1) return false;
+  assertNetworkWorkAllowed();
   if (sparkTargetApprovals.size >= 32) sparkTargetApprovals.delete(sparkTargetApprovals.keys().next().value);
   sparkTargetApprovals.set(key, now + 10 * 60 * 1000);
   return true;
@@ -1253,7 +1292,7 @@ function pushHfState() {
 }
 
 function hfPump() {
-  while (!shuttingDown && hfActive < hfMaxConcurrent() && hfQueue.length) {
+  while (!shuttingDown && !networkWorkBlocked() && hfActive < hfMaxConcurrent() && hfQueue.length) {
     const rec = hfQueue.shift();
     if (hfDownloads.get(rec.id) !== rec || rec.status !== 'queued') continue;
     hfActive++;
@@ -1334,7 +1373,10 @@ async function hfRun(rec) {
       return true;
     };
     const r = useHybrid ? await downloadHybrid({ identity, plan, dest, approvedRoot, client: engine.client,
-      token: approvedToken, signal: rec.controller.signal, onProgress, approvePeers }) : await hfDownloadFile({
+      token: approvedToken, signal: rec.controller.signal, onProgress, approvePeers,
+      ...(engine.networkDispatcher ? {
+        fetchImpl: (url, opts = {}) => hfFetchRange(url, { ...opts, dispatcher: engine.networkDispatcher }),
+      } : {}) }) : await hfDownloadFile({
       repoId: rec.repoId,
       revision: rec.revision,
       filePath: rec.filePath,
@@ -1360,6 +1402,12 @@ async function hfRun(rec) {
     if (rec.controller?.signal.aborted || err?.name === 'AbortError' || rec.cancelled) {
       rec.status = shuttingDown ? 'queued' : 'paused';
       rec.cancelled = false;
+    } else if (err?.code === NETWORK_MIGRATION_BLOCKED || err?.code === NETWORK_RESTART_REQUIRED) {
+      // A policy flip is not a failed download. Retain the approved record and
+      // partial bytes as queued intent; an explicit unblocked resume can retry.
+      rec.status = 'paused';
+      rec.error = '';
+      rec.startedAt = previousStartedAt;
     } else if (err instanceof HfAuthError) {
       rec.status = 'error';
       rec.error = err.status === 401
@@ -1386,7 +1434,6 @@ async function hfRun(rec) {
   }
   pushHfState();
 }
-let engine;
 let rates;
 let queue;
 let goals;
@@ -1508,20 +1555,40 @@ function note(message, level = 'ok') {
 
 function startRuntime() {
   if (engine || !privacy.accepted) return;
+  if (networkRestartPending) {
+    note('Restart FrostByte before starting network activity with the new torrent privacy policy.', 'error');
+    return;
+  }
+  if (migrationRequired(store.getSettings())) {
+    note('Networking and saved-transfer restore are paused until the torrent privacy migration is reviewed in Settings.', 'error');
+    return;
+  }
   startEngine();
   // Renew a previously approved Hub session in the background so entitlements
   // are fresh on launch. Never blocks startup; failures are handled inside.
   restoreHubSession().catch(() => {});
-  const checkUpdates = () => { if (store.getSettings().autoCheckUpdates) updates.check({ automatic: true }).catch(() => {}); };
+  const checkUpdates = () => {
+    if (networkWorkBlocked() || !store.getSettings().autoCheckUpdates) return;
+    updates.check({ automatic: true }).catch(() => {});
+  };
   checkUpdates();
   updateTimer = setInterval(checkUpdates, 60 * 60 * 1000); updateTimer.unref();
 }
 
 function startEngine() {
   const s = store.getSettings();
+  if (migrationRequired(s)) return;
   engine = new TorrentEngine({ dht: s.dhtEnabled, maxConns: s.maxConns,
+    proxy: s.torrentProxy,
     allowPeerAddresses: allowTestPeerAddresses });
   engine.setDownloadPath(s.downloadDir);
+  networkRestartPending = false;
+  // The active engine now matches the saved proxy/pending-restart state. Publish
+  // that transition so durable Model Share intent can reconcile exactly once.
+  publishNetworkWorkTransition();
+  // Local HF metadata, direct downloads, hybrid fallbacks and WebSeed pulls
+  // share the engine's active egress policy.
+  setHfDispatcher(engine.networkDispatcher);
 
   const forward = ['progress', 'done', 'ready', 'peer', 'updated', 'removed', 'seeding'];
   for (const evt of forward) {
@@ -1785,7 +1852,7 @@ function startEngine() {
         try {
           // Suppress the restored torrent's immediate done event only when the
           // move itself succeeded. Failed moves remain retryable after restart.
-          await engine.restore({ ...record, completionHandled: !moveError });
+          await engine.restore({ ...record, completionHandled: !moveError }, { announce: extraTrackers() });
           pendingCompletionRecords.delete(t.infoHash);
           if (moveError && !moveError.completionRecoveryRequired) completionMoves.delete(t.infoHash);
         } catch (restoreError) {
@@ -1982,14 +2049,20 @@ function startEngine() {
   commitTransferIntent(store, saved, completionMoveRecords());
   for (const item of saved) {
     if (blockedCompletionRestores.has(item.infohash)) continue;
-    withTransferMutation(() => engine.restore(item))
-      .then(() => {
-        if (deferredCompletionRestores.delete(item.infohash)) blockCurrentCompletionSession(item.infohash);
-      })
-      .catch(err => {
-        deferredCompletionRestores.delete(item.infohash);
-        note(`Could not restore ${item.name}: ${err.message}`, 'warn');
-      });
+    withTransferMutation(async () => {
+      // The coordinator wait and earlier restores are both policy boundaries.
+      // A deferred item keeps its saved record and recovery marker for retry.
+      if (networkWorkBlocked()) return false;
+      await engine.restore(item, { announce: extraTrackers() });
+      return true;
+    }).then(restored => {
+      if (!restored) return;
+      if (deferredCompletionRestores.delete(item.infohash)) blockCurrentCompletionSession(item.infohash);
+    }).catch(err => {
+      if (err?.code === NETWORK_MIGRATION_BLOCKED || err?.code === NETWORK_RESTART_REQUIRED) return;
+      deferredCompletionRestores.delete(item.infohash);
+      note(`Could not restore ${item.name}: ${err.message}`, 'warn');
+    });
   }
   for (const item of store.getLibrary()) {
     if (saved.some(t => t.infohash === item.infohash)) continue;
@@ -2015,6 +2088,7 @@ function startEngine() {
         note(`${item.name} was not re-shared: its origin check blocked sharing.`, 'warn');
         return;
       }
+      if (networkWorkBlocked()) return;
       await engine.seed(item.path, { name: item.name, inventoryId: 'shared:' + item.infohash, announce: extraTrackers() });
       commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
     }).catch(err => note(`Could not resume seeding ${item.name}: ${err.message}`, 'warn'));
@@ -2037,6 +2111,10 @@ function startEngine() {
 
   tickTimer = setInterval(async () => {
     try {
+      // Seed-goal enforcement can remove/restart transfers and completion work.
+      // Do not enter the tick at all while a privacy gate is active; local HF
+      // cancellation and explicit teardown remain available through their handlers.
+      if (networkWorkBlocked()) return;
       await withTransferMutation(async () => {
         await tick({ engine, rates, queue, goals });
         // Checkpoint cumulative seed time and upload bytes so an unexpected
@@ -2055,8 +2133,9 @@ function startEngine() {
 }
 
 async function enforceQueue() {
-  if (!queue || shuttingDown) return { active: 0, paused: 0 };
+  if (!queue || shuttingDown || networkWorkBlocked()) return { active: 0, paused: 0 };
   return withTransferMutation(async () => {
+    if (networkWorkBlocked()) return { active: 0, paused: 0 };
     const result = await queue.enforce();
     commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
     return result;
@@ -2065,14 +2144,33 @@ async function enforceQueue() {
 
 function maybeMapUpnp() {
   const s = store.getSettings();
-  if (!s.upnpEnabled) return Promise.resolve(false);
+  if (!s.upnpEnabled) {
+    const current = upnp?.status?.();
+    if ((current?.mappedPort || current?.cleanupPendingPort) && !shuttingDown && !networkWorkBlocked()) {
+      // A withdrawal deferred by a gate remains saved intent. Retry its router
+      // cleanup after networking is allowed; fresh profiles still do no RPC.
+      return upnp.disable().then(() => false).catch(error => { note(error.message, 'warn'); return false; });
+    }
+    return Promise.resolve(false);
+  }
+  // Behind a SOCKS5 proxy a router port map would expose the real address (or
+  // simply be unreachable), so it is skipped. Remove any earlier live mapping.
+  if (activeProxy(engine)) {
+    const current = upnp?.status?.();
+    if (current?.mappedPort || current?.cleanupPendingPort) {
+      return upnp.disable().then(() => false).catch((error) => { note(error.message, 'warn'); return false; });
+    }
+    return Promise.resolve(false);
+  }
   const port = engine?.port;
-  if (!port || shuttingDown) return Promise.resolve(false);
+  if (!port || shuttingDown || networkWorkBlocked()) return Promise.resolve(false);
   return upnp.enable(port).catch(err => { note(err.message, 'warn'); throw err; });
 }
 
 function extraTrackers() {
-  return parseTrackerList(store.getSettings().extraTrackers);
+  // One consent-checked list for add, seed, restore, preview and hybrid paths.
+  // Filtering uses the active engine policy during restart-required windows.
+  return authorizedAnnounce(store.getSettings(), parseTrackerList, PUBLIC_TRACKERS, activeProxy(engine));
 }
 
 function currentState() {
@@ -2130,6 +2228,11 @@ function currentState() {
       port: engine?.port ?? null,
       upnpMapped: upnpStatus.mappedPort,
       upnpCleanupPending: upnpStatus.cleanupPendingPort,
+      torrentNetwork: migrationRequired(store.getSettings())
+        ? { mode: 'blocked', reason: 'migration-required' }
+        : (networkRestartPending || restartRequired(engine, store.getSettings()))
+          ? { ...(engine?.networkStatus ?? { mode: 'blocked' }), restartRequired: true }
+          : engine?.networkStatus ?? { mode: 'direct' },
       uptimeS: Math.floor(process.uptime()),
     },
     rates: rates?.snapshot() || { mode: 'normal', alt: false, down: -1, up: -1 },
@@ -2178,6 +2281,13 @@ const handle = (channel, fn, { notifyErrors = true, withEvent = false } = {}) =>
     // them without creating a new error notice during an intentional quit.
     if (shuttingDown) return { ok: false, error: 'FrostByte is shutting down. Try again after restarting.' };
     if (!privacy.accepted && !['app:state', 'privacy:status', 'privacy:documents', 'privacy:accept', 'privacy:quit', 'shell:openExternal', 'hub:logout'].includes(channel)) throw new Error('Accept the FrostByte 1.0 terms and privacy notice before using FrostByte.');
+    assertNetworkActionAllowed({
+      engine, settings: store.getSettings(), channel,
+      args: channel === 'library:scan-sharing'
+        ? [{ ...args[0], device: modelLibrary.entry(args[0]?.id)?.device }]
+        : args,
+      restartPending: networkRestartPending,
+    });
     const run = () => fn(...args, ...(withEvent ? [_e] : []));
     const service = ['hf:search', 'hf:facets', 'hf:model', 'hf:refs', 'hf:readme', 'hf:card-image'].includes(channel) ? 'hf' : ['spark:connect', 'spark:setup-probe', 'spark:setup-connect'].includes(channel) ? 'spark' : null;
     return { ok: true, data: await (service ? privacy.measure(service, run) : run()) };
@@ -2540,6 +2650,7 @@ handle('spark:setup-probe', async request => {
     detail: `${exactReviewDetails({ endpoint: input.host, fingerprint: result.fingerprint })}\n\nVerify this exact fingerprint belongs to the device. FrostByte will send the password only after you trust it.`,
   });
   if (trust.response !== 1) return { cancelled: true };
+  assertNetworkWorkAllowed();
   const trustedResult = await sparkSetup.probe({ ...probeInput, trustFingerprint: result.fingerprint }, binding);
   if (!binding && input?.mode === 'password' && trustedResult?.stage !== 'trust') {
     const now = Date.now();
@@ -2551,10 +2662,12 @@ handle('spark:setup-probe', async request => {
 });
 handle('spark:setup-install', async request => {
   if (!await confirmCompanionChange(request?.sessionId, 'install', request?.downloadDir)) return { cancelled: true };
+  assertNetworkWorkAllowed();
   return rememberSparkSetup(await sparkSetup.install(request));
 });
 handle('spark:setup-connect', async request => {
   if (!await confirmCompanionChange(request?.sessionId, 'connect')) return { cancelled: true };
+  assertNetworkWorkAllowed();
   return rememberSparkSetup(await sparkSetup.connect(request));
 });
 handle('spark:setup-cancel', id => sparkSetup.cancel(id));
@@ -3145,7 +3258,9 @@ handle('torrent:inspect', async (request, id) => {
   try {
     const authorization = await authorizedTorrentSource(request, { action: 'inspect' });
     if (authorization.cancelled) return authorization;
-    return { preview: await inspectTorrent(authorization.source, { signal: controller.signal, dht: store.getSettings().dhtEnabled, announce: extraTrackers(), allowPeerAddresses: allowTestPeerAddresses }) };
+    assertNetworkWorkAllowed();
+    const net = store.getSettings();
+    return { preview: await inspectTorrent(authorization.source, { signal: controller.signal, dht: net.dhtEnabled, announce: extraTrackers(), allowPeerAddresses: allowTestPeerAddresses, proxy: activeProxy(engine) }) };
   }
   catch (error) { return { error: error.message }; }
   finally { if (previews.get(id) === controller) previews.delete(id); }
@@ -3159,6 +3274,7 @@ handle('torrent:add', async (source, options = {}) => {
   const src = authorization.source;
   if (options.target === 'spark') {
     const metadata = !extractInfoHash(src) && /\.torrent$/i.test(src.trim()) ? (await readTorrent(src)).toString('base64') : undefined;
+    assertNetworkWorkAllowed();
     const torrent = await sparkRequest(sparkProfile(options.deviceId), { action: 'torrent:add', source: metadata ? undefined : src, metadata, selectedPaths, destination: options.destination, kind: options.kind });
     if (authorization.sourceCapability) pathCapabilities.consume(authorization.sourceCapability, src, 'torrent');
     return { torrent, remote: true, state: currentState() };
@@ -3178,12 +3294,19 @@ handle('torrent:add', async (source, options = {}) => {
   const t = await withTransferMutation(async () => {
     let added;
     try {
+      assertNetworkWorkAllowed();
       added = await engine.add(localSource, {
         path: destination,
         selectedPaths,
         kind: options.kind,
         announce: extraTrackers(),
-        ...(hfWebSeed ? { hfWebSeed, hfWebSeedToken: hfTokenGet() ?? undefined } : {}),
+        ...(hfWebSeed ? {
+          hfWebSeed,
+          hfWebSeedToken: hfTokenGet() ?? undefined,
+          ...(engine.networkDispatcher ? {
+            hfWebSeedFetch: (url, opts = {}) => hfFetchRange(url, { ...opts, dispatcher: engine.networkDispatcher }),
+          } : {}),
+        } : {}),
       });
       commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
       return added;
@@ -3239,7 +3362,7 @@ handle('torrent:resume', async (rawInfoHash) => {
     }
   }
   try {
-    await applyTransferChanges([{ infoHash, paused: false }], () => engine.resume(infoHash));
+    await applyTransferChanges([{ infoHash, paused: false }], () => engine.resume(infoHash), undefined, assertNetworkWorkAllowed);
     privacy.record('resume_ok');
   } catch (error) { privacy.record('resume_error'); privacy.error(error); throw error; }
   enforceQueue().catch(() => {});
@@ -3422,9 +3545,12 @@ handle('library:import-folder', async () => {
   if (pick.canceled || !pick.filePaths?.[0]) return { cancelled: true };
   return modelLibrary.importLocalFolder(pick.filePaths[0], { name: localDevice?.name || 'This computer' });
 });
-const setDiscoveredSharing = ({ id, enabled } = {}) => itemJob(`scan:${id}`, async () => {
+const setDiscoveredSharing = ({ id, enabled, device: requestedDevice } = {}) => itemJob(`scan:${id}`, async () => {
   if (typeof enabled !== 'boolean') throw new Error('Choose whether sharing is on or off.');
   const entry = modelLibrary.entry(id);
+  // IPC classification resolves the saved device before this handler runs.
+  // Recheck it here so a direct/in-process caller cannot bypass that boundary.
+  if (requestedDevice !== undefined && requestedDevice !== entry.device) throw new Error('The model location changed. Review this sharing choice again.');
   if (!entry.available && enabled) throw new Error('Scan this model location again before sharing.');
   if (entry.device === 'local') {
     if (enabled) return shareLocalFolder({ targetPath: entry.path, name: entry.name, scanId: id });
@@ -3524,6 +3650,29 @@ handle('catalog:importUrl', async (url) => {
 
 handle('settings:set', (patch, capabilities = {}) => settingsMutations.run(async () => {
   const prev = store.getSettings();
+  const requested = patch ?? {};
+  if (requested.torrentNetworkMigrationRequired === true) throw new Error('Network migration state is managed during settings recovery, not by the renderer.');
+  if (Object.hasOwn(requested, 'publicTrackersConsent')) throw new Error('Public tracker consent must be approved through the FrostByte review dialog.');
+  if (Object.hasOwn(requested, 'torrentBindInterface')) throw new Error('Network-interface binding is not supported in this release. Use a SOCKS5 proxy or direct connections.');
+  const proxyChanged = Object.hasOwn(requested, 'torrentProxy') && requested.torrentProxy !== prev.torrentProxy;
+  const publicTrackersEnable = requested.publicTrackers === true && prev.publicTrackers !== true;
+  const extraTrackersEnable = typeof requested.extraTrackers === 'string' && requested.extraTrackers.trim() !== '' && requested.extraTrackers !== prev.extraTrackers;
+  const migrationChange = prev.torrentNetworkMigrationRequired === true
+    || Object.hasOwn(requested, 'torrentNetworkMigrationRequired') || Object.hasOwn(requested, 'torrentNetworkBlockReason');
+  const privacyChange = proxyChanged || publicTrackersEnable || extraTrackersEnable || migrationChange;
+  if (privacyChange) {
+    const proxy = proxyChanged && requested.torrentProxy ? normalizeSocks5Proxy(requested.torrentProxy) : '';
+    const approval = await showReview(torrentPrivacyReview({
+      proxy,
+      removingProxy: proxyChanged && !requested.torrentProxy,
+      publicTrackers: publicTrackersEnable,
+      extraTrackers: extraTrackersEnable,
+      migration: migrationChange,
+    }));
+    if (approval.response !== 1) return { cancelled: true, state: currentState() };
+    if (JSON.stringify(store.getSettings()) !== JSON.stringify(prev)) throw new Error('Settings changed during review. Review this change again.');
+    if (migrationChange) patch = { ...requested, torrentNetworkMigrationRequired: false, torrentNetworkBlockReason: '' };
+  }
   const sensitive = {
     openAtLogin: patch?.openAtLogin === true && prev.openAtLogin !== true,
     upnpEnabled: patch?.upnpEnabled === true && prev.upnpEnabled !== true,
@@ -3551,7 +3700,8 @@ handle('settings:set', (patch, capabilities = {}) => settingsMutations.run(async
     catch { throw new Error('Could not change the start-at-login setting. The previous setting was kept.'); }
   }
   let next;
-  try { next = store.setSettings(patch); }
+  const priorRestartPending = networkRestartPending;
+  try { next = store.setSettings(patch, { reviewed: privacyChange }); }
   catch (error) {
     const failures = [error];
     if (changesLoginItem) {
@@ -3566,10 +3716,12 @@ handle('settings:set', (patch, capabilities = {}) => settingsMutations.run(async
     }
     throw error;
   }
+  if (proxyChanged || migrationChange) networkRestartPending = true;
   try {
-    engine.setDownloadPath(next.downloadDir);
+    engine?.setDownloadPath(next.downloadDir);
     await applySettingsLive(prev, next);
   } catch (error) {
+    networkRestartPending = priorRestartPending;
     const failures = [error];
     // Other main-process work (notably device selection) may update unrelated
     // compatibility fields while a router operation is pending. Restore only
@@ -3582,26 +3734,44 @@ handle('settings:set', (patch, capabilities = {}) => settingsMutations.run(async
       if (JSON.stringify(current[key]) === JSON.stringify(next[key])) restore[key] = prev[key];
       else changedDuringApply.push(key);
     }
-    try { if (Object.keys(restore).length) store.setSettings(restore); }
-    catch (rollbackError) { failures.push(rollbackError); }
+    let rollbackComplete = true;
+    try { if (Object.keys(restore).length) store.setSettings(restore, { reviewed: true }); }
+    catch (rollbackError) { failures.push(rollbackError); rollbackComplete = false; }
     if (changedDuringApply.length) {
       failures.push(new Error(`Settings changed during rollback: ${changedDuringApply.join(', ')}.`));
+      rollbackComplete = false;
     }
     if (changesLoginItem) {
       try { setOpenAtLogin({ ...loginItemOptions, openAtLogin: prev.openAtLogin }); }
       catch (rollbackError) { failures.push(rollbackError); }
     }
-    try {
-      engine.setDownloadPath(prev.downloadDir);
-      await applySettingsLive(next, prev);
-    } catch (rollbackError) { failures.push(rollbackError); }
+    if (!rollbackComplete) {
+      // Durable restoration did not complete. Never reconcile or apply the stale
+      // prev snapshot over the actual forward/concurrent state. Force the gate
+      // closed before publication so synchronous listeners interrupt first, then
+      // close the recovery owner so fallback polling cannot revive it either.
+      networkRestartPending = true;
+      try { publishNetworkWorkTransition(); }
+      catch (rollbackError) { failures.push(rollbackError); }
+      try { await modelShare.close(); }
+      catch (rollbackError) { failures.push(rollbackError); }
+    } else {
+      try {
+        // Both pending state and durable settings are restored at this point.
+        // Publish that gate-clear before applying rollback; otherwise the last
+        // published transition stays blocked and can suppress a later gate-open.
+        await reconcileSavedModelShareIntent();
+        engine?.setDownloadPath(prev.downloadDir);
+        await applySettingsLive(next, prev);
+      } catch (rollbackError) { failures.push(rollbackError); }
+    }
     if (failures.length > 1) {
       throw new AggregateError(failures, 'Could not apply the settings or fully restore their previous state. Restart FrostByte before retrying.');
     }
     throw error;
   }
   for (const [capability, target, purpose] of pendingCapabilities) pathCapabilities.consume(capability, target, purpose);
-  if (next.autoCheckUpdates && !prev.autoCheckUpdates) updates.check({ automatic: true }).catch(() => {});
+  if (!networkWorkBlocked() && next.autoCheckUpdates && !prev.autoCheckUpdates) updates.check({ automatic: true }).catch(() => {});
   return currentState();
 }));
 
@@ -3628,28 +3798,14 @@ function nextKbs(key) {
 
 /** Apply what can change at runtime; the UI marks the rest "restart required". */
 async function applySettingsLive(prev, next) {
-  if (prev.modelShareListen !== next.modelShareListen) await modelShare.setListening(next.modelShareListen === true);
-  if (prev.modelShareAnnounce !== next.modelShareAnnounce) await modelShare.setAnnouncing(next.modelShareAnnounce === true);
-  if (!engine) return;
-  engine.setMaxConns(next.maxConns);
-  rates.apply();
-  if (prev.maxActiveDownloads !== next.maxActiveDownloads) {
-    enforceQueue().catch(error => note(`Could not apply the download queue setting yet: ${error.message}`, 'warn'));
-    hfPump();
-  }
-
-  // A live-apply failure must reject the whole settings transaction so the durable
-  // choice rolls back (and any concurrent device-settings commit is preserved).
-  // Ordinary UPnP mapping failures are already handled inside enable() (logged +
-  // retried); only an unconfirmed router cleanup reaches here, and that is a real
-  // failure the user must see rather than a silently-saved setting.
-  if (prev.upnpEnabled !== next.upnpEnabled) {
-    if (next.upnpEnabled) await maybeMapUpnp();
-    else await upnp.disable();
-  }
-  if (next.dhtEnabled !== prev.dhtEnabled) {
-    note('The DHT setting takes effect after a restart.', 'warn');
-  }
+  return applySettingsNetworkTransition({
+    prev, next, engine, restartPending: networkRestartPending,
+    parseExtraTrackers: parseTrackerList, publicTrackers: PUBLIC_TRACKERS,
+    getAnnounce: extraTrackers,
+    modelShare, upnp, mapUpnp: maybeMapUpnp,
+    applyRates: () => rates.apply(), enforceQueue, pumpHf: hfPump, note,
+    publishTransition: publishNetworkWorkTransition,
+  });
 }
 
 handle('dialog:pickFolder', () => pickPath());
@@ -4105,6 +4261,7 @@ handle('hf:token:set', async (token) => {
     || describeHfToken(t).fingerprint !== submitted.fingerprint) {
     throw new Error('The Hugging Face credential changed during review. Validate the token again.');
   }
+  assertNetworkWorkAllowed();
   const who = await hfWhoami(t);
   if (!who.valid) throw new Error('HuggingFace says that token is invalid.');
   const approval = await showReview(hfCredentialChangeReview({
@@ -5231,7 +5388,7 @@ handle('hub:logout', async () => {
   const hadToken = Boolean(cfg.hasToken);
   const accountBeforeLogout = getHubAccountStore(store);
   const sessionId = accountBeforeLogout.desktopSessionId || '';
-  if (sessionId) {
+  if (sessionId && !networkWorkBlocked()) {
     try {
       // Never refresh during logout: use only the locally decryptable token.
       const liveToken = hubToken(HUB_API_BASE).token;
@@ -5426,7 +5583,10 @@ function gracefulShutdown({ exitCode = 0 } = {}) {
       // abort; failures inside a worker are otherwise intentionally all-settled.
       await cleanup.attempt('Final Hugging Face checkpoint', () => persistHf());
       await cleanup.retry('Router mapping removal', () => upnp?.disable(), 2);
-      await cleanup.attempt('Torrent engine shutdown', () => engine?.destroy());
+      await cleanup.attempt('Torrent engine shutdown', async () => {
+        try { await engine?.destroy(); }
+        finally { setHfDispatcher(null); }
+      });
       cleanup.throwIfFailed();
       // app.exit() bypasses the window close event, so persist bounds here or
       // every Cmd+Q/menu quit would restore the previous launch's geometry.

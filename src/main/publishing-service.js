@@ -5,6 +5,11 @@ import { verifyShareFiles } from './torrent.js';
 import { FROSTNET_TERMS, validateRelease } from '../shared/release-manifest.js';
 import { sameEntryCopy } from '../shared/entry-identity.js';
 import { atomicExport } from './atomic-export.js';
+import { assertNetworkWorkAllowed, networkWorkBlocked } from './torrent-policy.js';
+
+const background = task => {
+  try { void Promise.resolve(task()).catch(() => {}); } catch { /* synchronous setup failure */ }
+};
 
 export class PublishingService {
   constructor({ store, protection, resolve, inventory, sessions, review, dialog, state, handle, sharedCid = () => '' }) {
@@ -31,9 +36,10 @@ export class PublishingService {
         summary: `${this.connection(false).origin}\nPublisher: ${account.id}\n${release.manifest.files.length} files · variant ${release.manifest.variant}\n\n${withdraw ? 'Retain a withdrawal tombstone. Peer copies are not deleted.' : 'Only metadata and links are uploaded. Model files stay on your devices. Listing visibility does not imply a live seed.'}`,
         detail: `Manifest SHA-256: ${digest}\n${release.manifest.cid ? `IPFS CID: ${release.manifest.cid}\n` : ''}Terms: ${FROSTNET_TERMS}\n\n${withdraw ? 'This is separate from local file deletion and stopping sharing.' : 'Confirm the files are public, not gated or confidential, and you have redistribution permission. Hugging Face credentials are never sent to Frostnet.'}` });
       if (choice.response !== 1) return { cancelled: true };
+      assertNetworkWorkAllowed();
       this.queue.enqueue(digest, ['frostnet'], withdraw ? 'withdraw' : 'publish'); return { state: state() };
     });
-    handle('publishing:retry', ({ id }) => { this.queue.retry(id); return state(); });
+    handle('publishing:retry', ({ id }) => { assertNetworkWorkAllowed(); this.queue.retry(id); return state(); });
     handle('publishing:export', async ({ digest }) => {
       const release = this.queue.releases.find(row => row.digest === digest); if (!release) throw new Error('Release not found.');
       const choice = await dialog.showSaveDialog({ title: 'Export immutable release manifest', defaultPath: release.manifest.release + '.release.json', filters: [{ name: 'Release JSON', extensions: ['json'] }] });
@@ -46,7 +52,7 @@ export class PublishingService {
       const manifest = validateRelease(JSON.parse(fs.readFileSync(choice.filePaths[0], 'utf8')));
       const result = this.queue.draft(manifest, { imported: true }); return { ...result, state: state() };
     });
-    this.timer = setInterval(() => { void this.queue.drain(); }, 30_000); this.timer.unref?.();
+    this.timer = setInterval(() => { if (!networkWorkBlocked()) background(() => this.queue.drain()); }, 30_000); this.timer.unref?.();
   }
   snapshot() { return { ...this.queue.snapshot(), connection: this.connection(false), verification: this.verification ? { name: this.verification.name, completed: this.verification.completed || 0, total: this.verification.total || 0 } : null }; }
   connection(unlock) {
@@ -63,6 +69,8 @@ export class PublishingService {
     if (!this.protection.isEncryptionAvailable() || this.protection.getSelectedStorageBackend?.() === 'basic_text') throw new Error('The OS credential store must be unlocked before connecting.');
     const choice = await this.review({ type: 'question', buttons: ['Cancel', 'Connect Frostnet'], defaultId: 0, cancelId: 0, message: 'Connect this Frostnet publishing token?', summary: `${origin}\n\nValidate this token with Frostnet and protect it in the operating system credential store.`, detail: 'This connection permits explicit publication and withdrawal only. It does not enable automatic publication or reuse your Hugging Face credential.' });
     if (choice.response !== 1) return { cancelled: true };
+    // Review is asynchronous; policy may have changed while it was open.
+    assertNetworkWorkAllowed();
     const account = await this.provider.request('/v1/account', { token, origin });
     if (!account || !/^[a-z0-9][a-z0-9._-]{0,95}$/.test(account.namespace || '') || account.terms !== FROSTNET_TERMS) throw new Error('Frostnet returned an unsupported account or changed terms.');
     this.store._commitStateFields({ frostnetConnection: { origin, account: account.namespace, terms: account.terms, envelope: this.protection.encryptString(token).toString('base64'), connectedAt: Date.now() } });

@@ -3,8 +3,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import { SparkInventoryCache } from './spark-inventory.js';
 import { identifyDevice, DEVICE_ARTWORK } from '../shared/device-models.js';
 import { sanitizeSparkStatus } from './spark-schema.js';
+import { assertNetworkWorkAllowed, networkWorkBlocked } from './torrent-policy.js';
 
 const clone = value => value === undefined ? undefined : structuredClone(value);
+// sparkRequest forwards this signal through pairing preflight to sparkExecute.
+// Its aborted getter re-evaluates policy at the executor's pre-spawn/connect
+// check, closing the await between preflight and the actual SSH start.
+function networkPolicySignal() {
+  const signal = new AbortController().signal;
+  return new Proxy(signal, {
+    get(target, property) {
+      if (property === 'aborted') return target.aborted || networkWorkBlocked();
+      const value = Reflect.get(target, property, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
 const connectionIdentity = profile => JSON.stringify([profile.mode, profile.host, profile.username, profile.port || 22]);
 const text = (value, max, field, { empty = false } = {}) => {
   if (typeof value !== 'string' || (!empty && !value) || value.length > max || /[\x00-\x1f\x7f]/.test(value)) throw new Error(`Invalid saved device ${field}.`);
@@ -133,7 +147,7 @@ export class DeviceRegistry {
       }
     }
     if (records.some(record => record.retiredProfiles?.length)) {
-      queueMicrotask(() => { void this.retryRevocations(); });
+      queueMicrotask(() => { void this.retryRevocations().catch(() => {}); });
     }
   }
 
@@ -245,7 +259,7 @@ export class DeviceRegistry {
     // The new connection is already durable. Cleanup cannot make setup report
     // failure and remove the newly installed key; unsuccessful cleanup remains
     // encrypted in the bounded queue for a later retry.
-    void this.flushRevocations(id);
+    void this.flushRevocations(id).catch(() => {});
     return id;
   }
   save(profile, host, { retired = null } = {}) {
@@ -278,6 +292,16 @@ export class DeviceRegistry {
     this._notify();
     return record.id;
   }
+  requestWithPolicy(profile, request) {
+    // Check at registry work start and again through the transport's signal at
+    // its pre-spawn/connect boundary after any pairing preflight await.
+    assertNetworkWorkAllowed();
+    return this.request(profile, request, { signal: networkPolicySignal() });
+  }
+  requestRevocation(profile) {
+    // Return the original promise directly to preserve re-pairing microtask order.
+    return this.requestWithPolicy(profile, { action: 'pairing:revoke' });
+  }
   flushRevocations(id) {
     if (this.revoking.has(id)) return this.revoking.get(id);
     const task = (async () => {
@@ -285,11 +309,17 @@ export class DeviceRegistry {
         const record = this.records.find(item => item.id === id);
         const retired = record?.retiredProfiles?.[0];
         if (!retired) return { pending: record?.retiredProfiles?.length || 0 };
+        // Revocation intent is durable. Defer the whole flush without unlocking
+        // credentials or starting SSH while a network policy gate is active.
+        if (networkWorkBlocked()) return { pending: record.retiredProfiles.length };
         const identity = JSON.stringify(retired);
         try {
           const profile = this.unlock(clone(retired));
           if (!profile.privateKey) throw new Error('The retired device key could not be unlocked.');
-          const result = await this.request(profile, { action: 'pairing:revoke' });
+          // Unlock is normally synchronous local decryption, but keep the check
+          // at the actual request boundary as well as at flush entry.
+          if (networkWorkBlocked()) return { pending: record.retiredProfiles.length };
+          const result = await this.requestRevocation(profile);
           if (result?.revoked !== true) throw new Error('The device did not confirm removal of its retired FrostByte key.');
           const latest = this.records.find(item => item.id === id);
           if (!latest) return { pending: 0 };
@@ -300,6 +330,9 @@ export class DeviceRegistry {
           this._commit({ devices: this.records.map(item => item === latest ? next : item) });
           this._notify();
         } catch (error) {
+          // A policy transition is a deferral, not a device failure; retain
+          // the encrypted retry intent for a later allowed flush.
+          if (networkWorkBlocked()) return { pending: this.records.find(item => item.id === id)?.retiredProfiles?.length || 0 };
           console.warn(`Could not remove a retired FrostByte device key; cleanup will retry: ${error.message}`);
           return { pending: this.records.find(item => item.id === id)?.retiredProfiles?.length || 0 };
         }
@@ -357,20 +390,28 @@ export class DeviceRegistry {
     if (!this.isApprovalCurrent(approval)) throw new Error('The saved connection changed while its device key was being removed.');
     const profile = this.profile(id);
     if (!profile.privateKey) return { managed: false, revoked: false };
-    const result = await this.request(profile, { action: 'pairing:revoke' });
+    // Explicit removal is allowed to report a coded gate error, but must never
+    // turn a blocked revocation into an SSH connection.
+    assertNetworkWorkAllowed();
+    let result;
+    try { result = await this.requestRevocation(profile); }
+    catch (error) {
+      if (networkWorkBlocked()) assertNetworkWorkAllowed();
+      throw error;
+    }
     if (!this.isApprovalCurrent(approval)) throw new Error('The saved connection changed while its device key was being removed.');
     if (result?.revoked !== true) throw new Error('The device did not confirm removal of its FrostByte key.');
     return { managed: true, revoked: true };
   }
   async deviceTelemetry(id) {
-    return this.request(this.profile(id), { action: 'device:telemetry' });
+    return this.requestWithPolicy(this.profile(id), { action: 'device:telemetry' });
   }
   async deviceRecipes(id) {
-    const result = await this.request(this.profile(id), { action: 'device:recipes' });
+    const result = await this.requestWithPolicy(this.profile(id), { action: 'device:recipes' });
     return result;
   }
   async deviceControl(id, operation, recipeId) {
-    return this.request(this.profile(id), { action: 'device:control', operation, recipeId });
+    return this.requestWithPolicy(this.profile(id), { action: 'device:control', operation, recipeId });
   }
 
   async remember(id, status, { force = false } = {}) {
@@ -378,7 +419,7 @@ export class DeviceRegistry {
     try {
       status = sanitizeSparkStatus(status);
       if (!status.hardware && record.snapshot?.hardware) status = { ...status, hardware: record.snapshot.hardware };
-      const enriched = await this.cache(id).enrich(record.host, publicStatus(status), request => this.request(profile, request), { force });
+      const enriched = await this.cache(id).enrich(record.host, publicStatus(status), request => this.requestWithPolicy(profile, request), { force });
       // Re-locate by id after the await: a concurrent configure/select/save may
       // have replaced the record object while the device was still present.
       const latest = this.records.find(item => item.id === id);
@@ -402,7 +443,7 @@ export class DeviceRegistry {
     const record = this.record(id), generation = record.generation;
     const task = (async () => {
       try {
-        const status = await this.request(this.profile(id), { action: 'status' });
+        const status = await this.requestWithPolicy(this.profile(id), { action: 'status' });
         if (record.generation !== generation || !this.records.includes(record)) throw new Error('The saved connection changed. Refresh this device again.');
         return { connected: true, status: await this.remember(id, status, { force }) };
       } catch (error) {

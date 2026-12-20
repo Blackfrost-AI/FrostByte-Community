@@ -6,9 +6,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { TextDecoder } from 'node:util';
 import { validContentKind } from '../shared/content-kind.js';
 import { normalizePublisherRecord } from './publisher-record.js';
 import { THEME_IDS, LEGACY_BLACKFROST_SCENE_IDS } from '../shared/appearance.js';
+import { normalizeSocks5Proxy } from './torrent-network.js';
 
 /**
  * Canonical Hub-URL check, self-contained so store.js stays free of hub-desktop
@@ -47,6 +49,18 @@ const STATE_FILE = path.join(APP_DIR, 'state.json');
 const SETTINGS_FILE = path.join(APP_DIR, 'settings.json');
 const MAX_SETTINGS_BYTES = 1024 * 1024;
 const MAX_STATE_BYTES = 64 * 1024 * 1024;
+const TORRENT_NETWORK_BLOCK_REASON = 'Torrent network settings require native review before networking can resume.';
+const SETTINGS_RECOVERY_MARKER = '{"recovery":"uninspectable-settings-content-withheld"}';
+const SETTINGS_REDACTED = '[REDACTED]';
+const SENSITIVE_SETTING_KEY = /password|token|secret|credential|authorization|proxy/i;
+const SENSITIVE_SETTING_KEYS = new Set([
+  'torrentproxy', 'torrentbindinterface', 'extratrackers', 'publictrackers',
+  'publictrackersconsent', 'torrentnetworkblockreason',
+]);
+const MIGRATION_CONTROLLED_SETTINGS = new Set([
+  'torrentProxy', 'torrentBindInterface', 'extraTrackers', 'publicTrackers',
+  'publicTrackersConsent', 'torrentNetworkMigrationRequired', 'torrentNetworkBlockReason',
+]);
 
 const DEFAULTS = {
   downloadDir: path.join(os.homedir(), 'FrostByte'),
@@ -71,6 +85,13 @@ const DEFAULTS = {
   dhtEnabled: true,      // constructor-bound: changing needs a restart
   upnpEnabled: false,
   extraTrackers: '',     // one URL per line; appended to every pull
+  // Anonymous egress (constructor-bound: changing needs a restart)
+  torrentProxy: '',          // SOCKS5 proxy, e.g. 127.0.0.1:9050 (Tor)
+  torrentBindInterface: '',  // legacy only: detected and cleared by readSettings migration
+  publicTrackers: false,     // public announces require native-reviewed consent
+  publicTrackersConsent: false,
+  torrentNetworkMigrationRequired: false,
+  torrentNetworkBlockReason: '',
 
   /* bandwidth (KB/s, 0 = unlimited) */
   bandwidthMode: 'normal', // sticky choice; only schedule mode can switch automatically
@@ -125,7 +146,13 @@ const STATE_ARRAY_LIMITS = {
 };
 const MAX_SAVED_TORRENT_METADATA_BYTES = 8 * 1024 * 1024;
 const MAX_ITEM_KINDS = 10_000;
-const APPROVED_TRACKERS = new Set(['udp://tracker.opentrackr.org:1337/announce']);
+// Trackers FrostByte may announce to. The HTTP(S) entry is the same operator
+// (OpenTrackr) and is the only one usable through a SOCKS5/Tor proxy.
+export const PUBLIC_TRACKERS = Object.freeze([
+  'udp://tracker.opentrackr.org:1337/announce',
+  'http://tracker.opentrackr.org:1337/announce',
+]);
+const APPROVED_TRACKERS = new Set(PUBLIC_TRACKERS);
 
 /** Unsafe tracker endpoints exist only for source-tree Electron tests. A
  * packaged executable cannot make `process.defaultApp` true with argv/env. */
@@ -184,9 +211,54 @@ function preservedPath(file, reason) {
   return target;
 }
 
-function backupContent(file, reason, content) {
+function sensitiveSettingsKey(key) {
+  return SENSITIVE_SETTING_KEYS.has(key.toLowerCase()) || SENSITIVE_SETTING_KEY.test(key);
+}
+
+function sanitizeSettingsValue(value, depth = 0) {
+  if (depth > 128) throw new Error('Settings nesting is too deep to preserve safely.');
+  if (Array.isArray(value)) return value.map(item => sanitizeSettingsValue(item, depth + 1));
+  if (!value || typeof value !== 'object') return value;
+  const clean = Object.create(null);
+  for (const [key, item] of Object.entries(value)) {
+    Object.defineProperty(clean, key, {
+      value: sensitiveSettingsKey(key) ? SETTINGS_REDACTED : sanitizeSettingsValue(item, depth + 1),
+      enumerable: true, configurable: true, writable: true,
+    });
+  }
+  return clean;
+}
+
+function sanitizedSettingsContent(body) {
+  if (!body) return SETTINGS_RECOVERY_MARKER;
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(body);
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return SETTINGS_RECOVERY_MARKER;
+    const clean = sanitizeSettingsValue(parsed);
+    const content = JSON.stringify(clean, null, 2);
+    if (typeof content !== 'string' || Buffer.byteLength(content) > MAX_SETTINGS_BYTES) return SETTINGS_RECOVERY_MARKER;
+    return content;
+  } catch {
+    return SETTINGS_RECOVERY_MARKER;
+  }
+}
+
+function backupSettingsContent(file, reason, body) {
+  const content = sanitizedSettingsContent(body);
   const target = preservedPath(file, reason);
-  fs.writeFileSync(target, content, { flag: 'wx', mode: 0o600 });
+  let fd;
+  try {
+    fd = fs.openSync(target, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+  } catch (error) {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* best-effort cleanup */ }
+    try { fs.rmSync(target, { force: true }); } catch { /* retain the original error */ }
+    throw error;
+  }
   return target;
 }
 
@@ -228,6 +300,171 @@ function quarantineExact(file, reason, expectedIdentity) {
   return target;
 }
 
+function stagingPath(file) {
+  return path.join(path.dirname(file), `.frostbyte-recovery-${process.pid}-${randomUUID()}`);
+}
+
+const SETTINGS_STAGING_PREFIX = '.frostbyte-recovery-';
+const SETTINGS_TRANSACTION_FILE = path.join(APP_DIR, '.frostbyte-settings-transaction');
+
+function settingsTransactionPending() {
+  return Object.assign(new Error('A settings transaction is incomplete; reload or recover it before networking.'), {
+    code: 'FROSTBYTE_SETTINGS_TRANSACTION_PENDING',
+  });
+}
+
+/** Exclusive cross-process transaction marker. Existing markers fail closed:
+ * automatically deleting a possibly live writer's lock could reauthorize a
+ * stale consent state. Atomic settings writes preserve the last complete state. */
+function acquireSettingsTransaction() {
+  fs.mkdirSync(APP_DIR, { recursive: true, mode: 0o700 });
+  const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  try {
+    fd = fs.openSync(
+      SETTINGS_TRANSACTION_FILE,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
+      0o600,
+    );
+  } catch (error) {
+    if (error.code === 'EEXIST') throw settingsTransactionPending();
+    throw error;
+  }
+  let identity;
+  try {
+    identity = savedFileIdentity(fs.fstatSync(fd, { bigint: true }));
+    fs.writeFileSync(fd, JSON.stringify({ pid: process.pid }));
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+  } catch (error) {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* best-effort cleanup */ }
+    try { fs.rmSync(SETTINGS_TRANSACTION_FILE, { force: true }); } catch { /* retain the original error */ }
+    throw error;
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const current = fs.lstatSync(SETTINGS_TRANSACTION_FILE, { bigint: true });
+    if (!sameSavedFileIdentity(savedFileIdentity(current), identity)) throw savedFileChanged(SETTINGS_TRANSACTION_FILE);
+    fs.rmSync(SETTINGS_TRANSACTION_FILE, { force: true });
+  };
+}
+
+function assertNoPendingSettingsRecovery() {
+  let entries;
+  try { entries = fs.readdirSync(APP_DIR); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
+  if (entries.some(name => name.startsWith(SETTINGS_STAGING_PREFIX))) {
+    throw Object.assign(new Error('A previous settings recovery is incomplete; networking remains blocked.'), {
+      code: 'FROSTBYTE_SETTINGS_RECOVERY_PENDING',
+    });
+  }
+}
+
+function restoreStagedSettings(file, staging, expectedIdentity) {
+  try {
+    if (fs.existsSync(file)) return;
+    const staged = fs.lstatSync(staging, { bigint: true });
+    if (!sameSavedFileIdentity(savedFileIdentity(staged), expectedIdentity)) return;
+    fs.renameSync(staging, file);
+  } catch { /* preserve both names when recovery or a racer prevents restoration */ }
+}
+
+function readStagedSettingsBody(staging, expectedIdentity) {
+  let before;
+  try { before = fs.lstatSync(staging, { bigint: true }); }
+  catch (error) { throw savedFileChanged(staging, error); }
+  if (!sameSavedFileIdentity(savedFileIdentity(before), expectedIdentity)) throw savedFileChanged(staging);
+  if (!before.isFile() || before.isSymbolicLink() || before.size > BigInt(MAX_SETTINGS_BYTES)) return undefined;
+  const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
+  let fd;
+  let opened;
+  try {
+    try { fd = fs.openSync(staging, fs.constants.O_RDONLY | noFollow); }
+    catch (error) {
+      if (['ELOOP', 'EMLINK', 'ENOENT'].includes(error.code)) throw savedFileChanged(staging, error);
+      return undefined; // uninspectable content receives the constant marker
+    }
+    opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || !sameSavedFileIdentity(savedFileIdentity(opened), expectedIdentity)) {
+      throw savedFileChanged(staging);
+    }
+    const body = readBoundedDescriptor(fd, opened.size, staging);
+    const afterRead = fs.fstatSync(fd, { bigint: true });
+    const afterPath = fs.lstatSync(staging, { bigint: true });
+    if (!sameSavedFileSnapshot(opened, afterRead)
+      || !sameSavedFileIdentity(savedFileIdentity(afterPath), expectedIdentity)
+      || afterPath.size !== afterRead.size || afterPath.mtimeNs !== afterRead.mtimeNs || afterPath.ctimeNs !== afterRead.ctimeNs) {
+      throw savedFileChanged(staging);
+    }
+    return body;
+  } catch (error) {
+    if (error.code === 'FROSTBYTE_SAVED_FILE_CHANGED') throw error;
+    try {
+      const current = fs.lstatSync(staging, { bigint: true });
+      if (!sameSavedFileIdentity(savedFileIdentity(current), expectedIdentity)
+        || (opened && !sameSavedFileSnapshot(opened, current))) throw savedFileChanged(staging);
+    } catch (verificationError) {
+      if (verificationError.code === 'FROSTBYTE_SAVED_FILE_CHANGED') throw verificationError;
+      throw savedFileChanged(staging, verificationError);
+    }
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** Move the exact original aside under a non-settings name, then emit only
+ * sanitized JSON and a fail-closed replacement. Raw bytes never acquire a
+ * settings.json.* quarantine name. */
+function recoverSettings(file, reason, expectedIdentity, body, replacement) {
+  let before;
+  try { before = fs.lstatSync(file, { bigint: true }); }
+  catch (error) { throw savedFileChanged(file, error); }
+  if (!sameSavedFileIdentity(savedFileIdentity(before), expectedIdentity)) throw savedFileChanged(file);
+  const staging = stagingPath(file);
+  fs.renameSync(file, staging);
+  let moved;
+  try { moved = fs.lstatSync(staging, { bigint: true }); }
+  catch (error) {
+    restoreStagedSettings(file, staging, expectedIdentity);
+    throw savedFileChanged(file, error);
+  }
+  if (!sameSavedFileIdentity(savedFileIdentity(moved), expectedIdentity)) {
+    restoreStagedSettings(file, staging, expectedIdentity);
+    throw savedFileChanged(file);
+  }
+
+  let preserved;
+  let active = replacement;
+  try {
+    if (!body && moved.isFile() && !moved.isSymbolicLink()) {
+      body = readStagedSettingsBody(staging, expectedIdentity);
+    }
+    preserved = backupSettingsContent(file, reason, body);
+    try { fs.lstatSync(file, { bigint: true }); }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (fs.existsSync(file)) throw savedFileChanged(file);
+    active = preserveInspectableSettings(body, replacement);
+    writeJson(file, active, {
+      maxBytes: MAX_SETTINGS_BYTES, overwrite: false, requireDirectorySync: true,
+    });
+    const finalStaged = fs.lstatSync(staging, { bigint: true });
+    if (!sameSavedFileIdentity(savedFileIdentity(finalStaged), expectedIdentity)
+      || !sameSavedFileSnapshot(moved, finalStaged)) throw savedFileChanged(staging);
+    fs.rmSync(staging, { force: true });
+  } catch (error) {
+    error.settingsRecoveryPath = staging;
+    throw error;
+  }
+  console.warn(`Settings recovery preserved sanitized content at ${preserved}${active.torrentNetworkMigrationRequired ? '; torrent networking requires review' : ''}.`);
+  return active;
+}
+
 function sameSavedFileSnapshot(left, right) {
   return sameSavedFileIdentity(savedFileIdentity(left), savedFileIdentity(right))
     && left.size === right.size && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
@@ -252,11 +489,17 @@ function readBoundedDescriptor(fd, expectedBytes, file) {
  * fallback where O_NOFOLLOW is unavailable; the final checks also reject a
  * pathname or inode mutation during the read.
  */
-function secureExistingFile(file, maxBytes) {
+function secureExistingFile(file, maxBytes, { settings = false } = {}) {
   let before;
   try {
     before = fs.lstatSync(file, { bigint: true });
     if (unsafeSavedFileStat(before)) {
+      if (settings) {
+        const error = new SyntaxError('Unsafe settings path');
+        error.savedFileIdentity = savedFileIdentity(before);
+        error.settingsRecoveryReason = 'unsafe';
+        throw error;
+      }
       const target = quarantineExact(file, 'unsafe', savedFileIdentity(before));
       console.warn(`Unsafe settings path preserved at ${target}.`);
       return null;
@@ -269,6 +512,7 @@ function secureExistingFile(file, maxBytes) {
   const expectedIdentity = savedFileIdentity(before);
   const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
   let fd;
+  let body;
   try {
     try { fd = fs.openSync(file, fs.constants.O_RDONLY | noFollow); }
     catch (error) {
@@ -295,10 +539,11 @@ function secureExistingFile(file, maxBytes) {
     if (beforeRead.size > BigInt(maxBytes)) {
       const error = new SyntaxError(`${path.basename(file)} is too large`);
       error.savedFileIdentity = expectedIdentity;
+      if (settings) error.settingsRecoveryReason = 'corrupt';
       throw error;
     }
 
-    const body = readBoundedDescriptor(fd, beforeRead.size, file);
+    body = readBoundedDescriptor(fd, beforeRead.size, file);
     const afterRead = fs.fstatSync(fd, { bigint: true });
     let afterPath;
     try { afterPath = fs.lstatSync(file, { bigint: true }); }
@@ -309,7 +554,22 @@ function secureExistingFile(file, maxBytes) {
       || afterPath.size !== afterRead.size || afterPath.mtimeNs !== afterRead.mtimeNs || afterPath.ctimeNs !== afterRead.ctimeNs) {
       throw savedFileChanged(file);
     }
-    return { body, text: body.toString('utf8'), identity: expectedIdentity };
+    let text;
+    try { text = settings ? new TextDecoder('utf-8', { fatal: true }).decode(body) : body.toString('utf8'); }
+    catch (cause) {
+      const error = new SyntaxError('Invalid saved JSON encoding', { cause });
+      error.savedFileIdentity = expectedIdentity;
+      if (settings) error.settingsRecoveryReason = 'corrupt';
+      throw error;
+    }
+    return { body, text, identity: expectedIdentity };
+  } catch (error) {
+    if (settings && error.code !== 'FROSTBYTE_SAVED_FILE_CHANGED' && !error.savedFileIdentity) {
+      error.savedFileIdentity = expectedIdentity;
+      error.settingsRecoveryReason ||= 'unreadable';
+    }
+    if (settings && body && !error.savedFileBody) error.savedFileBody = body;
+    throw error;
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
   }
@@ -317,6 +577,7 @@ function secureExistingFile(file, maxBytes) {
 
 function settingValue(key, value) {
   if (!Object.hasOwn(DEFAULTS, key)) throw new Error(`Unknown setting: ${key}`);
+  if (key === 'torrentBindInterface') throw new Error('Torrent interface binding is unsupported; configure a SOCKS5 proxy instead.');
   const expected = DEFAULTS[key];
   if (Array.isArray(expected)) {
     if (!Array.isArray(value)) throw new Error(`Invalid value for ${key}`);
@@ -338,6 +599,21 @@ function settingValue(key, value) {
   if (key === 'extraTrackers' && value) {
     return normalizeExtraTrackers(value);
   }
+  if (key === 'torrentProxy') {
+    const normalized = normalizeSocks5Proxy(value);
+    // Defense in depth while older normalizers are being replaced: never
+    // persist an authenticated proxy URL, even if parsing accepted it.
+    if (normalized) {
+      const url = new URL(normalized);
+      if (url.username || url.password) {
+        throw Object.assign(new Error('SOCKS5 proxy credentials are unsupported.'), { code: 'FROSTBYTE_PROXY_CREDENTIALS' });
+      }
+    }
+    return normalized;
+  }
+  if (key === 'torrentNetworkBlockReason' && value !== '' && value !== TORRENT_NETWORK_BLOCK_REASON) {
+    throw new Error('Invalid torrent network migration reason.');
+  }
   if (key === 'downloadDir' && !path.isAbsolute(value)) throw new Error('Choose an absolute download folder');
   if (key === 'completedDir' && value && !path.isAbsolute(value)) throw new Error('Choose an absolute completed folder');
   if (process.platform === 'win32' && ['downloadDir', 'completedDir'].includes(key) && value && /^(?:\\\\|\/\/|\\[?.]\\)/.test(value)) throw new Error('Choose a folder on a local drive');
@@ -350,39 +626,108 @@ function protocol(value) {
   try { return new URL(value).protocol; } catch { return ''; }
 }
 
+function migrationSettings(settings = {}) {
+  return {
+    ...structuredClone(DEFAULTS), ...settings,
+    torrentProxy: '', torrentBindInterface: '', publicTrackers: false,
+    publicTrackersConsent: false, extraTrackers: '',
+    torrentNetworkMigrationRequired: true,
+    torrentNetworkBlockReason: TORRENT_NETWORK_BLOCK_REASON,
+  };
+}
+
+function hasPublicTrackerAnnounces(settings) {
+  return settings.publicTrackers === true || settings.extraTrackers !== '';
+}
+
+function validPublicTrackerState(settings) {
+  return !hasPublicTrackerAnnounces(settings)
+    || (settings.publicTrackers === true && settings.publicTrackersConsent === true);
+}
+
+function validMigrationState(settings) {
+  return settings.torrentNetworkMigrationRequired === true
+    ? settings.torrentNetworkBlockReason === TORRENT_NETWORK_BLOCK_REASON
+    : settings.torrentNetworkMigrationRequired === false && settings.torrentNetworkBlockReason === '';
+}
+
+function preserveInspectableSettings(body, replacement) {
+  const preserved = { ...replacement };
+  if (!body) return preserved;
+  try {
+    const saved = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body));
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return replacement;
+    for (const [key, value] of Object.entries(saved)) {
+      if (MIGRATION_CONTROLLED_SETTINGS.has(key) || !Object.hasOwn(DEFAULTS, key)) continue;
+      try { preserved[key] = settingValue(key, value); } catch { /* retain the safe default */ }
+    }
+    if (!Object.hasOwn(saved, 'bandwidthMode') && preserved.schedEnabled) preserved.bandwidthMode = 'schedule';
+    return preserved;
+  } catch {
+    return replacement;
+  }
+}
+
 function readSettings() {
   let loaded;
+  assertNoPendingSettingsRecovery();
   try {
-    loaded = secureExistingFile(SETTINGS_FILE, MAX_SETTINGS_BYTES);
-    if (!loaded) return structuredClone(DEFAULTS);
-    const saved = JSON.parse(loaded.text);
-    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new SyntaxError('Expected an object');
-    const settings = structuredClone(DEFAULTS);
-    const invalid = [];
-    for (const [key, value] of Object.entries(saved)) {
-      try { settings[key] = settingValue(key, value); }
-      catch { invalid.push(key); }
-    }
-    // Preserve an explicitly configured legacy schedule, but never resurrect
-    // a session-only ALT override. New manual choices survive restarts.
-    if (!Object.hasOwn(saved, 'bandwidthMode') && settings.schedEnabled) settings.bandwidthMode = 'schedule';
-    if (invalid.length) {
-      const preserved = backupContent(SETTINGS_FILE, 'invalid', loaded.body);
-      console.warn(`Invalid settings (${invalid.join(', ')}) preserved at ${preserved}. Safe values were loaded.`);
-      writeJson(SETTINGS_FILE, settings);
-    }
-    return settings;
-  } catch (err) {
-    if (err.code === 'ENOENT') return structuredClone(DEFAULTS);
-    if (!(err instanceof SyntaxError)) throw err;
-    const identity = loaded?.identity ?? err.savedFileIdentity;
-    if (!identity) throw err;
-    const preserved = quarantineExact(SETTINGS_FILE, 'corrupt', identity);
-    console.warn(`Unreadable JSON preserved at ${preserved}. Loading defaults.`);
-    const defaults = structuredClone(DEFAULTS);
-    writeJson(SETTINGS_FILE, defaults);
-    return defaults;
+    loaded = secureExistingFile(SETTINGS_FILE, MAX_SETTINGS_BYTES, { settings: true });
+  } catch (error) {
+    const identity = error.savedFileIdentity;
+    if (!identity) throw error;
+    return recoverSettings(
+      SETTINGS_FILE, error.settingsRecoveryReason || 'unreadable', identity,
+      error.savedFileBody, migrationSettings(),
+    );
   }
+  // Only the initial lstat ENOENT returns null. Later disappearance and race
+  // failures throw instead of silently selecting direct networking.
+  if (!loaded) return structuredClone(DEFAULTS);
+
+  let saved;
+  try {
+    saved = JSON.parse(loaded.text);
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new SyntaxError('Expected an object');
+  } catch {
+    return recoverSettings(SETTINGS_FILE, 'corrupt', loaded.identity, loaded.body, migrationSettings());
+  }
+
+  const settings = structuredClone(DEFAULTS);
+  let invalid = false;
+  let networkMigration = false;
+  for (const [key, value] of Object.entries(saved)) {
+    if (key === 'torrentBindInterface') {
+      if (value === '') settings[key] = '';
+      else { invalid = true; networkMigration = true; settings[key] = ''; }
+      continue;
+    }
+    if (key === 'torrentNetworkBlockReason') {
+      if (value === '' || value === TORRENT_NETWORK_BLOCK_REASON) settings[key] = value;
+      else { invalid = true; networkMigration = true; settings[key] = ''; }
+      continue;
+    }
+    try { settings[key] = settingValue(key, value); }
+    catch {
+      invalid = true;
+      if (MIGRATION_CONTROLLED_SETTINGS.has(key)) networkMigration = true;
+    }
+  }
+  // Preserve an explicitly configured legacy schedule, but never resurrect
+  // a session-only ALT override. New manual choices survive restarts.
+  if (!Object.hasOwn(saved, 'bandwidthMode') && settings.schedEnabled) settings.bandwidthMode = 'schedule';
+  if (Object.hasOwn(saved, 'extraTrackers') && saved.extraTrackers !== ''
+    && settings.publicTrackersConsent !== true) networkMigration = true;
+  if (!validPublicTrackerState(settings)) networkMigration = true;
+  if (!validMigrationState(settings)) networkMigration = true;
+
+  if (invalid || networkMigration) {
+    return recoverSettings(
+      SETTINGS_FILE, 'invalid', loaded.identity, loaded.body,
+      networkMigration ? migrationSettings(settings) : settings,
+    );
+  }
+  return settings;
 }
 
 function readJson(file, fallback) {
@@ -406,7 +751,7 @@ function readJson(file, fallback) {
   }
 }
 
-export function writeJson(file, data, { maxBytes = Infinity } = {}) {
+export function writeJson(file, data, { maxBytes = Infinity, overwrite = true, requireDirectorySync = false } = {}) {
   const directory = path.dirname(file);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const body = JSON.stringify(data, null, 2);
@@ -420,11 +765,37 @@ export function writeJson(file, data, { maxBytes = Infinity } = {}) {
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
-    fs.renameSync(temporary, file);
+    if (overwrite) fs.renameSync(temporary, file);
+    else {
+      // Publish without replacing a pathname claimed by a racer. Some
+      // filesystems cannot hardlink; exclusive creation is the portable
+      // no-clobber fallback and interrupted recovery remains pending.
+      try { fs.linkSync(temporary, file); }
+      catch (error) {
+        if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(error.code)) throw error;
+        let publishFd;
+        try {
+          publishFd = fs.openSync(
+            file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow, 0o600,
+          );
+          fs.writeFileSync(publishFd, body);
+          fs.fsyncSync(publishFd);
+          fs.closeSync(publishFd);
+          publishFd = undefined;
+        } finally {
+          if (publishFd !== undefined) try { fs.closeSync(publishFd); } catch { /* retain the original error */ }
+        }
+      }
+      fs.rmSync(temporary, { force: true });
+    }
     try {
       const directoryFd = fs.openSync(directory, fs.constants.O_RDONLY);
       try { fs.fsyncSync(directoryFd); } finally { fs.closeSync(directoryFd); }
-    } catch { /* directory fsync is unavailable on Windows and some filesystems */ }
+    } catch (error) {
+      // Recovery retains its raw staging file unless the sanitized active
+      // replacement is durable; a crash must not look like a fresh profile.
+      if (requireDirectorySync) throw error;
+    }
   } catch (error) {
     if (fd !== undefined) try { fs.closeSync(fd); } catch { /* already closed */ }
     try { fs.rmSync(temporary, { force: true }); } catch { /* best-effort cleanup */ }
@@ -434,11 +805,16 @@ export function writeJson(file, data, { maxBytes = Infinity } = {}) {
 
 export class Store {
   constructor() {
+    const releaseTransaction = acquireSettingsTransaction();
+    try {
     fs.mkdirSync(APP_DIR, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') {
       try { fs.chmodSync(APP_DIR, 0o700); } catch { /* retain access on unusual filesystems */ }
     }
     this.settings = readSettings();
+    Object.defineProperty(this, 'settingsSnapshot', {
+      value: JSON.stringify(this.settings), writable: true, enumerable: false,
+    });
     this.state = readJson(STATE_FILE, STATE_DEFAULTS);
     // Normalize per default shape: array keys are culled and capped; object keys
     // (Hub entitlement/config/updates) must never be forced to arrays.
@@ -469,7 +845,15 @@ export class Store {
     fs.mkdirSync(this.settings.downloadDir, { recursive: true });
     // Create the config dir up front so "open storage location" works on a
     // fresh install, before anything has been written.
-    if (!fs.existsSync(SETTINGS_FILE)) writeJson(SETTINGS_FILE, this.settings);
+    if (!fs.existsSync(SETTINGS_FILE)) {
+      try { writeJson(SETTINGS_FILE, this.settings, { overwrite: false }); }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        this.settings = readSettings();
+        this.settingsSnapshot = JSON.stringify(this.settings);
+      }
+    }
+    } finally { releaseTransaction(); }
   }
 
   get appDir() { return APP_DIR; }
@@ -581,14 +965,66 @@ export class Store {
     return this.getItemKinds();
   }
 
-  setSettings(patch) {
-    const next = { ...this.settings };
-    for (const [key, value] of Object.entries(patch ?? {})) {
+  setSettings(patch, { reviewed = false } = {}) {
+    const releaseTransaction = acquireSettingsTransaction();
+    try { return this._setSettingsLocked(patch, { reviewed }); }
+    finally { releaseTransaction(); }
+  }
+
+  _setSettingsLocked(patch, { reviewed = false } = {}) {
+    const changes = patch ?? {};
+    if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw new Error('Settings patch must be an object.');
+    const withdrawal = Object.hasOwn(changes, 'publicTrackers') && changes.publicTrackers === false;
+    const latest = readSettings();
+    if (!withdrawal && JSON.stringify(latest) !== this.settingsSnapshot) {
+      throw Object.assign(new Error('Settings changed in another writer; reload and review the change again.'), {
+        code: 'FROSTBYTE_SETTINGS_CHANGED',
+      });
+    }
+    const current = withdrawal ? latest : this.settings;
+    const next = { ...current };
+    for (const [key, value] of Object.entries(changes)) {
       next[key] = settingValue(key, value);
     }
-    if (patch.downloadDir) fs.mkdirSync(next.downloadDir, { recursive: true });
+    const suppliedConsent = Object.hasOwn(changes, 'publicTrackersConsent') && changes.publicTrackersConsent === true;
+    if (suppliedConsent && !current.publicTrackersConsent) {
+      throw new Error('Public tracker consent requires prior native-reviewed consent.');
+    }
+    if (withdrawal) {
+      next.publicTrackers = false;
+      next.publicTrackersConsent = false;
+      next.extraTrackers = '';
+    }
+
+    const enablingPublic = next.publicTrackers === true && current.publicTrackers !== true;
+    const enablingExtra = next.extraTrackers !== '' && next.extraTrackers !== current.extraTrackers;
+    if ((enablingPublic || enablingExtra) && reviewed !== true) {
+      throw new Error('Public tracker announces require native review.');
+    }
+    // Consent is store-recorded evidence of the main process's completed
+    // native review, not a boolean the renderer can grant itself.
+    if (reviewed === true && (enablingPublic || enablingExtra) && !suppliedConsent) {
+      next.publicTrackersConsent = true;
+    }
+    if (!validPublicTrackerState(next)) {
+      throw new Error('Public tracker announces require public trackers and native-reviewed consent.');
+    }
+
+    const clearsMigration = current.torrentNetworkMigrationRequired === true
+      && next.torrentNetworkMigrationRequired === false;
+    const clearsReason = current.torrentNetworkBlockReason !== ''
+      && next.torrentNetworkBlockReason === '';
+    if ((clearsMigration || clearsReason) && reviewed !== true) {
+      throw new Error('Clearing the torrent network migration gate requires native review.');
+    }
+    if (!validMigrationState(next)) {
+      throw new Error('Torrent network migration state and block reason are inconsistent.');
+    }
+
+    if (changes.downloadDir) fs.mkdirSync(next.downloadDir, { recursive: true });
     writeJson(SETTINGS_FILE, next);
     this.settings = next;
+    this.settingsSnapshot = JSON.stringify(next);
     return this.getSettings();
   }
 

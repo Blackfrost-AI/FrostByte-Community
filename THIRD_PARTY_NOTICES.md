@@ -217,6 +217,7 @@ statements are preserved without silently replacing either one.
 | tunnel-agent@0.6.0 | Apache-2.0 | [Files](licenses/npm/tunnel-agent@0.6.0) |
 | tweetnacl@0.14.5 | Unlicense | [Files](licenses/npm/tweetnacl@0.14.5) |
 | uint8-util@2.3.2 | MIT | [Files](licenses/npm/uint8-util@2.3.2) |
+| undici@7.30.5 | MIT | [Files](licenses/npm/undici@7.30.5) |
 | unordered-array-remove@1.0.2 | MIT | [Files](licenses/npm/unordered-array-remove@1.0.2) |
 | unordered-set@2.0.1 | MIT | [Files](licenses/npm/unordered-set@2.0.1) |
 | ut_metadata@5.0.1 | MIT | [Files](licenses/npm/ut_metadata@5.0.1) |

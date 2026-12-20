@@ -3,7 +3,7 @@ import fsSync from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { KuboRuntime, readPrivateJson } from './ipfs-runtime.js';
+import { KuboRuntime, readPrivateJson, ensureWithOwnership } from './ipfs-runtime.js';
 import { parseIpfsSource } from '../shared/ipfs-source.js';
 import { validatePortableRelativePath, validatePortablePathSet, filesystemPathKey } from './portable-path.js';
 import { contentKind } from '../shared/content-kind.js';
@@ -11,6 +11,7 @@ import { writeJson } from './store.js';
 import { checkOrigin, recordedFile } from './aeon-origin-check.js';
 import { normalizeOriginResult, originBlocksSharing, ORIGIN_SHARE_BLOCKED } from '../shared/aeon-origin-status.js';
 import { integrityBlocksSharing, INTEGRITY_SHARE_BLOCKED } from './integrity-service.js';
+import { assertNetworkWorkAllowed, networkWorkBlocked } from './torrent-policy.js';
 
 /** Import parameters fixed by the AEON Model Share protocol. Spelled out so
  * the same files produce the same CID on FrostByte and on an Orb, whatever
@@ -128,6 +129,7 @@ export class IpfsTransfers extends EventEmitter {
     // Non-isolated (app and companion) instances fail closed without it.
     this.integrity = null; this.requireIntegrity = requireIntegrity;
     this.shareTail = Promise.resolve(); this.stopping = false; this.stats = { uploadSpeed: 0, uploaded: 0, peers: 0 }; this.polling = false;
+    this.publisherGeneration = 0; this.publisherWork = null; this.publisherRetirement = null;
   }
   async load() {
     try {
@@ -170,6 +172,7 @@ export class IpfsTransfers extends EventEmitter {
   inspect(source) {
     if (this.loadError) return Promise.reject(new Error(this.loadError));
     if (this.stopping) return Promise.reject(new Error('IPFS is stopping.'));
+    try { assertNetworkWorkAllowed(); } catch (error) { return Promise.reject(error); }
     const controller = new AbortController();
     const work = this.inspectSource(source, AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]));
     this.inspections.set(controller, work);
@@ -221,6 +224,7 @@ export class IpfsTransfers extends EventEmitter {
   async add(request) {
     if (this.loadError) throw new Error(this.loadError);
     if (this.stopping) throw new Error('IPFS is stopping.');
+    assertNetworkWorkAllowed();
     const selected = this.selection(request), approved = await this.requireDestination(request.destination);
     if (!path.isAbsolute(approved) || path.resolve(approved) !== approved) throw new Error('Choose an absolute IPFS destination.');
     const rootLink = await fs.lstat(approved);
@@ -267,6 +271,7 @@ export class IpfsTransfers extends EventEmitter {
   }
   start(job) {
     if (this.running.has(job.id) || this.stopping) throw new Error('This IPFS transfer is already changing.');
+    assertNetworkWorkAllowed();
     const previous = { status: job.status, error: job.error, cleared: job.cleared, updatedAt: job.updatedAt };
     job.controller = new AbortController(); job.status = 'active'; job.error = ''; job.cleared = false;
     try { this.persist(); }
@@ -419,6 +424,7 @@ export class IpfsTransfers extends EventEmitter {
   }
   async changeSharing(id, enabled) {
     if (this.stopping || this.loadError) throw new Error(this.loadError || 'IPFS is stopping.');
+    if (enabled) assertNetworkWorkAllowed();
     this.shareController = new AbortController();
     const signal = this.shareController.signal;
     const job = this.record(id);
@@ -458,6 +464,7 @@ export class IpfsTransfers extends EventEmitter {
   }
   async changeMirror(id, enabled, spec) {
     if (this.stopping || this.loadError) throw new Error(this.loadError || 'IPFS is stopping.');
+    if (enabled) assertNetworkWorkAllowed();
     this.shareController = new AbortController();
     const signal = this.shareController.signal, previous = this.mirrors.get(id);
     if (!enabled) { if (previous?.sharing) await this.applySharing(previous, false, null, signal); return; }
@@ -481,14 +488,117 @@ export class IpfsTransfers extends EventEmitter {
       this.persist(); throw error;
     }
   }
-  /** Restart the serving node so a changed setting takes effect. It comes
-   * back only if something is shared; nothing is added to what it serves. */
-  restartPublisher() {
+  beginPublisherOperation() {
+    const ownedAttempt = this.publisher.startingAttempt || this.publisher.activeAttempt || null;
+    const operation = { generation: this.publisherGeneration, interrupted: false, ensurePromise: null,
+      ownedChild: ownedAttempt ? ownedAttempt.child : this.publisher.child, ownedAttempt,
+      controller: new AbortController(), ensureSettled: false, retired: null, previousRetirement: this.publisherRetirement || Promise.resolve() };
+    this.publisherWork = operation;
+    return operation;
+  }
+  publisherInterrupted(operation) { return operation.interrupted || operation.generation !== this.publisherGeneration; }
+  ensurePublisher(operation) {
+    let ensuring;
+    try {
+      if (this.publisherInterrupted(operation) || this.stopping || operation.controller.signal.aborted) throw new Error('IPFS publisher operation was interrupted.');
+      ensuring = ensureWithOwnership(this.publisher, { signal: operation.controller.signal }, operation, true);
+    } catch (error) { ensuring = Promise.reject(error); }
+    operation.ensurePromise = ensuring;
+    operation.ownedAttempt = ensuring.attempt || operation.ownedAttempt;
+    ensuring.then(() => {
+      operation.ensureSettled = true;
+      operation.ownedAttempt = ensuring.attempt || operation.ownedAttempt;
+      // A real attempt owns only the child it created. A null attempt child
+      // means a healthy external child was reused, not adopted by this operation.
+      operation.ownedChild = operation.ownedAttempt ? operation.ownedAttempt.child : operation.ownedChild;
+    }, () => { operation.ensureSettled = true; }).catch(() => {});
+    return ensuring;
+  }
+  stopOwnedPublisher(operation) {
+    // Identity is read synchronously before stop()'s first await. Unknown
+    // ownership fails closed; it never falls back to stopping a replacement.
+    const attempt = operation?.ensurePromise?.attempt || operation?.ownedAttempt || null;
+    const child = attempt ? attempt.child : operation?.ownedChild || null;
+    if (operation?.legacyConflict) return Promise.resolve();
+    if (!attempt?.synthetic && !child && !(attempt?.controller && attempt?.signal)) return Promise.resolve();
+    if (attempt?.synthetic && !child && operation.ensureSettled) return Promise.resolve();
+    return Promise.resolve(operation?.legacyStop ? operation.legacyStop({ child, attempt }) : this.publisher.stop({ child, attempt }));
+  }
+  /** Interrupt without discarding durable shares. Every later publisher
+   * operation waits for this barrier, so late cleanup cannot kill a replacement. */
+  interruptPublisher() {
+    this.publisherGeneration++;
+    const operation = this.publisherWork;
+    if (operation) { operation.interrupted = true; operation.controller.abort(); }
+    this.shareController?.abort();
+    this.publisher.publishing = false; this.stats.uploadSpeed = 0; this.stats.peers = 0;
+    const unownedAttempt = operation ? null : this.publisher.startingAttempt || this.publisher.activeAttempt || null;
+    const unownedChild = operation ? null : unownedAttempt ? unownedAttempt.child : this.publisher.child;
+    const clearing = () => {
+      this.publisher.publishing = false; this.stats.uploadSpeed = 0; this.stats.peers = 0;
+      if (operation) return this.stopOwnedPublisher(operation);
+      if (!unownedChild && !(unownedAttempt?.controller && unownedAttempt?.signal)) return Promise.resolve();
+      // Capture happens at interruption, not when this deferred callback runs.
+      return Promise.resolve(this.publisher.stop({ child: unownedChild, attempt: unownedAttempt }));
+    };
+    const prior = [this.publisherRetirement, operation?.retired, operation?.previousRetirement].filter(Boolean);
+    const previous = prior.length ? Promise.allSettled(prior).then(() => {}) : Promise.resolve();
+    const ensuring = operation?.ensurePromise || Promise.resolve();
+    const stopping = Promise.resolve().then(clearing);
+    stopping.catch(() => {});
+    const retired = Promise.allSettled([previous, ensuring, stopping]).then(clearing, clearing);
+    retired.catch(() => {});
+    if (operation) { operation.interruptStop = stopping; operation.retired = retired; }
+    this.publisherRetirement = retired;
+    this.emit('change', this.snapshot());
+    return stopping;
+  }
+  /** Restart the serving node. `recovery` is Model Share's explicit post-gate
+   * retry and may start a stopped publisher for durable shared records. */
+  restartPublisher({ recovery = false } = {}) {
+    // Preserve the existing prototype-method-on-a-lightweight-manager contract.
+    this.beginPublisherOperation ||= IpfsTransfers.prototype.beginPublisherOperation;
+    this.publisherInterrupted ||= IpfsTransfers.prototype.publisherInterrupted;
+    this.ensurePublisher ||= IpfsTransfers.prototype.ensurePublisher;
+    this.stopOwnedPublisher ||= IpfsTransfers.prototype.stopOwnedPublisher;
     const work = this.shareTail.then(async () => {
-      if (this.stopping || !this.publisher.child) return;
-      await this.publisher.stop();
-      if (this.shared().length && !this.stopping) { this.publisher.publishing = true; await this.publisher.ensure(); }
-      this.emit('change', this.snapshot());
+      if (this.stopping) return;
+      const operation = this.beginPublisherOperation();
+      const interrupted = () => this.publisherInterrupted(operation);
+      try {
+        await operation.previousRetirement.catch(() => {});
+        let blocked = networkWorkBlocked() || interrupted();
+        if (!blocked && !recovery && !this.publisher.child) return;
+        if (interrupted()) await this.stopOwnedPublisher(operation);
+        else await this.publisher.stop();
+        if (networkWorkBlocked() || interrupted()) blocked = true;
+        if (blocked) {
+          this.publisher.publishing = false; this.stats.uploadSpeed = 0; this.stats.peers = 0;
+          this.emit('change', this.snapshot()); return;
+        }
+        let failure = null;
+        if (this.shared().length && !this.stopping) {
+          this.publisher.publishing = true;
+          const ensuring = this.ensurePublisher(operation);
+          try { await ensuring; }
+          catch (error) {
+            if (!networkWorkBlocked() && !interrupted()) throw error;
+            blocked = true; failure = error;
+          }
+          if (networkWorkBlocked() || interrupted()) blocked = true;
+          if (blocked) {
+            this.publisher.publishing = false; this.stats.uploadSpeed = 0; this.stats.peers = 0;
+            await Promise.allSettled([ensuring, operation.interruptStop || Promise.resolve()]);
+            if (failure) await this.stopOwnedPublisher(operation).catch(() => {});
+            else await this.stopOwnedPublisher(operation);
+          }
+        }
+        this.emit('change', this.snapshot());
+        if (failure) throw failure;
+      } finally {
+        if (interrupted()) await operation.retired?.catch(() => {});
+        if (this.publisherWork === operation) this.publisherWork = null;
+      }
     });
     this.shareTail = work.catch(() => {}); return work;
   }
@@ -535,37 +645,101 @@ export class IpfsTransfers extends EventEmitter {
    * The serving node is offline while its allowed content set changes, and
    * any failure leaves it stopped. */
   async applySharing(record, enabled, entries, signal) {
-    await this.publisher.stop(); this.publisher.publishing = false; this.stats.uploadSpeed = 0;
+    this.beginPublisherOperation ||= IpfsTransfers.prototype.beginPublisherOperation;
+    this.publisherInterrupted ||= IpfsTransfers.prototype.publisherInterrupted;
+    this.ensurePublisher ||= IpfsTransfers.prototype.ensurePublisher;
+    this.stopOwnedPublisher ||= IpfsTransfers.prototype.stopOwnedPublisher;
+    const operation = this.beginPublisherOperation();
     try {
+      await operation.previousRetirement.catch(() => {});
+      return await this.applySharingTracked(record, enabled, entries, signal, operation);
+    } finally {
+      if (this.publisherInterrupted(operation)) await operation.retired?.catch(() => {});
+      if (this.publisherWork === operation) this.publisherWork = null;
+    }
+  }
+  async applySharingTracked(record, enabled, entries, signal, operation) {
+    // Once a gate is observed, this serialized operation remains in teardown
+    // mode even if policy clears while a local stop is awaiting. This prevents
+    // a late recovery path from restarting Kubo after the blocked path returns.
+    let blocked = networkWorkBlocked(), blockedError = null;
+    const observeNetwork = () => { if (networkWorkBlocked() || this.stopping || this.publisherInterrupted(operation)) blocked = true; };
+    const checkNetwork = () => {
+      observeNetwork();
+      if (!blocked) return;
+      if (!blockedError) {
+        try { assertNetworkWorkAllowed(); } catch (error) { blockedError = error; }
+        blockedError ||= new Error('IPFS network activity was blocked during this operation.');
+      }
+      throw blockedError;
+    };
+    if (this.publisherInterrupted(operation)) await this.stopOwnedPublisher(operation);
+    else await this.publisher.stop();
+    this.publisher.publishing = false; this.stats.uploadSpeed = 0;
+    observeNetwork();
+    if (blocked && !enabled) {
+      record.sharing = false; this.stats.peers = 0;
+      this.persist(); return; // persist() emits the local change.
+    }
+    try {
+      checkNetwork();
+      // Preserve the original unblocked disable ordering: its durable local
+      // state is saved before the serving node is restarted for other shares.
       if (!enabled) { record.sharing = false; this.persist(); }
-      await this.publisher.ensure();
-      if (enabled) record.shareCid = await this.importCollection(entries(), signal);
+      await this.ensurePublisher(operation); checkNetwork();
+      if (enabled) { record.shareCid = await this.importCollection(entries(), signal); checkNetwork(); }
       record.sharing = enabled;
       const permitted = new Set(this.shared().map(row => row.shareCid));
-      const pins = await this.publisher.json('pin/ls', { type: 'recursive' });
-      for (const cid of Object.keys(pins.Keys || {})) if (!permitted.has(cid) && !this.keepPins.has(cid)) await this.publisher.json('pin/rm', { arg: cid });
-      if (enabled) await this.publisher.json('pin/add', { arg: record.shareCid });
+      checkNetwork();
+      const pins = await this.publisher.json('pin/ls', { type: 'recursive' }); checkNetwork();
+      for (const cid of Object.keys(pins.Keys || {})) if (!permitted.has(cid) && !this.keepPins.has(cid)) {
+        checkNetwork(); await this.publisher.json('pin/rm', { arg: cid }); checkNetwork();
+      }
+      if (enabled) { checkNetwork(); await this.publisher.json('pin/add', { arg: record.shareCid }); checkNetwork(); }
+      checkNetwork();
       const gc = await this.publisher.request('repo/gc', {}, { signal, timeout: 30 * 60_000 });
-      await drainGc(gc);
-      this.persist(); await this.publisher.stop();
-      if (permitted.size && !this.stopping) { this.publisher.publishing = true; await this.publisher.ensure(); }
+      await drainGc(gc); checkNetwork();
+      this.persist(); await this.publisher.stop(); checkNetwork();
+      if (permitted.size && !this.stopping) {
+        this.publisher.publishing = true; checkNetwork();
+        await this.ensurePublisher(operation); checkNetwork();
+      }
     } catch (error) {
+      // Only an interruption raised by our own gate check may complete an
+      // explicit disable as local teardown. Preserve earlier RPC, abort, and
+      // persistence failures even if policy closes during cleanup/recovery.
+      const gateInterrupted = blocked && error === blockedError;
+      observeNetwork();
       record.sharing = false;
-      await this.publisher.stop().catch(() => {});
-      this.publisher.publishing = false;
+      if (blocked || this.publisherInterrupted(operation)) await this.stopOwnedPublisher(operation).catch(() => {});
+      else await this.publisher.stop().catch(() => {});
+      observeNetwork();
+      this.publisher.publishing = false; this.stats.uploadSpeed = 0;
+      if (blocked) this.stats.peers = 0;
+      // An explicit disable remains a successful local teardown if the gate
+      // closes while an RPC that was already in flight is settling.
+      if (gateInterrupted && !enabled) { this.persist(); return; }
       // A failure enabling one share must not take every other share offline
       // while their records still say sharing is on: restore the publisher
       // for remaining shares, or normalize them consistently offline. A
-      // persistence failure here must not mask the original error.
+      // persistence failure here must not mask the original error. A blocked
+      // operation never takes either recovery path that can start Kubo.
       try { this.persist(); } catch { /* preserve the sharing error */ }
-      if (this.shared().length && !this.stopping) {
+      if (!blocked && this.shared().length && !this.stopping) {
         try {
-          this.publisher.publishing = true;
-          await this.publisher.ensure();
+          this.publisher.publishing = true; checkNetwork();
+          await this.ensurePublisher(operation); checkNetwork();
         } catch {
-          this.publisher.publishing = false;
-          for (const row of this.shared()) row.sharing = false;
-          try { this.persist(); } catch { /* preserve the sharing error */ }
+          this.publisher.publishing = false; observeNetwork();
+          if (blocked) {
+            // ensure() may have started Kubo before the gate closed. The
+            // recovery catch must tear it down too, not merely clear a flag.
+            await this.stopOwnedPublisher(operation).catch(() => {});
+            this.stats.peers = 0;
+          } else {
+            for (const row of this.shared()) row.sharing = false;
+            try { this.persist(); } catch { /* preserve the sharing error */ }
+          }
         }
       }
       this.emit('change', this.snapshot());
@@ -576,6 +750,7 @@ export class IpfsTransfers extends EventEmitter {
   async clearCache() {
     if (this.stopping || this.loadError) throw new Error(this.loadError || 'IPFS is stopping.');
     if (this.running.size) throw new Error('Pause IPFS downloads before clearing their block cache.');
+    assertNetworkWorkAllowed();
     await this.reader.ensure(); const result = await this.reader.request('repo/gc', {}, { timeout: 30 * 60_000 });
     await drainGc(result);
   }
@@ -612,7 +787,7 @@ export class IpfsTransfers extends EventEmitter {
     await this.sampleInventory();
   }
   async sampleStats() {
-    if (!this.publisher.url || !this.publisher.publishing || this.polling) return;
+    if (networkWorkBlocked() || !this.publisher.url || !this.publisher.publishing || this.polling) return;
     this.polling = true;
     try { const [bw, peers] = await Promise.all([this.publisher.json('stats/bw', {}, { timeout: 2000 }), this.publisher.json('swarm/peers', {}, { timeout: 2000 })]); this.stats = { uploadSpeed: Math.max(0, bw.RateOut || 0), uploaded: Math.max(0, bw.TotalOut || 0), peers: peers.Peers?.length || 0 }; }
     catch { this.stats.uploadSpeed = 0; } finally { this.polling = false; }
@@ -624,7 +799,10 @@ export class IpfsTransfers extends EventEmitter {
     for (const controller of this.inspections.keys()) controller.abort();
     for (const job of this.jobs.values()) job.controller?.abort();
     this.closing = (async () => {
-      await Promise.allSettled([...this.running.values(), ...this.inspections.values()]); await this.shareTail;
+      await Promise.allSettled([...this.running.values(), ...this.inspections.values()]);
+      // Never hold close() behind an uncancellable publisher ensure/shareTail.
+      const stopping = this.interruptPublisher().catch(() => {});
+      await stopping;
       await Promise.all([this.reader.stop(), this.publisher.stop()]); if (!this.loadError) this.persist();
     })();
     return this.closing;

@@ -149,6 +149,7 @@ test('HF destination remains bound to the chosen Mac when the selected device ch
   await page.evaluate(() => window.frostbyte.selectDevice('dgx'));
   await page.waitForTimeout(1800);
   await expect(page.locator('#hf-target')).toHaveValue('mac-studio');
+  await expect(page.locator('#hf-spark-destination')).toHaveValue('/Volumes/Models');
   await page.locator('#hf-download').click();
   await expect(page.locator('#view-transfers')).toBeVisible();
   expect(await app.evaluate(() => globalThis.devicesFixture.downloads[0])).toMatchObject({ deviceId: 'mac-studio', destination: '/Volumes/Models', repoId: 'owner/new-model' });
@@ -158,6 +159,99 @@ test('HF destination remains bound to the chosen Mac when the selected device ch
   await page.locator('#devices-back').click();
   await expect(page.locator('[data-select-device="mac-studio"]')).toContainText('Offline');
   await expect(page.locator('[data-select-device="mac-studio"] img')).toHaveAttribute('src', /mac-studio.png$/);
+});
+
+test('offline and forgotten HF targets stay bound instead of falling back to the selected device', async () => {
+  await page.locator('#nav [data-tab="hf"]').click();
+  await page.locator('#hf-q').fill('new-model'); await page.locator('#hf-go').click();
+  await page.locator('#grid-hf tbody tr').click();
+  await page.locator('#hf-target').selectOption('mac-studio'); await page.locator('#hf-configs').click();
+  await page.evaluate(() => window.frostbyte.selectDevice('dgx')); await page.waitForTimeout(1800);
+  await app.evaluate(() => { globalThis.devicesFixture.state.devices[0].connected = false; }); await page.waitForTimeout(1800);
+  await page.locator('#nav [data-tab="spark"]').click(); await page.locator('#nav [data-tab="hf"]').click();
+  await expect(page.locator('#hf-target')).toHaveValue('mac-studio');
+  await expect(page.locator('#hf-download')).toBeDisabled();
+  await page.locator('#hf-download').evaluate(button => { button.disabled = false; button.click(); });
+  await app.evaluate(() => {
+    const devices = globalThis.devicesFixture.state.devices;
+    devices.splice(devices.findIndex(device => device.id === 'mac-studio'), 1);
+  });
+  await page.waitForTimeout(1800); await page.locator('#grid-hf tbody tr').click(); await page.locator('#hf-configs').click();
+  await expect(page.locator('#hf-target')).toHaveValue('mac-studio');
+  const missing = page.locator('#hf-target option[value="mac-studio"]');
+  await expect(missing).toHaveJSProperty('disabled', true); await expect(missing).toContainText('unavailable');
+  await expect(page.locator('#hf-download')).toBeDisabled();
+  await page.locator('#hf-download').evaluate(button => { button.disabled = false; button.click(); });
+  await page.locator('#hf-target').evaluate(select => { select.value = ''; select.dispatchEvent(new Event('change', { bubbles: true })); });
+  await page.locator('#hf-download').evaluate(button => { button.disabled = false; button.click(); });
+  await page.waitForTimeout(200);
+  expect(await app.evaluate(() => globalThis.devicesFixture.downloads)).toHaveLength(0);
+});
+
+test('hybrid peer follows global selection independently of an explicit local HF target', async () => {
+  await app.evaluate(({ ipcMain }) => {
+    const fixture = globalThis.devicesFixture; fixture.localDownloads = [];
+    ipcMain.removeHandler('hf:download');
+    ipcMain.handle('hf:download', (_, request) => { fixture.localDownloads.push(request); return { ok: true, data: { downloads: [] } }; });
+  });
+  await page.locator('#nav [data-tab="hf"]').click();
+  await page.locator('#hf-q').fill('new-model'); await page.locator('#hf-go').click();
+  await page.locator('#grid-hf tbody tr').click();
+  await page.locator('#hf-target').selectOption('mac-studio'); await page.locator('#hf-target').selectOption('mac');
+  await page.locator('#hf-configs').click();
+  await page.evaluate(() => window.frostbyte.selectDevice('dgx')); await page.waitForTimeout(1800);
+  await page.locator('#hf-download-sources').selectOption('hybrid'); await page.locator('#hf-download').click();
+  await expect(page.locator('#view-transfers')).toBeVisible();
+  expect(await app.evaluate(() => globalThis.devicesFixture.localDownloads[0])).toMatchObject({ source: 'hybrid', peerDeviceId: 'dgx' });
+  await expect(page.locator('#hf-download-sources option[value="hybrid"]')).toHaveText('HF + NVIDIA DGX Spark (beta)');
+  await page.locator('#nav [data-tab="hf"]').click();
+  await app.evaluate(() => { globalThis.devicesFixture.state.devices.find(device => device.id === 'dgx').connected = false; });
+  await page.waitForTimeout(1800);
+  await expect(page.locator('#hf-download')).toBeDisabled();
+  await expect(page.locator('#hf-download-sources option[value="hybrid"]')).toHaveJSProperty('disabled', true);
+  await page.locator('#hf-download').evaluate(button => { button.disabled = false; button.click(); });
+  await page.waitForTimeout(200);
+  expect(await app.evaluate(() => globalThis.devicesFixture.localDownloads)).toHaveLength(1);
+  await app.evaluate(() => {
+    const devices = globalThis.devicesFixture.state.devices;
+    devices.splice(devices.findIndex(device => device.id === 'dgx'), 1);
+  });
+  await page.waitForTimeout(1800);
+  await expect(page.locator('#hf-download')).toBeDisabled();
+  await page.locator('#hf-download').evaluate(button => { button.disabled = false; button.click(); });
+  await page.locator('#hf-download').evaluate(button => { button.disabled = false; button.click(); });
+  await page.waitForTimeout(200);
+  expect(await app.evaluate(() => globalThis.devicesFixture.localDownloads)).toHaveLength(1);
+});
+
+test('default HF checkout follows the global peer and an explicit non-default folder stays bound', async () => {
+  await app.evaluate(({ ipcMain }) => {
+    const fixture = globalThis.devicesFixture; fixture.localDownloads = [];
+    ipcMain.removeHandler('hf:download');
+    ipcMain.handle('hf:download', (_, request) => { fixture.localDownloads.push(request); return { ok: true, data: { downloads: [] } }; });
+  });
+  await page.locator('#nav [data-tab="hf"]').click();
+  await page.locator('#hf-q').fill('new-model'); await page.locator('#hf-go').click();
+  await page.locator('#grid-hf tbody tr').click(); await page.locator('#hf-configs').click();
+  await page.evaluate(() => window.frostbyte.selectDevice('dgx')); await page.waitForTimeout(1800);
+  await expect(page.locator('#hf-target')).toHaveValue('mac');
+  await page.locator('#hf-download-sources').selectOption('hybrid'); await page.locator('#hf-download').click();
+  await expect(page.locator('#view-transfers')).toBeVisible();
+  expect(await app.evaluate(() => globalThis.devicesFixture.localDownloads[0])).toMatchObject({ source: 'hybrid', peerDeviceId: 'dgx' });
+  await page.locator('#nav [data-tab="hf"]').click();
+  await app.evaluate(() => {
+    const status = globalThis.devicesFixture.state.devices.find(device => device.id === 'dgx').status;
+    status.storageRoots = ['/home/tester/Models', '/home/tester/Archive'];
+    status.storage.push({ path: '/home/tester/Archive', available: true, freeBytes: 1024 ** 4, totalBytes: 2 * 1024 ** 4 });
+  });
+  await page.waitForTimeout(1800);
+  await page.locator('#hf-target').selectOption('dgx');
+  await page.locator('#hf-spark-destination').selectOption('/home/tester/Archive');
+  await page.evaluate(() => window.frostbyte.selectDevice('mac-studio')); await page.waitForTimeout(1800);
+  await expect(page.locator('#hf-target')).toHaveValue('dgx');
+  await expect(page.locator('#hf-spark-destination')).toHaveValue('/home/tester/Archive');
+  await page.locator('#hf-download').click(); await expect(page.locator('#view-transfers')).toBeVisible();
+  expect(await app.evaluate(() => globalThis.devicesFixture.downloads[0])).toMatchObject({ deviceId: 'dgx', destination: '/home/tester/Archive' });
 });
 
 test('ASUS and Dell GB10 photos stay distinct and Windows shows its actual model and multiple GPUs', async () => {

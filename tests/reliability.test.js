@@ -161,19 +161,22 @@ test('settings writes survive reload and invalid values leave the old state inta
   assert.throws(() => store.setSettings({catalogUrl:'http://example.com/models.json'}));
   assert.throws(() => store.setSettings({extraTrackers:'file:///tmp/tracker'}));
   assert.throws(() => store.setSettings({extraTrackers:'http://127.0.0.1:8080/announce'}));
-  assert.equal(store.setSettings({extraTrackers:'udp://tracker.opentrackr.org:1337/announce'}).extraTrackers, 'udp://tracker.opentrackr.org:1337/announce');
+  assert.equal(store.setSettings({ publicTrackers: true, extraTrackers:'udp://tracker.opentrackr.org:1337/announce' }, { reviewed: true }).extraTrackers, 'udp://tracker.opentrackr.org:1337/announce');
   assert.equal(store.getSettings().maxActiveDownloads, 0);
   assert.equal(fs.existsSync(path.join(store.appDir, 'settings.json.tmp')), false);
   const broken = '{"downloadDir":'; // simulate an old interrupted JSON write
   fs.writeFileSync(path.join(store.appDir, 'settings.json'), broken);
   const recovered = new Store();
   const backup = fs.readdirSync(store.appDir).find(name => name.startsWith('settings.json.corrupt-'));
-  assert.equal(fs.readFileSync(path.join(store.appDir, backup), 'utf8'), broken);
+  assert.equal(fs.readFileSync(path.join(store.appDir, backup), 'utf8'), '{"recovery":"uninspectable-settings-content-withheld"}');
   assert.doesNotThrow(() => JSON.parse(fs.readFileSync(path.join(store.appDir, 'settings.json'), 'utf8')));
   const backups = fs.readdirSync(store.appDir).filter(name => name.startsWith('settings.json.corrupt-')).length;
   new Store();
   assert.equal(fs.readdirSync(store.appDir).filter(name => name.startsWith('settings.json.corrupt-')).length, backups, 'recovery is one-shot');
-  recovered.setSettings(store.getSettings());
+  const recoveredSettings = store.getSettings();
+  delete recoveredSettings.torrentBindInterface; // withdrawn field; migration handles old files
+  delete recoveredSettings.publicTrackersConsent; // preserve, do not re-grant, reviewed consent
+  recovered.setSettings(recoveredSettings, { reviewed: true });
 });
 
 test('failed state writes do not accept catalog, library, category, credential, or update mutations', () => {

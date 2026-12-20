@@ -5,6 +5,7 @@ import WebTorrent from 'webtorrent';
 import SafeTorrentStore, { validateTorrentLayout } from './safe-torrent-store.js';
 import parseTorrent from 'parse-torrent';
 import { extractInfoHash, guardWebTorrentDhtQueries, guardWebTorrentPeerAddresses, sanitizeTorrentDiscovery, torrentFileId } from './torrent.js';
+import { createTorrentNetwork, installTorrentDialer } from './torrent-network.js';
 
 export function normalizeSource(source) {
   const original = String(source ?? '');
@@ -69,7 +70,7 @@ function describe(parsed, { selectedPaths = null, checkFanout = false } = {}) {
 }
 
 /** Metadata only: no content pieces are selected, and the temporary client is always closed. */
-export async function inspectTorrent(source, { signal, timeout = 25000, dht = true, announce = [], allowPeerAddresses = false } = {}) {
+export async function inspectTorrent(source, { signal, timeout = 25000, dht = true, announce = [], allowPeerAddresses = false, proxy = '' } = {}) {
   const src = normalizeSource(source);
   signal?.throwIfAborted();
   if (!extractInfoHash(src) && /\.torrent$/i.test(src.trim())) {
@@ -80,9 +81,15 @@ export async function inspectTorrent(source, { signal, timeout = 25000, dht = tr
   // opens a second native UDP listener on the temporary TCP port; utp-native
   // can still own that port briefly after WebTorrent's destroy callback runs,
   // so a following preview can fail with EADDRINUSE when the OS reuses it.
-  const client = new WebTorrent({ dht, utp: false, natUpnp: false, natPmp: false, lsd: false, webSeeds: false, maxConns: 12 });
+  // A configured SOCKS5 proxy keeps metadata peer connections inside the
+  // same anonymous egress as the main engine.
+  const network = createTorrentNetwork({ proxy, dht });
+  const client = new WebTorrent(network.applyClientOptions({
+    dht, utp: false, natUpnp: false, natPmp: false, lsd: false, webSeeds: false, maxConns: 12,
+  }));
   guardWebTorrentPeerAddresses(client, { allowPeerAddresses });
   guardWebTorrentDhtQueries(client, { allowPeerAddresses });
+  if (network.createSocket) installTorrentDialer(client, network.createSocket);
   try {
     return await new Promise((resolve, reject) => {
       let settled = false;
@@ -98,7 +105,7 @@ export async function inspectTorrent(source, { signal, timeout = 25000, dht = tr
       if (signal?.aborted) { aborted(); return; }
       sanitizeTorrentDiscovery(src, { allowPeerAddresses }).then(safeSource => {
         if (settled) return;
-        const torrent = client.add(safeSource, { path: directory, store: SafeTorrentStore, storeOpts: { approvedRoot: directory }, deselect: true, announce });
+        const torrent = client.add(safeSource, { path: directory, store: SafeTorrentStore, storeOpts: { approvedRoot: directory }, deselect: true, announce: network.filterAnnounce(announce) });
         torrent.on('error', error => finish(error));
         torrent.once('metadata', () => {
           try { finish(null, describe(torrent)); }
@@ -110,6 +117,7 @@ export async function inspectTorrent(source, { signal, timeout = 25000, dht = tr
     // WebTorrent destroys itself after some early transport errors. Do not let
     // a second destroy replace the useful preview error with "already destroyed".
     if (!client.destroyed) await new Promise(resolve => client.destroy(resolve));
+    try { await network.close(); } catch { /* dispatcher close is best effort */ }
     await fs.promises.rm(directory, { recursive: true, force: true });
   }
 }

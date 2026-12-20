@@ -72,6 +72,8 @@ jobs:
         run: npm run build:electron
       - name: Enforce production dependency advisory policy
         run: npm run audit:production
+      - name: Run torrent privacy and network-gate regressions
+        run: npm run test:network-gates
       - name: Verify Windows runtime paths and arguments
         run: node --test tests/windows-runtime.test.js
       - name: Check saved-directory model discovery

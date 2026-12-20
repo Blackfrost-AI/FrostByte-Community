@@ -56,7 +56,7 @@ test.describe.serial('Drop review and Hub discovery', () => {
     });
     await new Promise(resolve=>tracker.listen(0,'127.0.0.1',resolve));
     const trackerUrl=`http://127.0.0.1:${tracker.address().port}/announce`;
-    fs.writeFileSync(path.join(home,'settings.json'),JSON.stringify({downloadDir:path.join(home,'downloads'),upnpEnabled:false,dhtEnabled:false,confirmExitSeeding:false,confirmBigPull:false,extraTrackers:trackerUrl}));
+    fs.writeFileSync(path.join(home,'settings.json'),JSON.stringify({downloadDir:path.join(home,'downloads'),upnpEnabled:false,dhtEnabled:false,confirmExitSeeding:false,confirmBigPull:false,publicTrackers:true,publicTrackersConsent:true,extraTrackers:trackerUrl}));
     const metadata=await parseTorrent(seed.client.torrents[0].torrentFile);
     metadata.announce=['http://169.254.169.254/latest/meta-data'];
     metadata.urlList=['http://127.0.0.1/private-web-seed'];

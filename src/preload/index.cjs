@@ -12,7 +12,11 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 const invoke = (channel, ...args) => ipcRenderer.invoke(channel, ...args);
 const invokeData = async (channel, ...args) => {
   const result = await invoke(channel, ...args);
-  if (!result || result.ok !== true) throw new Error(result?.error || 'The FrostByte request failed.');
+  if (!result || result.ok !== true) {
+    const error = new Error(result?.error || 'The FrostByte request failed.');
+    if (typeof result?.code === 'string' && result.code) error.code = result.code;
+    throw error;
+  }
   return result.data;
 };
 const listen = (channel, callback) => {

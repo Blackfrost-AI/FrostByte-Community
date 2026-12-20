@@ -278,7 +278,7 @@ test('a completed p2p download is integrity-gated before it keeps seeding: risky
     // that can stop the risky copy (the beforeEach default removes it instead).
     await app.close(); app = null;
     fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ downloadDir: destination,
-      dhtEnabled: false, upnpEnabled: false, confirmExitSeeding: false, seedOnComplete: true, extraTrackers: trackerUrl }));
+      dhtEnabled: false, upnpEnabled: false, confirmExitSeeding: false, seedOnComplete: true, publicTrackers: true, publicTrackersConsent: true, extraTrackers: trackerUrl }));
     await launch();
     await app.evaluate(({ dialog }) => {
       const previous = dialog.showMessageBox;
@@ -353,7 +353,7 @@ test('with sharing on both networks turned on, a completed download is mirrored 
     await app.close(); app = null;
     // The setting as a user who already approved it would have it saved.
     fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ downloadDir: destination, dhtEnabled: false, upnpEnabled: false,
-      confirmExitSeeding: false, seedOnComplete: true, seedBothNetworks: true, extraTrackers: `http://127.0.0.1:${tracker.address().port}/announce` }));
+      confirmExitSeeding: false, seedOnComplete: true, seedBothNetworks: true, publicTrackers: true, publicTrackersConsent: true, extraTrackers: `http://127.0.0.1:${tracker.address().port}/announce` }));
     await launch();
     await app.evaluate(({ dialog }) => {
       const previous = dialog.showMessageBox;

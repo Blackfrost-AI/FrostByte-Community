@@ -1,7 +1,9 @@
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { validateRemoteFrame, RemoteChatStream, remoteDeviceModels, ASSISTANT_CAPABILITY } from '../src/main/assistant-remote.js';
 import { DeviceRegistry } from '../src/main/devices.js';
+import { AssistantService } from '../src/main/assistant-service.js';
+import { setNetworkActivityPolicy } from '../src/main/torrent-policy.js';
 import { sanitizeSparkResponse } from '../src/main/spark-schema.js';
 
 test('paired device models are requested over the saved connection of that device', async () => {
@@ -57,4 +59,79 @@ test('remote terminal frames are acknowledged once and clean up timers', () => {
   assert.equal(stream.done, true);
   assert.equal(stream.buffer, '');
   assert.deepEqual(events, [{ type: 'done' }]);
+});
+
+const CONVERSATION_ID = `c_${'a'.repeat(22)}`;
+const STREAM_ID = 's_networkgate';
+
+afterEach(() => setNetworkActivityPolicy());
+
+function setupCancel() {
+  const service = new AssistantService({
+    directory: 'unused',
+    local: async () => ({ models: [] }),
+    remote: async () => ({ models: [] }),
+  });
+  const abort = new AbortController();
+  const sent = [];
+  const state = { transportTeardowns: 0, closes: 0 };
+  // assistant.js uses this same reservation-signal listener to abort the SSH
+  // transport, so this observes teardown without replacing the cancel path.
+  abort.signal.addEventListener('abort', () => { state.transportTeardowns += 1; }, { once: true });
+  const stream = new RemoteChatStream({
+    stream: STREAM_ID,
+    send: async payload => { sent.push(payload); },
+  });
+  const close = stream.close.bind(stream);
+  stream.close = () => { state.closes += 1; close(); };
+  stream.buffer = 'partial frame';
+  const session = { abort, stream: STREAM_ID, cancelled: false };
+  service.active.set(CONVERSATION_ID, session);
+  service.cancelRemote = () => stream.cancel();
+  return { service, abort, sent, state, stream, session };
+}
+
+function assertLocalCancel({ abort, state, stream, session }) {
+  assert.equal(session.cancelled, true);
+  assert.equal(abort.signal.aborted, true);
+  assert.equal(state.transportTeardowns, 1);
+  assert.equal(stream.done, true);
+  assert.equal(stream.buffer, '');
+  assert.ok(state.closes >= 1);
+}
+
+test('blocked cancel aborts and closes locally without a remote RPC and retains explicit retry intent', async () => {
+  setNetworkActivityPolicy(() => ({ migration: true, restart: false }));
+  const context = setupCancel();
+  await context.service.cancel(CONVERSATION_ID);
+  assertLocalCancel(context);
+  assert.deepEqual(context.sent, []);
+
+  // Automatic finally cleanup cannot release the deferred intent on unblock.
+  await context.stream.cancel({ automatic: true });
+  setNetworkActivityPolicy(() => ({ migration: false, restart: false }));
+  await context.stream.cancel({ automatic: true });
+  assert.deepEqual(context.sent, []);
+  await context.stream.cancel();
+  assert.deepEqual(context.sent, [{ action: 'assistant:chat:cancel', stream: STREAM_ID }]);
+  assert.equal(context.stream.cancelPending, false);
+  assert.equal(context.stream.cancelSent, true);
+});
+
+test('unblocked cancel retains exactly one belt-and-braces remote RPC across explicit and finally cleanup', async () => {
+  setNetworkActivityPolicy(() => ({ migration: false, restart: false }));
+  const context = setupCancel();
+  await context.service.cancel(CONVERSATION_ID);
+  await context.stream.cancel();
+  assertLocalCancel(context);
+  assert.deepEqual(context.sent, [{ action: 'assistant:chat:cancel', stream: STREAM_ID }]);
+});
+
+test('policy evaluation failure fails closed while local cancel still completes', async () => {
+  setNetworkActivityPolicy(() => { throw new Error('policy unavailable'); });
+  const context = setupCancel();
+  await context.service.cancel(CONVERSATION_ID);
+  await context.stream.cancel();
+  assertLocalCancel(context);
+  assert.deepEqual(context.sent, []);
 });

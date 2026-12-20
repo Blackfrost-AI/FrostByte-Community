@@ -101,7 +101,7 @@ const LICENSE_NOTE = (lic) => {
 
 // Product identity fallback for the short window before the first IPC state
 // snapshot arrives. app.getVersion() is authoritative once state is available.
-const PACKAGE_VERSION = '3.3.4';
+const PACKAGE_VERSION = '3.4.0';
 let state = {
   version: PACKAGE_VERSION,
   torrents: [], catalog: [], library: [], inventory: [], settings: {},
@@ -492,11 +492,23 @@ function updateTurtle() {
 
 function updateConnectionFacts() {
   const port = $('#con-port');
-  if (port) port.textContent = state.stats?.port ? String(state.stats.port) : 'not listening';
+  const networkMode = state.stats?.torrentNetwork?.mode || 'direct';
+  if (port) port.textContent = state.stats?.port
+    ? `${state.stats.port}${networkMode === 'socks5' ? ' (loopback only)' : ''}`
+    : 'not listening';
   const up = $('#con-upnp');
   if (up) up.textContent = state.stats?.upnpCleanupPending
     ? `cleanup pending (${state.stats.upnpCleanupPending})`
     : state.stats?.upnpMapped ? `mapped (${state.stats.upnpMapped})` : 'not mapped';
+  const net = $('#con-torrent-network');
+  if (net) {
+    const n = state.stats?.torrentNetwork || { mode: 'direct' };
+    net.textContent = n.mode === 'blocked'
+      ? 'networking paused — review required'
+      : n.mode === 'socks5'
+        ? `SOCKS5 via ${n.proxyHost}:${n.proxyPort} · inbound loopback only${n.restartRequired ? ' · restart required' : ''}`
+        : `direct · SOCKS5 proxy off${n.restartRequired ? ' · restart required' : ''}`;
+  }
 }
 
 // Preview harness + automation hooks (harmless in the real app).
@@ -2032,6 +2044,10 @@ function renderSettings() {
   chk('#set-dht', st.dhtEnabled);
   num('#set-maxconns', st.maxConns);
   const tr = $('#set-trackers'); if (tr && document.activeElement !== tr) tr.value = st.extraTrackers ?? '';
+  chk('#set-public-trackers', st.publicTrackers === true);
+  const px = $('#set-torrent-proxy'); if (px && document.activeElement !== px) px.value = st.torrentProxy ?? '';
+  if ($('#torrent-migration-notice')) $('#torrent-migration-notice').hidden = st.torrentNetworkMigrationRequired !== true;
+  if ($('#torrent-restart-notice')) $('#torrent-restart-notice').hidden = state.stats?.torrentNetwork?.restartRequired !== true;
   updateConnectionFacts();
 
   // bandwidth
@@ -2199,6 +2215,9 @@ function bindSettingsView() {
   $('#set-dht').addEventListener('change', (e) => saveSettings({ dhtEnabled: e.target.checked }));
   bindSettingInput('#set-maxconns', 'maxConns', { transform: n });
   $('#set-trackers').addEventListener('change', (e) => saveSettings({ extraTrackers: e.target.value }));
+  $('#set-public-trackers').addEventListener('change', (e) => saveSettings({ publicTrackers: e.target.checked }));
+  $('#set-torrent-proxy').addEventListener('change', (e) => saveSettings({ torrentProxy: e.target.value.trim() }));
+  $('#review-torrent-migration').addEventListener('click', () => saveSettings({ torrentNetworkMigrationRequired: false, torrentNetworkBlockReason: '' }));
 
   // bandwidth
   bindSettingInput('#set-down', 'downLimitKBs', { transform: n });
@@ -2877,7 +2896,7 @@ const hfUi = {
   geometryLoading: false,
   starting: false,
   target: 'mac',
-  deviceId: '', peerDeviceId: '', selectedDeviceId: null, sparkDestination: '',
+  deviceId: '', peerDeviceId: '', selectedDeviceId: null, sparkDestination: '', targetExplicit: false,
   sortKey: null, sortDir: -1,
   hubSort: 'downloads', hubDirection: -1, cursor: null, query: '', searchOptions: {}, request: 0, searched: false,
   searching: false,
@@ -3366,7 +3385,8 @@ function renderHfDetail() {
   wireHfCardLinks();
   const currentSelected = selectedDeviceId() || '';
   const knownDevice = id => Boolean(id) && remoteDevices().some(device => device.id === id);
-  if (!knownDevice(hfUi.deviceId)) {
+  const pinnedMissingDevice = hfUi.targetExplicit && hfUi.target === 'spark' && !knownDevice(hfUi.deviceId);
+  if (!knownDevice(hfUi.deviceId) && !pinnedMissingDevice) {
     hfUi.deviceId = hfUi.target === 'spark'
       ? (knownDevice(currentSelected) ? currentSelected : (remoteDevices().find(device => device.id === currentSelected) || remoteDevices()[0])?.id || '')
       : currentSelected;
@@ -3406,7 +3426,7 @@ function renderHfDetail() {
       ${m.gated ? `<div class="hf-access"><b>${state.hfToken?.present ? 'Check model access' : 'Connect your HuggingFace account'}</b>
         <p>${state.hfToken?.present ? 'Your account needs access granted by the publisher. You can check it on the model page.' : 'This publisher requires access. Add your token and accept the model terms on HuggingFace.'}</p>
         ${!state.hfToken?.present ? '<button class="btn sm" id="hf-connect">Add token</button>' : ''}</div>` : ''}
-      <label class="download-target" ${hfUi.target === 'spark' ? 'hidden' : ''}>Download sources <select id="hf-download-sources" aria-label="Download sources"><option value="hf">HuggingFace only</option><option value="hybrid" ${!state.settings.sparkHost || m.gated ? 'disabled' : ''}>HF + ${esc(remoteName(hfUi.peerDeviceId))} (beta)</option></select></label>
+      <label class="download-target" ${hfUi.target === 'spark' ? 'hidden' : ''}>Download sources <select id="hf-download-sources" aria-label="Download sources"><option value="hf">HuggingFace only</option><option value="hybrid" ${!hfOnlinePeer() || m.gated ? 'disabled' : ''}>HF + ${esc(remoteName(hfUi.peerDeviceId))} (beta)</option></select></label>
       <p class="hf-help" id="hf-hybrid-help" hidden>Uses matching public files with Sharing on at your selected device. HF fills missing pieces. This download does not upload; enable Sharing after completion if wanted. Your device sees the requested file and your network address.</p>
       <div class="hf-section-heading"><h4>Choose your download</h4><span>${hfUi.options.length} option${hfUi.options.length === 1 ? '' : 's'}</span></div>
       <p class="hf-help">${hfUi.options.length ? 'Choose one version. Split weight files are included together.' : 'Choose the files you need from this repository below.'}</p>
@@ -3435,7 +3455,7 @@ function renderHfDetail() {
     </div>
     <div class="hf-checkout">
       <div class="hf-checkout-top"><strong id="hf-choice-name"></strong><span id="hf-selinfo" aria-live="polite"></span></div>
-      <label class="download-target">Download on <select id="hf-target" aria-label="HuggingFace download device">${downloadDeviceOptions()}</select></label>
+      <label class="download-target">Download on <select id="hf-target" aria-label="HuggingFace download device">${downloadDeviceOptions()}${pinnedMissingDevice && hfUi.deviceId ? `<option value="${esc(hfUi.deviceId)}" disabled>Previously selected device · unavailable</option>` : ''}</select></label>
       <label class="download-target spark-download-folder" ${hfUi.target === 'spark' ? '' : 'hidden'}>Folder on the device <select id="hf-spark-destination" aria-label="HuggingFace folder on the device">${sparkStorageOptions(hfUi.sparkDestination, hfUi.deviceId)}</select></label>
       <div class="hf-destination" ${hfUi.target === 'spark' ? 'hidden' : ''}><span>Save to</span><span title="${esc(state.settings?.downloadDir)}">${esc(state.settings?.downloadDir || 'Your download folder')}</span><button class="hf-link" id="hf-folder">Change</button></div>
       <button class="btn primary" id="hf-download"></button>
@@ -3450,11 +3470,11 @@ function renderHfDetail() {
   $('#hf-check-pf')?.addEventListener('click', () => switchToPirateFaceForRepo(m.id));
   $('#hf-lifecycle').addEventListener('click', event => { const link = event.target.closest('[data-hf-goto]'); if (link) goTab(link.dataset.hfGoto === 'transfers' ? 'transfers' : 'library'); });
   renderHfLifecycle();
-  $('#hf-target').value = hfUi.target === 'spark' ? hfUi.deviceId || selectedDeviceId() : 'mac';
+  $('#hf-target').value = hfUi.target === 'spark' ? hfUi.deviceId : 'mac';
   $('#hf-download-sources').value = hfUi.source === 'hybrid' && state.settings.sparkHost && !m.gated ? 'hybrid' : 'hf';
   $('#hf-hybrid-help').hidden = $('#hf-download-sources').value !== 'hybrid' || hfUi.target === 'spark';
-  $('#hf-download-sources').addEventListener('change', event => { hfUi.source = event.target.value; $('#hf-hybrid-help').hidden = hfUi.source !== 'hybrid'; });
-  $('#hf-target').addEventListener('change', e => { hfUi.target = e.target.value === 'mac' ? 'mac' : 'spark'; hfUi.deviceId = e.target.value === 'mac' ? selectedDeviceId() : e.target.value; hfUi.sparkDestination = sparkDownloadRoot('', hfUi.deviceId); renderHfDetail(); });
+  $('#hf-download-sources').addEventListener('change', event => { hfUi.source = event.target.value; $('#hf-hybrid-help').hidden = hfUi.source !== 'hybrid'; updateHfSelection(); });
+  $('#hf-target').addEventListener('change', e => { hfUi.targetExplicit = true; hfUi.target = e.target.value === 'mac' ? 'mac' : 'spark'; hfUi.deviceId = e.target.value === 'mac' ? selectedDeviceId() : e.target.value; hfUi.sparkDestination = sparkDownloadRoot('', hfUi.deviceId); renderHfDetail(); });
   $('#hf-spark-destination').addEventListener('change', e => { hfUi.sparkDestination = e.target.value; updateHfSelection(); });
   $('#hf-revisions')?.addEventListener('click', async e => {
     e.target.disabled = true;
@@ -3567,7 +3587,7 @@ function renderHfOptions() {
   const targetHw = hfTargetHardware();
   const allDevices = hfAllDevices();
   renderHfFitBar(targetHw);
-  const currentTargetId = hfUi.target === 'spark' ? (hfUi.deviceId || selectedDeviceId()) : 'local';
+  const currentTargetId = hfUi.target === 'spark' ? hfUi.deviceId : 'local';
   const groups = groupVariants(options, hfUi.selected || {}, {
     memoryBytes: hfTargetMemory(),
     device: targetHw,
@@ -3615,6 +3635,7 @@ function renderHfOptions() {
     event.preventDefault();
     event.stopPropagation();
     const target = btn.dataset.routeTarget === 'spark' ? 'spark' : 'mac';
+    hfUi.targetExplicit = true;
     hfUi.target = target;
     hfUi.deviceId = target === 'spark' ? btn.dataset.routeDevice : selectedDeviceId();
     if (target === 'spark') hfUi.sparkDestination = sparkDownloadRoot('', hfUi.deviceId);
@@ -3710,6 +3731,12 @@ function renderHfFiles() {
   updateHfSelection();
 }
 
+function hfOnlinePeer() {
+  const id = hfUi.peerDeviceId;
+  if (!id) return null;
+  return remoteDevices().find(device => device.id === id && device.connected === true) || null;
+}
+
 function updateHfSelection() {
   const m = hfUi.selected;
   if (!m || !$('#hf-download')) return;
@@ -3734,9 +3761,11 @@ function updateHfSelection() {
   $('#hf-choice-name').textContent = chosen?.label || (files.length ? 'Custom selection' : 'Choose a version above');
   $('#hf-selinfo').textContent = `${files.length} file${files.length === 1 ? '' : 's'} selected`;
   const button = $('#hf-download');
-  const destinationUnavailable = hfUi.target === 'spark' && !sparkRootAvailable(hfUi.sparkDestination, hfUi.deviceId);
-  button.disabled = !files.length || hfUi.starting || Boolean(m.gated && !state.hfToken?.present) || destinationUnavailable;
-  button.textContent = hfUi.starting ? 'Starting download…' : destinationUnavailable ? 'Choose an available device folder' : files.length ? `Download · ${hfSizeLabel(files)}` : 'Select files to download';
+  const destinationUnavailable = hfUi.target === 'spark' && (!hfUi.deviceId || !sparkRootAvailable(hfUi.sparkDestination, hfUi.deviceId));
+  const source = $('#hf-download-sources')?.value || 'hf';
+  const peerUnavailable = hfUi.target === 'mac' && source === 'hybrid' && !hfOnlinePeer();
+  button.disabled = !files.length || hfUi.starting || Boolean(m.gated && !state.hfToken?.present) || destinationUnavailable || peerUnavailable;
+  button.textContent = hfUi.starting ? 'Starting download…' : destinationUnavailable ? 'Choose an available device folder' : peerUnavailable ? 'Choose an online peer device' : files.length ? `Download · ${hfSizeLabel(files)}` : 'Select files to download';
 }
 
 async function hfStartDownload(m) {
@@ -3748,9 +3777,12 @@ async function hfStartDownload(m) {
   try {
     const { bytes } = selectionSize(sel);
     const target = hfUi.target;
-    const deviceId = hfUi.deviceId || selectedDeviceId();
+    const deviceId = hfUi.deviceId;
     const destination = target === 'spark' ? hfUi.sparkDestination : undefined;
-    if (target === 'spark' && !sparkRootAvailable(destination, deviceId)) { toast('Choose an available storage folder on the device.', 'warn'); return; }
+    if (target === 'spark' && (!deviceId || !sparkRootAvailable(destination, deviceId))) { toast('Choose an available storage folder on the device.', 'warn'); return; }
+    const source = $('#hf-download-sources')?.value || 'hf';
+    const peerDeviceId = hfUi.peerDeviceId;
+    if (target === 'mac' && source === 'hybrid' && !hfOnlinePeer()) { toast('Choose an online peer device for a hybrid download.', 'warn'); return; }
     if (bytes >= bigPullBytes()) {
       const confirmed = await askLargeDownload(`Download ${sel.length} file${sel.length === 1 ? '' : 's'} from ${m.id}?`,
         `${hfSizeLabel(sel)} · ${target === 'spark' ? destination + ' on the device' : state.settings?.downloadDir ?? 'Your download folder'}`);
@@ -3758,8 +3790,7 @@ async function hfStartDownload(m) {
     }
     // A saved credential is useful for public files too: authenticated Hub
     // downloads receive the account's rate limits instead of anonymous ones.
-    const peerDeviceId = deviceById(hfUi.peerDeviceId) ? hfUi.peerDeviceId : selectedDeviceId();
-    const payload = { repoId: m.id, revision: m.sha || 'main', files: sel, ...(target === 'spark' ? { destination, deviceId, requiresToken: Boolean(state.hfToken?.present) } : { source: $('#hf-download-sources').value, peerDeviceId }) };
+    const payload = { repoId: m.id, revision: m.sha || 'main', files: sel, ...(target === 'spark' ? { destination, deviceId, requiresToken: Boolean(state.hfToken?.present) } : { source, peerDeviceId }) };
     const r = target === 'spark' ? await api.sparkHfDownload(payload) : await api.hfDownload(payload);
     if (r.ok && r.data?.cancelled) return;
     if (r.ok) {
@@ -4332,13 +4363,22 @@ function syncSelectedDevice() {
   if (hfUi.selectedDeviceId !== selectedId) {
     hfUi.selectedDeviceId = selectedId;
     hfUi.peerDeviceId = selectedId;
-    if (hfUi.target === 'spark') {
-      hfUi.deviceId = selectedId;
-      hfUi.sparkDestination = selectedId ? sparkDownloadRoot('', selectedId) : '';
-      if (!selectedId) hfUi.target = 'mac';
-    } else {
-      hfUi.deviceId = selectedId;
+    // Global selection supplies default targets and hybrid peers; it must not
+    // overwrite the device and destination explicitly chosen for this checkout.
+    if (!hfUi.targetExplicit) {
+      if (hfUi.target === 'spark') {
+        hfUi.deviceId = selectedId;
+        hfUi.sparkDestination = selectedId ? sparkDownloadRoot('', selectedId) : '';
+        if (!selectedId) hfUi.target = 'mac';
+      } else {
+        hfUi.deviceId = selectedId;
+      }
     }
+  }
+  const peerOption = $('#hf-download-sources option[value="hybrid"]');
+  if (peerOption) {
+    peerOption.textContent = `HF + ${remoteName(hfUi.peerDeviceId)} (beta)`;
+    peerOption.disabled = !hfOnlinePeer() || Boolean(hfUi.selected?.gated);
   }
   if (sparkUi.deviceId !== device?.id) {
     sparkUi.filesRequest++; sparkUi.entries = []; sparkUi.filesLoadedKey = ''; sparkUi.root = ''; sparkUi.relative = '';
@@ -4346,6 +4386,7 @@ function syncSelectedDevice() {
   }
   Object.assign(sparkUi, { host: device?.host || '', status: device?.status || null, connected: device?.connected === true, error: device?.error || '',
     transfers: device ? { host: device.host, torrents: device.status?.torrents || [], downloads: device.status?.downloads || [] } : null });
+  if (hfUi.selected) updateHfSelection();
 }
 async function selectRemoteDevice(id) {
   const response = await api.selectDevice(id);

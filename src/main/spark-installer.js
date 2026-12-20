@@ -5,11 +5,19 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { assertSparkTransportAllowed } from './spark.js';
 
 export const SPARK_INSTALL_COMMAND = `python3 -c 'import base64,json,sys; payload=json.load(sys.stdin); exec(compile(base64.b64decode(payload["installer"]), "frostbyte-onboard.py", "exec"))'`;
 const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const abortError = () => new DOMException('Device setup cancelled. Your previous companion is unchanged.', 'AbortError');
 function checkAbort(signal) { if (signal?.aborted) throw abortError(); }
+const POLICY_CODES = new Set(['FROSTBYTE_NETWORK_MIGRATION_REQUIRED', 'FROSTBYTE_NETWORK_RESTART_REQUIRED', 'FROSTBYTE_REMOTE_EGRESS_UNPROTECTED']);
+const policyCode = error => POLICY_CODES.has(error?.code) ? error.code : '';
+function preservePolicyCode(failure, ...errors) {
+  const code = errors.map(policyCode).find(Boolean);
+  if (code) failure.code = code;
+  return failure;
+}
 
 export function validateSparkDownloadDir(downloadDir, runtime = 'docker') {
   if (typeof downloadDir !== 'string' || downloadDir.length > 4096 || !path.posix.isAbsolute(downloadDir)
@@ -44,9 +52,16 @@ export async function installSparkCompanion({ execute, bundleDir, downloadDir, s
   if (archive.length !== manifest.bytes || archive.length > 8 * 1024 ** 2 || digest(archive) !== manifest.sha256 || digest(installer) !== (mac ? manifest.macInstallerSha256 : manifest.installerSha256)) throw new Error('The bundled companion failed its integrity check. Reinstall FrostByte.');
   const common = { manifest, sessionId, downloadDir, addStorage: addStorage === true, installer: installer.toString('base64'),
     ...(adoptLegacyContainerId ? { adoptLegacyContainerId } : {}) };
-  let staged = false, activated = false;
+  let staged = false, activated = false, operationError;
   async function run(action, options = {}) {
-    const result = await execute(SPARK_INSTALL_COMMAND, { input: JSON.stringify({ ...common, action, ...options.payload }) + '\n', ...(options.cancellable ? { signal } : {}) });
+    // Preparation can recover/restart an older service; activation starts its
+    // watchdog and replacement; rollback/cleanup can restart the previous one.
+    if (['prepare', 'activate', 'rollback', 'cleanup'].includes(action)) assertSparkTransportAllowed({ action: 'device:start' });
+    // This is deliberately immediately before execute: activate, rollback and
+    // cleanup are signal-less, so an earlier check cannot close their await race.
+    const input = JSON.stringify({ ...common, action, ...options.payload }) + '\n';
+    assertSparkTransportAllowed({ action });
+    const result = await execute(SPARK_INSTALL_COMMAND, { input, ...(options.cancellable ? { signal } : {}) });
     const lines = String(result.stdout || '').trim().split('\n');
     let response;
     try { response = JSON.parse(lines.at(-1)); } catch {}
@@ -73,15 +88,31 @@ export async function installSparkCompanion({ execute, bundleDir, downloadDir, s
     onProgress({ stage: 'ready', message: 'Device is connected and ready to download.' });
     return { status: result.status };
   } catch (error) {
+    operationError = error;
     if (activated) {
       onProgress({ stage: 'restoring', message: 'Restoring the previous companion…' });
       try { await run('rollback'); activated = false; }
-      catch (restoreError) { throw new Error(`${error.message} The previous service could not be restored automatically: ${restoreError.message}`); }
+      catch (restoreError) {
+        const failure = new AggregateError([error, restoreError], `${error.message} The previous service could not be restored automatically: ${restoreError.message}`);
+        preservePolicyCode(failure, error, restoreError);
+        operationError = failure;
+        throw failure;
+      }
     }
-    throw signal?.aborted ? abortError() : error;
+    operationError = signal?.aborted && !policyCode(error) ? abortError() : error;
+    throw operationError;
   } finally {
     if (staged && !activated) {
-      try { await run('cleanup'); } catch { /* A disconnected Spark can remove its staging folder on the next setup. */ }
+      let cleanupError;
+      try { await run('cleanup'); } catch (error) { cleanupError = error; }
+      // Policy denial leaves the remote journal in place for a later prepare.
+      // Ordinary cleanup failures remain retryable on the next setup as before.
+      if (policyCode(cleanupError)) {
+        if (!operationError) throw cleanupError;
+        const failure = new AggregateError([operationError, cleanupError], `${operationError.message} ${cleanupError.message}`);
+        preservePolicyCode(failure, operationError, cleanupError);
+        throw failure;
+      }
     }
   }
 }

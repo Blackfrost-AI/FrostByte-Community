@@ -1,3 +1,55 @@
+# FrostByte 3.4.0 — Private torrent routing and safer peer discovery
+
+FrostByte 3.4.0 adds optional local SOCKS5 proxy routing for BitTorrent and
+Hugging Face requests, faster curated peer discovery, and stricter network
+privacy controls. Local discovery, P2P sharing, Hardware-Fit, Safety Passports,
+Personal Mesh, and Preservation remain free.
+
+## Added
+
+- Optional SOCKS5 proxy routing through a proxy you run (for example Tor at
+  `127.0.0.1:9050`; FrostByte does not bundle Tor or proxy software) for local
+  BitTorrent peer connections, metadata previews, HTTP(S) trackers, and HF
+  requests, with remote DNS and no direct-connection fallback.
+- Loopback-only inbound peer listening, disabled DHT/uTP/LSD and UDP/WebSocket
+  trackers in proxy mode, disabled router port mapping, and immediate tracker
+  opt-out.
+- Explicit reviewed consent for third-party tracker announces; public trackers
+  and extra tracker lists are off by default.
+- Clear migration and restart-required states so saved and active network
+  policies cannot silently disagree.
+
+## Hardened
+
+- Pending SOCKS connections are cancellable through WebTorrent's native peer
+  lifecycle; failed proxies never fall back to direct peer connections.
+- Proxy URLs with embedded credentials are rejected, and sensitive settings
+  backups are recursively redacted.
+- Remote Spark transfer startup is blocked while local anonymous routing is
+  active, with explicit stop/remove operations still available.
+- Hardened network-policy transitions, torrent discovery retirement, Model Share
+  and Kubo endpoint ownership, deferred assistant cancellation, UPnP cleanup,
+  and live-object add rollback across the desktop, companion, and Hub paths.
+
+## Scope and limitations
+
+Proxy mode covers the local desktop torrent engine, metadata preview, and HF
+requests routed by that engine. It does not anonymize remote Spark companions,
+IPFS, Hub, updater traffic, other applications, or operating-system DNS. A proxy
+operator can observe traffic and destination metadata (such as host, port, and
+SNI; payload only when not TLS); anonymity is not guaranteed. Interface/VPN
+binding is not included in this release. Proxy changes take effect after
+restart; while a restart is pending, existing transfers keep their previously
+reviewed policy and new network activity is blocked.
+
+## Verification
+
+- Focused privacy/network/settings/Spark/recovery suites, full desktop tests,
+  platform/hub/Python tests, and site tests/typecheck/lint/build pass.
+- Packaged macOS, Windows, and Linux artifacts are built from one frozen source
+  commit and verified against `SHA256SUMS-3.4.0` and its detached publisher
+  signature before the website and legacy updater are updated.
+
 # FrostByte 3.3.4 — Reliability, Security & Integrity Hardening
 
 FrostByte 3.3.4 is a comprehensive hardening release addressing a full review of

@@ -1,47 +1,35 @@
-# FrostByte 3.3.4 version matrix
+# FrostByte 3.4.0 version matrix
 
-This is the release-facing version map for the public 3.3.4 source tree. It
-records the active product version, its derived identities, and the immutable
-records of earlier releases.
+This is the release-facing version map for the 3.4.0 source tree. It records the active product version, its derived identities, frozen historical records, and the boundary between local source readiness and public release readiness.
 
 ## Active identity
 
-| Surface | Expected value | Derivation |
-|---|---|---|
-| `package.json` | `3.3.4` | **Single source of truth** |
-| `package-lock.json` root fields | `3.3.4` | npm lockfile metadata |
-| `docs/RELEASE-NOTES.md` leading entry | `# FrostByte 3.3.4 ...` | Release history |
-| Electron `app.getVersion()` / `Info.plist` | `3.3.4` | Derived from `package.json` at build time |
-| Welcome, About, diagnostics, CLI `--version` | `3.3.4` | Runtime package-derived |
-| Website `PRODUCT_VERSION` | `3.3.4` | Separate site repository; checked when a site checkout is present |
-
-Historical release-note sections, published artifact manifests, dependency
-versions, protocol versions, and the versioned legal acceptance record are not
-swept by a product-version bump. The legal revision remains
-`frostbyte-terms-2026-11-23-v1` with privacy notice
-`frostbyte-privacy-2026-10-12-v1`.
+| Surface | Expected value | Derivation | Status |
+|---|---|---|---|
+| `package.json` | `3.4.0` | **Single source of truth** | Authoritative |
+| `package-lock.json` root fields | `3.4.0` | npm lockfile metadata | Must match |
+| `docs/RELEASE-NOTES.md` leading entry | `# FrostByte 3.4.0 ...` | Release history | Must match |
+| Electron `app.getVersion()` / packaged `Info.plist` | `3.4.0` | Derived from `package.json` by Electron/electron-builder | Verified after build |
+| Welcome, About, diagnostics, CLI `--version` | `3.4.0` | Runtime/package-derived, no hard-coded product version | Enforced by tests |
+| Website `PRODUCT_VERSION` | `3.4.0` | Explicit cross-repo release identity | Enforced by `scripts/sync-version.mjs` |
+| Website downloadable release | Verified public artifact manifest | Separate immutable release record | See below |
 
 ## Tracking gates
 
-- `npm run version:sync` proves parity across lockfile, release notes, runtime
-  UI wiring, diagnostics, and, when present, the website checkout.
-- `npm test` includes version-sync, release-process, release-tracking, and
-  release-hardening checks.
-- `npm run release:check` is the release-time gate.
-- `node scripts/release.mjs begin dist` prepares a clean source tree;
-  native `stage` receipts and `assemble` prove one frozen source revision.
-- `node scripts/test-packaged.js <app>` verifies packaged identity and desktop
-  behavior against the explicit app bundle.
+- `node scripts/sync-version.mjs` proves active version parity across lockfile, release notes, runtime UI wiring, diagnostics, and website source identity.
+- `npm run release:check` proves release notes, versioning docs, and signed-source tracking agree.
+- `npm test` includes `tests/release-tracking.test.js` and `tests/release-process.test.js`.
+- `node scripts/verify-installed.mjs` requires installed `CFBundleShortVersionString` and packaged app metadata to equal `package.json`.
+- `node scripts/test-packaged.js <app>` verifies packaged identity and E2E behavior against the explicit candidate bundle.
+- `cd site && npm test && npm run check` verifies site release invariants and production build.
 
-Use `npm version <semver> --no-git-tag-version` for future bumps, then update the
-release-note entry and any website identity together. Do not globally replace
-version strings.
+Use `npm version <semver> --no-git-tag-version` for future bumps, then update the release-note entry and the website `PRODUCT_VERSION` together. Do not globally replace version strings: dependency versions, protocol versions, and old release records are distinct identities.
 
 ## Public release boundary
 
-The 3.0.0, 3.3.3, 2.0.0, 1.2.0, and 1.0.0 public releases remain immutable. A 3.3.4 version bump must add a **new** website release record rather than rewrite earlier artifacts; until the new installers are built, staged, uploaded, and live-verified, the site may report the next version but must not claim it is publicly released.
+The 3.0.0 public release remains immutable. A 3.4.0 version bump must add a **new** website release record rather than rewrite earlier artifacts; until the new installers are built, staged, uploaded, and live-verified, the site may report the next version but must not claim it is publicly released.
 
-Once the 3.3.4 artifact set is assembled, `site/src/lib/releases.ts` must declare `PRODUCT_VERSION = '3.3.4'`, `PRODUCT_RELEASE_STATUS = 'released'`, and exactly one `current: true` release at `3.3.4`. The `3.3.3`, `3.0.0`, `2.0.0`, `1.2.0`, and `1.0.0` records remain immutable. The website application lives in the separate `Blackfrost-AI/frostbyte-site` repository; app CI checks out a pinned site revision for the cross-repository contract checks, and local source checkouts that omit `site/` still pass with the website assertions explicitly skipped.
+Once the 3.4.0 artifact set is assembled, `site/src/lib/releases.ts` must declare `PRODUCT_VERSION = '3.4.0'`, `PRODUCT_RELEASE_STATUS = 'released'`, and exactly one `current: true` release at `3.4.0`. The `3.3.4`, `3.3.3`, `3.0.0`, `2.0.0`, `1.2.0`, and `1.0.0` records remain immutable. The website application lives in the separate `Blackfrost-AI/frostbyte-site` repository; app CI checks out a pinned site revision for the cross-repository contract checks, and local source checkouts that omit `site/` still pass with the website assertions explicitly skipped.
 
 ## Frozen identities (do not edit for a product bump)
 
@@ -59,7 +47,10 @@ Once the 3.3.4 artifact set is assembled, `site/src/lib/releases.ts` must declar
 
 Record the final source commit, tag, artifact checksums, native verification,
 publishing preconditions, live download checks, website rollout, and update-feed
-receipts in this section when the 3.3.4 release has actually been published.
+receipts in this section when the 3.4.0 release has actually been published.
+
+The current Community legal revision remains `frostbyte-terms-2026-11-23-v1` with
+privacy notice `frostbyte-privacy-2026-10-12-v1`.
 
 The versioned legal acceptance record and its notice text remain frozen: changing
 those identifiers or clauses is a legal revision requiring an explicit owner

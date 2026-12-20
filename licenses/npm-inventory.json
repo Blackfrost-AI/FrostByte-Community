@@ -1086,6 +1086,12 @@
     "originalNoticeFiles": 0
   },
   {
+    "name": "undici@7.30.5",
+    "license": "MIT",
+    "notices": "licenses/npm/undici@7.30.5",
+    "originalNoticeFiles": 2
+  },
+  {
     "name": "unordered-array-remove@1.0.2",
     "license": "MIT",
     "notices": "licenses/npm/unordered-array-remove@1.0.2",

@@ -20,6 +20,8 @@ export const sparkCompanionSources = Object.freeze([
   'build/ipfs-runtime.json',
   'scripts/build-ipfs-runtime.js',
   'src/main/torrent.js',
+  'src/main/torrent-network.js',
+  'src/main/torrent-policy.js',
   'src/main/canonical-torrent.js',
   'src/main/hf-webseed.js',
   'src/main/safe-torrent-store.js',

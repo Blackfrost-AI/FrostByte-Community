@@ -38,6 +38,8 @@ import SafeTorrentStore, {
   validateTorrentPieceFanout,
 } from './safe-torrent-store.js';
 import { acquireTorrentDescriptor, MAX_TORRENT_OPEN_DESCRIPTORS } from './torrent-descriptor-budget.js';
+import { createTorrentNetwork, installTorrentDialer } from './torrent-network.js';
+import { assertNetworkWorkAllowed, networkWorkBlocked, rebuildDiscoveryAnnounce } from './torrent-policy.js';
 
 export function planTorrentDiskCapacity({ total = 0, downloaded = 0, free = 0, reserve = 16 * 1024 * 1024 } = {}) {
   const complete = Number.isSafeInteger(total) && total >= 0 ? total : 0;
@@ -52,6 +54,12 @@ export function planTorrentDiskCapacity({ total = 0, downloaded = 0, free = 0, r
 const PEER_ADDRESS_GUARD = Symbol('frostbyte.peerAddressGuard');
 const DHT_QUERY_GUARD = Symbol('frostbyte.dhtQueryGuard');
 const PAIRED_DISCOVERY = Symbol('frostbyte.pairedDiscovery');
+const DISCOVERY_TRACKERS = Symbol('frostbyte.discoveryTrackers');
+const DISCOVERY_TRACKER_GUARD = Symbol('frostbyte.discoveryTrackerGuard');
+const NETWORK_TEARDOWN_GUARD = Symbol('frostbyte.networkTeardownGuard');
+const NETWORK_TEARDOWN_RETIREMENT = Symbol('frostbyte.networkTeardownRetirement');
+const NETWORK_START_SUSPENDED = Symbol('frostbyte.networkStartSuspended');
+const DEFERRED_ANNOUNCE_REBUILD = Symbol('frostbyte.deferredAnnounceRebuild');
 const CONN_POOL_DESTROY_GUARD = Symbol('frostbyte.connPoolDestroyGuard');
 const DHT_BOOTSTRAP_HOSTS = new Set([
   'router.bittorrent.com',
@@ -109,13 +117,134 @@ function nativeTorrentFileId(value) {
  * only authenticated paired-device addresses, with no discovery transports.
  * Keep this adapter covered when upgrading the locked WebTorrent dependency. */
 export function usePairedDiscovery(torrent) {
-  if (torrent.discovery) throw new Error('Configure paired discovery before starting the torrent.');
+  const previous = torrent.discovery;
+  torrent.private = true;
+  if (torrent[PAIRED_DISCOVERY] && previous?.pairedOnly) return;
+  const adapter = () => ({ pairedOnly: true, complete() {}, destroy(callback) { callback?.(); } });
   torrent[PAIRED_DISCOVERY] = true;
+  // Install the override before retiring an existing discovery so reentrant
+  // WebTorrent callbacks cannot construct another real Discovery.
   torrent._startDiscovery = () => {
     if (torrent.destroyed || torrent.discovery) return;
-    torrent.discovery = { pairedOnly: true, complete() {}, destroy(callback) { callback?.(); } };
+    torrent.discovery = adapter();
   };
+  const errors = [];
+  const attempt = operation => {
+    try { operation(); }
+    catch (error) { errors.push(error); }
+  };
+  try {
+    if (previous && !previous.pairedOnly) {
+      attempt(() => guardDiscoveryTrackers(torrent));
+      // Discovery.updatePort() can recreate a tracker from an asynchronous
+      // destroy callback. Neutralize that path before native resource teardown.
+      attempt(() => { previous._createTracker = () => null; });
+      attempt(() => { previous.updatePort = () => {}; });
+      // A scheduled DHT announce does not check Discovery.destroyed before its
+      // first outbound call. Cancel and neutralize it independently of trackers.
+      attempt(() => {
+        clearTimeout(previous._dhtTimeout);
+        previous._dhtAnnounce = () => {};
+      });
+      const trackers = new Set(torrent[DISCOVERY_TRACKERS] ?? []);
+      let parent;
+      attempt(() => {
+        parent = previous.tracker;
+        if (parent) {
+          trackers.add(parent);
+          for (const child of parent._trackers ?? []) trackers.add(child);
+        }
+      });
+      for (const tracker of trackers) {
+        // Discovery.destroy() calls tracker.stop(), which emits a real stopped
+        // announce. No later callback or interval may start another announce.
+        // Isolate every operation so one faulty tracker cannot leave later
+        // retained parents/children live when the adapter is published.
+        attempt(() => { tracker.stop = () => {}; });
+        attempt(() => { tracker.start = () => {}; });
+        attempt(() => { tracker.complete = () => {}; });
+        attempt(() => { tracker.update = () => {}; });
+        attempt(() => { tracker.announce = () => {}; });
+        attempt(() => clearInterval(tracker.interval));
+        // UDP handshake responses are processed even after tracker.destroy().
+        // Abort pending requests and remove their socket handlers synchronously.
+        let pending = [];
+        attempt(() => {
+          if (Array.isArray(tracker.cleanupFns)) pending = tracker.cleanupFns.splice(0);
+        });
+        for (const cleanup of pending) attempt(cleanup);
+      }
+      attempt(() => {
+        if (previous.dht) {
+          // The client DHT is shared and must survive, but this torrent's retired
+          // discovery must not retain its peer/error/warning subscriptions.
+          previous.dht.removeListener('peer', previous._onDHTPeer);
+          previous.dht.removeListener('warning', previous._onWarning);
+          previous.dht.removeListener('error', previous._onError);
+        }
+      });
+      // Detach the parent before native Discovery.destroy(), whose tracker.stop()
+      // would announce. Destroy every retained parent/child independently so one
+      // faulty HTTP/UDP tracker cannot strand WebSocket or other child resources.
+      let parentDetached = false;
+      attempt(() => { previous.tracker = null; parentDetached = true; });
+      for (const tracker of trackers) {
+        attempt(() => { if (!tracker.destroyed) tracker.destroy(() => {}); });
+      }
+      attempt(() => {
+        // With the parent detached, native destroy still clears DHT/LSD timers,
+        // listeners and sockets but has no tracker.stop() left to call.
+        if ((!parent || parentDetached) && !previous.destroyed) previous.destroy(() => {});
+        previous.destroyed = true;
+        previous._announce = null;
+        clearTimeout(previous._dhtTimeout);
+        previous._dhtAnnounce = () => {};
+      });
+      // Preserve references after any fault for diagnosis/retry instead of
+      // dropping the only remaining handle to a partially retired tracker.
+      if (errors.length === 0) attempt(() => torrent[DISCOVERY_TRACKERS]?.clear());
+    }
+  } finally {
+    // Publish the adapter synchronously, including when teardown fails closed.
+    torrent.discovery = adapter();
+  }
+  if (errors.length) throw errors[0];
 }
+
+/** Install the network policy check at WebTorrent's common destruction boundary.
+ * Public remove/destroy calls and WebTorrent's internal duplicate/error paths all
+ * converge here, including when client.remove() re-resolves its argument later. */
+function guardTorrentNetworkTeardown(torrent) {
+  if (!torrent || torrent[NETWORK_TEARDOWN_GUARD] || typeof torrent._destroy !== 'function') return torrent;
+  const destroy = torrent._destroy;
+  torrent._destroy = function networkSafeDestroy(...args) {
+    // A native discovery callback can reenter _destroy while retirement is in
+    // progress. The outer removal/destruction subsumes that inner request; do
+    // not recursively retire or destroy a half-neutralized discovery.
+    if (this[NETWORK_TEARDOWN_RETIREMENT]) return undefined;
+    prepareTorrentForNetworkTeardown(this);
+    return destroy.apply(this, args);
+  };
+  Object.defineProperty(torrent, NETWORK_TEARDOWN_GUARD, { value: true });
+  return torrent;
+}
+
+/** Retire real discovery now when gated, and keep the boundary guard armed for
+ * a policy change while an asynchronous client.remove() is resolving. The
+ * paired adapter is also a no-discovery adapter for an ordinary torrent that is
+ * about to be removed; its paired/private state has no post-destroy consumer. */
+export function prepareTorrentForNetworkTeardown(torrent) {
+  guardTorrentNetworkTeardown(torrent);
+  if (!torrent || torrent.destroyed || torrent[NETWORK_TEARDOWN_RETIREMENT] || !networkWorkBlocked()) return torrent;
+  torrent[NETWORK_TEARDOWN_RETIREMENT] = true;
+  try { usePairedDiscovery(torrent); }
+  catch {
+    // usePairedDiscovery publishes the no-discovery adapter in finally. Native
+    // torrent/store destruction must still run even if resource teardown throws.
+  } finally { delete torrent[NETWORK_TEARDOWN_RETIREMENT]; }
+  return torrent;
+}
+
 export function normalizeTorrentSelection(selectedPaths) {
   if (selectedPaths == null) return null;
   if (!Array.isArray(selectedPaths) || !selectedPaths.length) throw new Error('Select at least one file.');
@@ -170,8 +299,58 @@ function isPairedPeerEndpoint(peer, allowLoopback = false) {
   return address.isGlobal() || address.isULA();
 }
 
+function guardDiscoveryTrackers(torrent) {
+  const discovery = torrent?.discovery;
+  if (!discovery || discovery.pairedOnly || discovery[DISCOVERY_TRACKER_GUARD]) return;
+  const retained = torrent[DISCOVERY_TRACKERS] ??= new Set();
+  const remember = parent => {
+    for (const tracker of retained) {
+      if (tracker.destroyed && !tracker.cleanupFns?.length && !tracker._trackers?.length) retained.delete(tracker);
+    }
+    if (!parent) return;
+    retained.add(parent);
+    // Parent.destroy() clears _trackers while UDP handshakes may still be in
+    // flight, so retain the children independently of the parent's array.
+    for (const child of parent._trackers ?? []) retained.add(child);
+  };
+  let current = discovery.tracker;
+  remember(current);
+  Object.defineProperty(discovery, 'tracker', {
+    configurable: true,
+    enumerable: true,
+    get() { return current; },
+    set(value) { remember(value); current = value; },
+  });
+  Object.defineProperty(discovery, DISCOVERY_TRACKER_GUARD, { value: true });
+}
+
 function guardTorrentPeerAddresses(torrent, allowPeerAddresses) {
-  if (!torrent || torrent[PEER_ADDRESS_GUARD]) return torrent;
+  if (!torrent) return torrent;
+  guardTorrentNetworkTeardown(torrent);
+  if (torrent[PEER_ADDRESS_GUARD]) return torrent;
+  const startDiscovery = torrent._startDiscovery;
+  if (typeof startDiscovery === 'function') {
+    torrent._startDiscovery = function guardedStartDiscovery(...args) {
+      // Preserve WebTorrent's native no-op when discovery already exists (for
+      // example, the later _onStore call); an existing transfer is not paused
+      // merely because a redundant start callback arrives while gated.
+      if (this.destroyed || this.discovery) return startDiscovery.apply(this, args);
+      // WebTorrent can reach this boundary in a later microtask or listening
+      // callback, after add/restore has already returned. Do not throw from that
+      // native callback: suppress this exact torrent's start and let a later
+      // explicit, unblocked resume retry it. Durable intent is not rewritten.
+      if (networkWorkBlocked()) {
+        this[NETWORK_START_SUSPENDED] = true;
+        this.pause();
+        return undefined;
+      }
+      const result = startDiscovery.apply(this, args);
+      delete this[NETWORK_START_SUSPENDED];
+      guardDiscoveryTrackers(this);
+      return result;
+    };
+  }
+  guardDiscoveryTrackers(torrent);
   const addPeer = torrent.addPeer;
   if (typeof addPeer !== 'function') throw new Error('WebTorrent torrent has no peer boundary.');
   torrent.addPeer = function guardedAddPeer(peer, source) {
@@ -1032,7 +1211,13 @@ export class TorrentEngine extends EventEmitter {
     this._hfWebSeedToken = typeof opts.hfWebSeedToken === 'string' ? opts.hfWebSeedToken
       : typeof opts.hfToken === 'string' ? opts.hfToken : '';
     this._hfWebSeedSignal = opts.hfWebSeedSignal ?? null;
-    this.client = new WebTorrent({
+    // Anonymous egress routes local peer/tracker connections through SOCKS5
+    // and disables UDP discovery. Direct mode keeps WebTorrent's defaults.
+    this._network = createTorrentNetwork({
+      proxy: opts.proxy ?? '',
+      dht: opts.dht !== false,
+    });
+    this.client = new WebTorrent(this._network.applyClientOptions({
       dht: opts.dht !== false,
       maxConns: opts.maxConns ?? 55,
       tracker: opts.tracker ?? {},
@@ -1040,10 +1225,15 @@ export class TorrentEngine extends EventEmitter {
       utp: opts.utp !== false,
       webSeeds: false,
       natUpnp: false, natPmp: false, // the settings-aware manager owns mappings
-    });
+    }));
     guardWebTorrentConnPoolDestroy(this.client);
     guardWebTorrentPeerAddresses(this.client, { allowPeerAddresses: this._allowPeerAddresses });
     guardWebTorrentDhtQueries(this.client, { allowPeerAddresses: this._allowPeerAddresses });
+    if (this._network.createSocket) {
+      // WebTorrent retains its native drain, accounting and reconnect logic.
+      // Only socket creation is replaced with a cancellable SOCKS5 socket.
+      installTorrentDialer(this.client, this._network.createSocket);
+    }
 
     // The optional UDP listener can be denied on Windows even when the same
     // TCP port is usable. Track the actual uTP error dispatch, not merely an
@@ -1105,6 +1295,25 @@ export class TorrentEngine extends EventEmitter {
     return this._downloadPath;
   }
 
+  /** Non-sensitive egress status for the UI: mode, interface/proxy endpoint.
+   * Never exposes proxy credentials. */
+  get networkStatus() {
+    if (typeof this._network.status === 'function') return this._network.status();
+    return this._network.info;
+  }
+
+  /** undici Agent for HTTP(S) piece pulls (HF WebSeed) in anonymous modes. */
+  get networkDispatcher() {
+    return this._network?.dispatcher ?? null;
+  }
+
+  /** Keep only trackers the active egress can carry (HTTP(S) only when
+   * proxied/bound). Tolerates a stub engine without a network (unit tests). */
+  _filterAnnounce(list) {
+    const value = Array.isArray(list) ? list : [];
+    return this._network?.filterAnnounce ? this._network.filterAnnounce(value) : value;
+  }
+
   setDownloadPath(dir) {
     this._downloadPath = dir;
   }
@@ -1140,6 +1349,7 @@ export class TorrentEngine extends EventEmitter {
       torrent?._reviewedShareLease?.closeNow();
       return;
     }
+    prepareTorrentForNetworkTeardown(torrent);
     await new Promise((resolve, reject) => {
       try { torrent.destroy({ destroyStore }, error => error ? reject(error) : resolve()); }
       catch (error) { if (torrent.destroyed) resolve(); else reject(error); }
@@ -1304,10 +1514,14 @@ export class TorrentEngine extends EventEmitter {
       let created = false;
       try {
         const verifiedWebSeed = opts.hfWebSeed ? validateHfWebSeedSpec(opts.hfWebSeed) : null;
+        // Sanitizing, parsing, duplicate lookup, and target review are all
+        // asynchronous. Recheck at the actual object-creation boundary so a
+        // gate opened during native authorization cannot be followed by add.
+        assertNetworkWorkAllowed();
         t = this.client.add(input, {
           path: destination,
           ...protectedStore(destination, opts.allowExisting === true, selectedPaths),
-          announce: opts.announce ?? [],
+          announce: this._filterAnnounce(opts.announce ?? []),
           // WebTorrent arms the whole torrent during _onMetadata, before it emits
           // `ready` and before the per-file select() calls below can run. Doing
           // the work up front means an unselected shard is never hashed, never
@@ -1318,6 +1532,10 @@ export class TorrentEngine extends EventEmitter {
           ...(opts.hfSource ? { private: true } : {}),
           ...(verifiedWebSeed ? { maxWebConns: 2 } : {}),
         });
+        // The returned object is live immediately. Mark ownership before any
+        // wiring, startup-wait, or publication step that can throw, so a partial
+        // add is rolled back by exact object identity.
+        created = true;
         if (opts.hfSource) usePairedDiscovery(t);
         t._selectedPaths = selectedPaths ? new Set(selectedPaths) : null;
         t._contentKind = validContentKind(opts.kind) ? opts.kind : undefined;
@@ -1371,7 +1589,11 @@ export class TorrentEngine extends EventEmitter {
           if (!survivor) throw new Error('The torrent was replaced before it could start.');
           t = survivor;
           created = false;
-          if (opts.hfSource && !t[PAIRED_DISCOVERY] && !t.discovery) usePairedDiscovery(t);
+          // Adoption may replace a tracker on the surviving exact object. A
+          // blocked request must not mutate or tear down that survivor.
+          assertNetworkWorkAllowed();
+          if (opts.hfSource) usePairedDiscovery(t);
+          await this._rebuildSurvivorAnnounce(t, this._filterAnnounce(opts.announce ?? []));
           if (t._selectedPaths === undefined || t._selectedPaths === null) t._selectedPaths = selectedPaths ? new Set(selectedPaths) : null;
           if (t._contentKind === undefined) t._contentKind = validContentKind(opts.kind) ? opts.kind : undefined;
           if (t._inventoryId === undefined) t._inventoryId = opts.inventoryId;
@@ -1383,8 +1605,6 @@ export class TorrentEngine extends EventEmitter {
             t._hfWebSeedToken = typeof opts.hfWebSeedToken === 'string' ? opts.hfWebSeedToken : this._hfWebSeedToken;
             t._hfWebSeedSignal = opts.hfWebSeedSignal ?? this._hfWebSeedSignal;
           }
-        } else {
-          created = true;
         }
         this.addedAt.set(t.infoHash, Date.now());
         if (opts.paused) await this.pause(t.infoHash);
@@ -1436,10 +1656,14 @@ export class TorrentEngine extends EventEmitter {
 
   async _activateExistingShare(torrent, opts) {
     const priorIntent = this._intentSnapshot(torrent);
-    await this._mutateIntent(torrent, () => {
+    // Reject before entering the rollback wrapper: a no-mutation policy error
+    // must not pause an already-active transfer through blocked rollback.
+    assertNetworkWorkAllowed();
+    await this._mutateIntent(torrent, async () => {
+      await this._resumeTorrent(torrent);
+      assertNetworkWorkAllowed();
       torrent._explicitShare = true;
       if (opts.inventoryId) torrent._inventoryId = opts.inventoryId;
-      torrent.resume();
       for (const peer of torrent._resumePeers ?? []) torrent.addPeer(peer);
       torrent._resumePeers = [];
       this.userPaused.delete(torrent.infoHash);
@@ -1485,7 +1709,7 @@ export class TorrentEngine extends EventEmitter {
 
         const seedOptions = {
           name: lease.name,
-          announce: seedTrackers(opts.announce),
+          announce: this._filterAnnounce(seedTrackers(opts.announce)),
           pieceLength: isCanonical ? canonicalPieceLength(lease.totalBytes) : torrentSharePieceLength(lease.totalBytes),
           filterJunkFiles: false,
           ...(isCanonical ? { creationDate: 0, createdBy: CANONICAL_CREATED_BY } : {}),
@@ -1519,6 +1743,10 @@ export class TorrentEngine extends EventEmitter {
         if (this.client.destroyed) throw new Error('Torrent client stopped before sharing could start.');
 
         const seedRoot = path.dirname(expectedDataPath);
+        // Metadata creation and the native share review can outlive the
+        // operation's original authorization. No reviewed lease becomes a
+        // live torrent unless the policy still permits network work here.
+        assertNetworkWorkAllowed();
         createdTorrent = this.client.add(metadata, {
           path: seedRoot,
           store: ReviewedDescriptorStore,
@@ -1549,10 +1777,18 @@ export class TorrentEngine extends EventEmitter {
   }
 
   /** Reopen the original metadata after a move/restart, preserving its infohash. */
-  async restore(record) {
+  async restore(record, opts = {}) {
     const clean = await validateTorrentSessionRecord(record, { allowPeerAddresses: this._allowPeerAddresses });
-    const apply = t => {
-      if (clean.hfSource && !t[PAIRED_DISCOVERY] && !t.discovery) usePairedDiscovery(t);
+    const apply = async (t, survivor = false) => {
+      if (clean.hfSource) usePairedDiscovery(t);
+      if (survivor) {
+        await this._rebuildSurvivorAnnounce(t, this._filterAnnounce(opts.announce ?? []));
+      } else {
+        // A new restore stays on direct rebuild/assert inside its exact-object
+        // rollback catch. Only an existing/duplicate survivor records a retry.
+        await rebuildDiscoveryAnnounce(t, this._filterAnnounce(opts.announce ?? []));
+        assertNetworkWorkAllowed();
+      }
       t._selectedPaths = clean.selectedPaths ? new Set(clean.selectedPaths) : null;
       t._explicitShare = clean.explicitShare;
       t._inventoryId = clean.inventoryId;
@@ -1584,13 +1820,26 @@ export class TorrentEngine extends EventEmitter {
       try { await this._pendingHashAdds.get(clean.infohash); } catch { /* re-checked below */ }
     }
     const existing = await this.client.get(clean.source);
-    if (existing && !existing.destroyed) return apply(existing);
+    if (existing && !existing.destroyed) {
+      // Existing-session restore can rebuild discovery on the survivor. Reject
+      // before touching it; never roll back a same-hash object we did not create.
+      assertNetworkWorkAllowed();
+      return apply(existing, true);
+    }
     if (this.client.destroyed) throw new Error('Torrent client stopped before the transfer could be restored.');
+    // Session validation and the duplicate lookup both await. This final check
+    // is the restore network-start boundary, before WebTorrent emits `add`.
+    assertNetworkWorkAllowed();
     const t = this.client.add(clean.source, {
       path: clean.path,
       ...protectedStore(clean.path, true, clean.selectedPaths),
       deselect: !!clean.selectedPaths,
+      announce: this._filterAnnounce(opts.announce ?? []),
+      // Mirror the add() path: paired (hfSource) torrents keep private
+      // torrent semantics (no DHT/PEX/tracker discovery).
+      ...(clean.hfSource ? { private: true } : {}),
     });
+    if (clean.hfSource) usePairedDiscovery(t);
     let duplicate = false;
     const onDuplicateError = error => {
       if (t.destroyed && /Cannot add duplicate torrent/i.test(String(error?.message ?? error))) duplicate = true;
@@ -1610,10 +1859,23 @@ export class TorrentEngine extends EventEmitter {
     t.off('error', onDuplicateError);
     if (duplicate) {
       const survivor = this.client.torrents.find(current => current !== t && current.infoHash === t.infoHash && !current.destroyed);
-      if (survivor) return apply(survivor);
+      if (survivor) {
+        assertNetworkWorkAllowed();
+        return apply(survivor, true);
+      }
     }
     if (t.destroyed) throw new Error('The restored torrent was replaced before it could start.');
-    return apply(t);
+    try {
+      // The infoHash wait is another asynchronous preparation boundary. If the
+      // policy changed after client.add, close only this exact new object before
+      // apply() can rebuild discovery; duplicate survivors never enter here.
+      assertNetworkWorkAllowed();
+      return await apply(t);
+    } catch (error) {
+      try { await this._rollbackCreatedTorrent(t); }
+      catch (rollbackError) { throw new AggregateError([error, rollbackError], 'The restore failed and its created torrent could not be closed safely.'); }
+      throw error;
+    }
   }
 
   sessions() {
@@ -1661,11 +1923,91 @@ export class TorrentEngine extends EventEmitter {
     return false;
   }
 
+  async _rebuildSurvivorAnnounce(t, announce) {
+    assertNetworkWorkAllowed();
+    const state = { announce: Object.freeze([...new Set(announce)]), promise: null };
+    t[DEFERRED_ANNOUNCE_REBUILD] = state;
+    await this._awaitSurvivorAnnounceRebuild(t, state);
+    assertNetworkWorkAllowed();
+    // Identity checking prevents an older operation from clearing a newer
+    // survivor's retry state. Failures leave the exact survivor marked.
+    if (t[DEFERRED_ANNOUNCE_REBUILD] === state) delete t[DEFERRED_ANNOUNCE_REBUILD];
+  }
+
+  async _awaitSurvivorAnnounceRebuild(t, state) {
+    assertNetworkWorkAllowed();
+    if (!state.promise) {
+      state.promise = (async () => {
+        await rebuildDiscoveryAnnounce(t, state.announce);
+        assertNetworkWorkAllowed();
+      })();
+    }
+    const rebuilding = state.promise;
+    try {
+      await rebuilding;
+    } catch (error) {
+      // A failed rebuild remains retryable; concurrent callers share this one
+      // promise and cannot clear a newer attempt's state.
+      if (t[DEFERRED_ANNOUNCE_REBUILD] === state && state.promise === rebuilding) state.promise = null;
+      throw error;
+    }
+    assertNetworkWorkAllowed();
+  }
+
+  async _resumeTorrent(t) {
+    while (t[DEFERRED_ANNOUNCE_REBUILD]) {
+      const deferred = t[DEFERRED_ANNOUNCE_REBUILD];
+      await this._awaitSurvivorAnnounceRebuild(t, deferred);
+      // Recheck after every await and before any native resume or WebSeed attach.
+      // If a newer survivor operation replaced the retry, await that one too.
+      assertNetworkWorkAllowed();
+      if (t[DEFERRED_ANNOUNCE_REBUILD] === deferred) delete t[DEFERRED_ANNOUNCE_REBUILD];
+    }
+    const suspended = t[NETWORK_START_SUSPENDED] === true;
+    t.resume();
+    if (suspended && typeof t._startDiscovery === 'function') {
+      // Only an explicit unblocked resume retries a start suppressed by the
+      // deferred native boundary. The guarded starter clears the marker only
+      // after native success, so a thrown start remains retryable.
+      t._startDiscovery();
+    }
+    this._attachHfWebSeed(t);
+  }
+
+  _attachHfWebSeed(t) {
+    if (!t.ready || t.paused || !t._hfWebSeed || t.done || t._hfWebSeedAttached || t.destroyed || networkWorkBlocked()) return;
+    try {
+      const webSeed = new VerifiedHfWebSeed(t, t._hfWebSeed, {
+        fetchImpl: t._hfWebSeedFetch,
+        acquireBytes: (bytes, sig) => this.acquireDownloadBytes(bytes, sig),
+        token: t._hfWebSeedToken || '',
+        signal: t._hfWebSeedSignal ?? null,
+      });
+      t._hfWebSeedAttached = webSeed;
+      t.addWebSeed(webSeed);
+    } catch (error) {
+      this.emit('torrent-error', { infoHash: t.infoHash, message: `HF WebSeed unavailable: ${error.message}` });
+    }
+  }
+
   _pause(t) {
     t.pause();
-    // WebTorrent pause prevents new peers but leaves established wires alive.
-    t._resumePeers = [...(t._peers?.values() ?? [])].map(p => p.addr).filter(Boolean);
-    for (const wire of [...t.wires]) wire.destroy();
+    // WebTorrent pause prevents new drains but leaves both established wires
+    // and pending dials alive. Preserve addresses for resume, then destroy
+    // every peer so pending SOCKS sockets close through native close accounting.
+    const peers = [...(t._peers?.values() ?? [])];
+    const wires = [...t.wires];
+    const attachedWebSeed = t._hfWebSeedAttached;
+    // A WebSeed is reattached explicitly on resume; never save its URL as a
+    // manual BitTorrent peer. Clear by identity because stream destruction does
+    // not expose a consistent public `destroyed` property across WebConn versions.
+    t._resumePeers = peers.filter(peer => peer !== attachedWebSeed).map(p => p.addr).filter(Boolean);
+    if (attachedWebSeed) t._hfWebSeedAttached = null;
+    for (const peer of peers) {
+      try { t.removePeer(peer); } catch { try { peer.destroy(); } catch { /* best effort */ } }
+    }
+    for (const wire of wires) wire.destroy();
+    if (attachedWebSeed && !peers.includes(attachedWebSeed) && !wires.includes(attachedWebSeed)) attachedWebSeed.destroy();
   }
 
   _intentSnapshot(t) {
@@ -1690,6 +2032,14 @@ export class TorrentEngine extends EventEmitter {
       t._resumePeers = [...snapshot.resumePeers];
       return;
     }
+    if (networkWorkBlocked()) {
+      // Rollback restores metadata, not network activity. Keep the previously
+      // active intent paused until an explicit, unblocked resume; in particular,
+      // a failed local sharing-off mutation must not reconnect its old peers.
+      this._pause(t);
+      t._resumePeers = [...new Set([...snapshot.resumePeers, ...snapshot.peers])];
+      return;
+    }
     t.resume();
     for (const peer of new Set([...snapshot.peers, ...snapshot.resumePeers])) t.addPeer(peer);
     t._resumePeers = [...snapshot.resumePeers];
@@ -1710,13 +2060,19 @@ export class TorrentEngine extends EventEmitter {
     if (typeof paused !== 'boolean' || typeof explicitShare !== 'boolean') throw new Error('Invalid transfer intent.');
     const t = await this.client.get(infoHash);
     if (!t) return false;
-    return this._mutateIntent(t, () => {
-      t._explicitShare = explicitShare;
+    // The client.get above is asynchronous. Pause/share-off remains local and
+    // allowed; every resume path rechecks after that lookup and before entering
+    // the rollback wrapper, so rejection cannot pause an active transfer.
+    if (!paused) assertNetworkWorkAllowed();
+    return this._mutateIntent(t, async () => {
       if (paused) {
+        t._explicitShare = explicitShare;
         this._pause(t);
         this.userPaused.add(infoHash);
       } else {
-        t.resume();
+        await this._resumeTorrent(t);
+        assertNetworkWorkAllowed();
+        t._explicitShare = explicitShare;
         for (const peer of t._resumePeers ?? []) t.addPeer(peer);
         t._resumePeers = [];
         this.userPaused.delete(infoHash);
@@ -1792,12 +2148,13 @@ export class TorrentEngine extends EventEmitter {
     if (typeof deleteData !== 'boolean') throw new Error('Choose whether torrent files should be deleted.');
     const t = this._find(infoHash);
     if (!t) return false;
+    prepareTorrentForNetworkTeardown(t);
     const key = torrentDataPath(t) || infoHash;
     if (this._pendingRemovals.has(key)) return this._pendingRemovals.get(key);
     const pending = (async () => {
       // `destroyStore` is how we also delete the bytes from disk.
       await new Promise((resolve, reject) => {
-        this.client.remove(infoHash, { destroyStore: deleteData }, err => err ? reject(err) : resolve()).catch(reject);
+        this.client.remove(t, { destroyStore: deleteData }, err => err ? reject(err) : resolve()).catch(reject);
       });
       this.forget(infoHash);
       this.emit('removed', { infoHash });
@@ -1931,20 +2288,7 @@ export class TorrentEngine extends EventEmitter {
         }
       }
       this._checkDiskCapacity(t, { notify: true });
-      if (t._hfWebSeed && !t.done && !t._hfWebSeedAttached && !t.destroyed) {
-        try {
-          const webSeed = new VerifiedHfWebSeed(t, t._hfWebSeed, {
-            fetchImpl: t._hfWebSeedFetch,
-            acquireBytes: (bytes, sig) => this.acquireDownloadBytes(bytes, sig),
-            token: t._hfWebSeedToken || '',
-            signal: t._hfWebSeedSignal ?? null,
-          });
-          t._hfWebSeedAttached = webSeed;
-          t.addWebSeed(webSeed);
-        } catch (error) {
-          this.emit('torrent-error', { infoHash: t.infoHash, message: `HF WebSeed unavailable: ${error.message}` });
-        }
-      }
+      this._attachHfWebSeed(t);
       this.emit('ready', this._shape(t));
       checkSelection();
     });
@@ -1964,6 +2308,9 @@ export class TorrentEngine extends EventEmitter {
   destroy() {
     if (this._destroyPromise) return this._destroyPromise;
     this._destroyed = true;
+    if (networkWorkBlocked()) {
+      for (const torrent of [...this.client.torrents]) prepareTorrentForNetworkTeardown(torrent);
+    }
     this._destroyPromise = new Promise((resolve, reject) => {
       if (this.client.destroyed) { resolve(); return; }
       try { this.client.destroy(error => error ? reject(error) : resolve()); }
@@ -1971,7 +2318,8 @@ export class TorrentEngine extends EventEmitter {
         if (this.client.destroyed || /already destroyed/i.test(error.message)) resolve();
         else reject(error);
       }
-    }).finally(() => {
+    }).finally(async () => {
+      try { await this._network?.close?.(); } catch { /* dispatcher close is best effort */ }
       const errors = [];
       for (const lease of this._shareLeases ?? []) {
         try { lease.closeNow(); } catch (error) { errors.push(error); }

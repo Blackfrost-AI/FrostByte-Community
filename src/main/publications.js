@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson, validateRelease, FROSTNET_TERMS } from '../shared/release-manifest.js';
+import { NETWORK_MIGRATION_BLOCKED, NETWORK_RESTART_REQUIRED, assertNetworkWorkAllowed, networkWorkBlocked } from './torrent-policy.js';
 export const manifestDigest = manifest => createHash('sha256').update(canonicalJson(validateRelease(manifest))).digest('hex');
 const statuses = new Set(['draft', 'needs connection', 'ineligible', 'queued', 'submitting', 'pending review', 'published', 'rejected', 'retryable error', 'withdrawal requested', 'withdrawn']);
+const background = task => {
+  // Fire-and-forget queue work must not become an unhandled rejection. The
+  // durable job remains available for the next timer or explicit retry.
+  try { void Promise.resolve(task()).catch(() => {}); } catch { /* synchronous setup failure */ }
+};
 
 export class PublicationQueue {
   constructor({ store, providers, beforeSubmit = async () => {}, now = Date.now }) {
@@ -45,39 +51,57 @@ export class PublicationQueue {
         attempts: 0, nextRetry: 0, createdAt: this.now(), updatedAt: this.now(), error: '', receipt: null });
     }
     this.store._commitStateFields({ publicationJobs: jobs });
-    void this.drain(); return this.snapshot();
+    background(() => this.drain()); return this.snapshot();
   }
-  retry(id) { const row = this.jobs.find(row => row.id === id); if (!row || ['published', 'withdrawn', 'rejected'].includes(row.status)) throw new Error('This publication cannot be retried.'); this.update(id, { status: row.operation === 'withdraw' ? 'withdrawal requested' : 'queued', nextRetry: 0, error: '' }); void this.drain(); }
+  retry(id) { const row = this.jobs.find(row => row.id === id); if (!row || ['published', 'withdrawn', 'rejected'].includes(row.status)) throw new Error('This publication cannot be retried.'); this.update(id, { status: row.operation === 'withdraw' ? 'withdrawal requested' : 'queued', nextRetry: 0, error: '' }); background(() => this.drain()); }
   async drain() {
+    // A blocked drain is a true no-op: do not even mark providers running or
+    // rewrite durable jobs. A later timer/explicit retry can drain them intact.
+    if (networkWorkBlocked()) return;
     await Promise.all(Object.keys(this.providers).map(async destination => {
       if (this.running.has(destination)) return; this.running.add(destination);
       try {
         for (const job of [...this.jobs]) {
           if (job.destination !== destination || !['queued', 'submitting', 'retryable error', 'withdrawal requested', 'pending review', 'needs connection'].includes(job.status) || job.nextRetry > this.now()) continue;
+          if (networkWorkBlocked()) return;
           try { await this.dispatch(job.id); } catch { /* durable intent remains; no second send after an uncommitted result */ }
         }
       } finally { this.running.delete(destination); }
     }));
   }
   async dispatch(id) {
+    if (networkWorkBlocked()) return;
     let job = this.jobs.find(row => row.id === id), provider = this.providers[job.destination];
     const account = provider.account();
     if (!account || account.id !== job.account) { this.update(id, { status: 'needs connection', error: 'Reconnect the reviewed publishing account.' }); return; }
     if (job.terms !== FROSTNET_TERMS || account.terms !== FROSTNET_TERMS) { this.update(id, { status: 'ineligible', error: 'Publishing terms changed. Review this release and connection again.' }); return; }
     const release = this.releases.find(row => row.digest === job.digest);
     try {
+      // Check at every network boundary, not only at IPC/queue entry. Returns
+      // before a send leave the durable job untouched for a later reconciliation.
+      if (networkWorkBlocked()) return;
       // Lookup first on every retry, including a crash after remote acceptance but before local persistence.
       let receipt = job.attempts ? await provider.lookup(job) : null;
+      if (networkWorkBlocked()) return;
       if (!receipt) {
+        if (networkWorkBlocked()) return;
         if (job.operation === 'publish') await this.beforeSubmit(job, release);
+        if (networkWorkBlocked()) return;
         this.update(id, { status: job.operation === 'withdraw' ? 'withdrawal requested' : 'submitting', attempts: job.attempts + 1, error: '' });
         job = this.jobs.find(row => row.id === id);
+        if (networkWorkBlocked()) return;
         receipt = await provider.submit(job, release.manifest);
       }
+      // A response may arrive after policy changed. Defer its local commit;
+      // lookup-first reconciliation on the next allowed drain is safe.
+      if (networkWorkBlocked()) return;
       if (!receipt || !['pending review', 'published', 'rejected', 'withdrawn'].includes(receipt.status) || receipt.digest !== job.digest) throw new Error('The destination returned an unrecognized receipt. Reconciliation is required.');
       this.update(id, { status: receipt.status, receipt: { id: String(receipt.id).slice(0, 200), digest: receipt.digest, status: receipt.status,
         url: provider.receiptUrl(receipt), withdrawal: receipt.withdrawal === true }, error: '', nextRetry: receipt.status === 'pending review' ? this.now() + 60_000 : 0 });
     } catch (error) {
+      // FrostnetProvider also asserts at its fetch boundary. A gate error is a
+      // deferral, not a provider failure, and must not rewrite the saved job.
+      if (networkWorkBlocked() || [NETWORK_MIGRATION_BLOCKED, NETWORK_RESTART_REQUIRED].includes(error?.code)) return;
       const status = error.status === 401 || error.status === 403 ? 'needs connection' : [400, 409, 422].includes(error.status) ? 'rejected' : 'retryable error';
       this.update(id, { status, error: String(error.message || 'Publication failed.').slice(0, 1000),
         nextRetry: this.now() + Math.min(3600_000, Math.max(30_000, error.retryAfter || 1000 * 2 ** Math.min(12, job.attempts + 1))) });
@@ -125,10 +149,16 @@ export class FrostnetProvider {
   constructor({ connection, fetcher = fetch }) { this.connection = connection; this.fetcher = fetcher; }
   account() { const row = this.connection(false); return row ? { id: row.account, terms: row.terms } : null; }
   async request(route, { method = 'GET', body, token, origin } = {}) {
+    assertNetworkWorkAllowed();
     const connection = token ? { token, origin } : this.connection(true);
     if (!connection?.token) throw Object.assign(new Error('Connect a Frostnet publishing token first.'), { status: 401 });
-    const response = await this.fetcher(frostnetOrigin(connection.origin) + route, { method, redirect: 'error', signal: AbortSignal.timeout(30_000),
-      headers: { Authorization: 'Bearer ' + connection.token, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const url = frostnetOrigin(connection.origin) + route;
+    const options = { method, redirect: 'error', signal: AbortSignal.timeout(30_000),
+      headers: { Authorization: 'Bearer ' + connection.token, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) };
+    // Connection unlocking and body serialization happen before this final
+    // check; no fetch may start if policy changed while preparing the request.
+    assertNetworkWorkAllowed();
+    const response = await this.fetcher(url, options);
     if (response.status === 404) return null;
     if (!response.ok) throw Object.assign(new Error(`Frostnet returned ${response.status}. ${[401, 403].includes(response.status) ? 'Reconnect your publishing token.' : 'Review the release or retry after the service recovers.'}`), { status: response.status, retryAfter: Math.min(3600, Number(response.headers.get('retry-after')) || 0) * 1000 });
     const text = await readBoundedText(response, MAX_RESPONSE_BYTES); return JSON.parse(text);

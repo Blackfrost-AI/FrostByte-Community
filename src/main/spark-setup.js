@@ -1,11 +1,12 @@
 /** First-use Spark pairing. Passwords exist only in short-lived setup sessions. */
 import { randomUUID } from 'node:crypto';
-import { sparkExecute, sparkRequest, inspectSparkHost, validateSparkHost, validateDirectProfile, generateSparkKeyPair } from './spark.js';
+import { sparkExecute, sparkRequest, inspectSparkHost, validateSparkHost, validateDirectProfile, generateSparkKeyPair, assertSparkTransportAllowed } from './spark.js';
 import { installSparkCompanion } from './spark-installer.js';
 import { identifyDevice } from '../shared/device-models.js';
 import { SPARK_PAIR_COMMAND } from './spark-pairing.js';
 import { sanitizeSparkFolderListing, sanitizeSparkProbe } from './spark-schema.js';
 import { isCompanionCompatible, isCompanionCurrent } from '../shared/companion-protocol.js';
+import { networkWorkBlocked } from './torrent-policy.js';
 
 export { SPARK_PAIR_COMMAND } from './spark-pairing.js';
 
@@ -123,10 +124,19 @@ const expectedSetupCancellation = (error, signal) => signal?.aborted && (
   || /^cancelled$/i.test(String(error?.message || ''))
   || /^Device setup cancelled\.?$/i.test(String(error?.message || ''))
 );
+function networkCleanupBlocked(session) {
+  if (session.networkCleanupBlocked) return true;
+  try { session.networkCleanupBlocked = networkWorkBlocked() !== false; }
+  catch { session.networkCleanupBlocked = true; }
+  return session.networkCleanupBlocked;
+}
 export class SparkSetup {
   constructor({ bundleDir, encryptKey, saveConnection, onProgress = () => {}, execute = sparkExecute, request = sparkRequest, inspect = inspectSparkHost, installer = installSparkCompanion, generateKeyPair = generateSparkKeyPair, expectedVersion = '', requireCurrent = false, sessionMs = 10 * 60 * 1000 }) {
     Object.assign(this, { bundleDir, encryptKey, saveConnection, onProgress, execute, request, inspect, installer, generateKeyPair, expectedVersion, requireCurrent, sessionMs });
     this.sessions = new Map(); this.pending = new Set(); this.probeOperation = null;
+    // Deferred removal is not an active setup session. Records contain only the
+    // original public key and device identity, never passwords or private keys.
+    this.deferredCleanups = new Map(); this.deferredFlush = null;
     this.reaper = setInterval(() => { for (const [id, session] of this.sessions) if (!session.busy && Date.now() > session.expires) this.cancel(id); }, Math.min(sessionMs, 30000));
     this.reaper.unref();
   }
@@ -210,11 +220,50 @@ export class SparkSetup {
     if (!session.allowed) throw new Error('Complete the device requirements and check the connection again.');
     if (!install && !this.accepts(session.status)) throw new Error('Install the current companion before connecting.');
     session.busy = true;
+    // A retained session may retry after a blocked failure; each new attempt
+    // gets a fresh policy observation, while cancellation remains latched.
+    session.networkCleanupBlocked = false;
     const task = this.finishSetup(session, downloadDir, install).finally(() => {
       session.busy = false; session.expires = Date.now() + this.sessionMs; this.pending.delete(task);
       if (session.controller.signal.aborted) { session.profile = null; this.sessions.delete(id); }
     });
     session.task = task; this.pending.add(task); return task;
+  }
+  deferPairingCleanup(profile, publicKey) {
+    if (!publicKey || this.deferredCleanups.has(publicKey)) return;
+    // Never silently evict unresolved security cleanup. A matching later setup
+    // remains blocked until every recorded authorized key is removed.
+    const identity = { mode: profile.mode, host: profile.host, runtime: profile.runtime,
+      ...(profile.mode === 'ssh' ? {} : { username: profile.username, port: profile.port || 22, hostKey: profile.hostKey }) };
+    this.deferredCleanups.set(publicKey, { identity, publicKey });
+  }
+  async retryDeferredCleanups(profile) {
+    if (!profile) throw new Error('Enter the device connection details to retry deferred key removal.');
+    const previous = this.deferredFlush;
+    const task = (async () => {
+      // A flush for another profile is not a barrier for this caller. Chain
+      // behind it, then independently remove/verify this profile's records.
+      if (previous) { try { await previous; } catch { /* Retry this caller's records below. */ } }
+      const matches = record => record.identity.mode === profile.mode && record.identity.host === profile.host
+        && (record.identity.mode === 'ssh' || (record.identity.username === profile.username
+          && (record.identity.port || 22) === (profile.port || 22) && record.identity.hostKey === profile.hostKey));
+      for (const [publicKey, record] of [...this.deferredCleanups]) {
+        if (!matches(record)) continue;
+        const input = JSON.stringify({ action: 'remove', publicKey }) + '\n';
+        // Deliberately signal-less: re-read policy at the final executor boundary.
+        assertSparkTransportAllowed({ action: 'spark:pairing:remove' });
+        // Authenticate with the fresh setup profile, not retained credentials.
+        const authentication = profile.mode === 'ssh' ? { mode: 'ssh', host: profile.host } : { ...profile, privateKey: null, publicKey: null };
+        const result = await this.execute(authentication, SPARK_PAIR_COMMAND, { input, timeout: 15000 });
+        if (result.code) throw new Error(result.stderr?.trim() || 'Could not remove the deferred FrostByte device key.');
+        this.deferredCleanups.delete(publicKey);
+      }
+      if ([...this.deferredCleanups.values()].some(matches)) throw new Error('The previous FrostByte device key could not be removed. Retry cleanup before adding a replacement.');
+      return this.deferredCleanups.size;
+    })();
+    this.deferredFlush = task;
+    try { return await task; }
+    finally { if (this.deferredFlush === task) this.deferredFlush = null; }
   }
   async finishSetup(session, downloadDir, install) {
     const { profile, controller, id: sessionId } = session;
@@ -224,6 +273,8 @@ export class SparkSetup {
     const execute = (command, options) => this.execute(profile, command, { timeout: 25 * 60 * 1000, ...options });
     let pairing, added = false, saved = false;
     try {
+      // Never add a replacement while the previous authorized key is still pending.
+      await this.retryDeferredCleanups(profile);
       if (profile.mode !== 'ssh') {
         const keys = this.generateKeyPair(`frostbyte-${sessionId}`);
         const encrypted = this.encryptKey(keys.private); // fail before any remote mutation if secure storage is unavailable
@@ -252,8 +303,15 @@ export class SparkSetup {
       return { status, host, deviceId };
     } finally {
       if (added && !saved) {
-        try { await execute(SPARK_PAIR_COMMAND, { input: JSON.stringify({ action: 'remove', publicKey: pairing.publicKey }), timeout: 15000 }); }
-        catch { /* connection may be offline; this unused app key is never persisted */ }
+        if (networkCleanupBlocked(session)) this.deferPairingCleanup(profile, pairing.publicKey);
+        else {
+          try {
+            const input = JSON.stringify({ action: 'remove', publicKey: pairing.publicKey }) + '\n';
+            assertSparkTransportAllowed({ action: 'spark:pairing:remove' });
+            const result = await execute(SPARK_PAIR_COMMAND, { input, timeout: 15000 });
+            if (result.code) throw new Error(result.stderr?.trim() || 'Could not remove the FrostByte device key.');
+          } catch { this.deferPairingCleanup(profile, pairing.publicKey); }
+        }
       }
       if (pairing) pairing.privateKey = null;
     }
@@ -317,13 +375,17 @@ export class SparkSetup {
   async cancel(id) {
     const session = this.sessions.get(id);
     if (!session) return true;
+    // Latch a blocked/indeterminate policy before abort settles the busy task.
+    // The finally boundary checks again so an unblocked->blocked flip is also safe.
+    networkCleanupBlocked(session);
     session.controller.abort();
+    // Local teardown must not wait for signal-less installer rollback/cleanup.
+    session.profile = null; this.sessions.delete(id);
     let failure;
     if (session.busy) {
       try { await session.task; }
       catch (error) { if (!expectedSetupCancellation(error, session.controller.signal)) failure = error; }
     }
-    session.profile = null; this.sessions.delete(id);
     if (failure) throw failure;
     return true;
   }

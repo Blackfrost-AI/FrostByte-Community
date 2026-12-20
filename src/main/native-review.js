@@ -70,6 +70,23 @@ export function remoteHfCredentialReview({ device, repoId, action }) {
   };
 }
 
+export function torrentPrivacyReview({ proxy = '', removingProxy = false, publicTrackers = false, extraTrackers = false, migration = false } = {}) {
+  const changes = [];
+  if (proxy) changes.push(`• Route this computer’s local BitTorrent peers, metadata previews, HTTP(S) trackers and Hugging Face requests through SOCKS5 proxy ${reviewLabel(proxy, 220)}. DHT, uTP and UDP/WebSocket trackers are disabled; inbound peer listening is loopback-only. New remote Spark transfer startup is blocked while this mode is active.`);
+  if (removingProxy) changes.push('• Turn off the current SOCKS5 proxy after restart. Until then, existing transfers keep the active proxy policy and new network activity is blocked. After restart, local torrent/HF traffic returns to direct connections unless you configure another proxy.');
+  if (publicTrackers || extraTrackers) changes.push('• Announce torrent info hashes to third-party trackers you configured, including OpenTrackr when selected. In direct mode trackers can see this computer’s IP address and announced port; in SOCKS5 mode they see the proxy exit address. Opting out stops existing tracker announces immediately.');
+  if (migration) changes.push('• Clear the network-migration block and approve the sanitized settings shown in Settings. Networking and saved-transfer restore remain stopped until you restart FrostByte.');
+  if (!changes.length) throw new Error('No torrent privacy change requires review.');
+  return {
+    type: 'warning',
+    buttons: ['Cancel', 'Allow network changes'],
+    defaultId: 0,
+    cancelId: 0,
+    message: 'Allow these torrent network and privacy changes?',
+    detail: `${changes.join('\n')}\n\nScope is limited to the local desktop torrent engine, metadata preview and HF requests routed by that engine. Remote Spark companions, IPFS, Hub, updater traffic, other applications and OS DNS are not anonymized. Existing remote Spark activity is not stopped and remains direct. A proxy operator can observe traffic; anonymity is not guaranteed. Proxy changes take effect after restart.`,
+  };
+}
+
 export function sensitiveSettingsReview({ openAtLogin, upnpEnabled, seedBothNetworks, modelShareListen, modelShareAnnounce }) {
   const changes = [];
   if (openAtLogin) changes.push('• Start FrostByte automatically when you sign in');

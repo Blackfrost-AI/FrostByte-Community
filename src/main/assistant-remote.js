@@ -2,9 +2,11 @@ import { StringDecoder } from 'node:string_decoder';
 import { randomBytes } from 'node:crypto';
 import { modelId } from './assistant-runtimes.js';
 import { sanitizeSparkResponse } from './spark-schema.js';
+import { assertNetworkWorkAllowed } from './torrent-policy.js';
 
 export const ASSISTANT_CAPABILITY = 1;
 const streamId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,80}$/.test(value) ? value : null;
+const deferredError = error => ['FROSTBYTE_NETWORK_MIGRATION_REQUIRED', 'FROSTBYTE_NETWORK_RESTART_REQUIRED', 'FROSTBYTE_REMOTE_EGRESS_UNPROTECTED'].includes(error?.code);
 
 /** Assistant models of one paired device, asked over that device's saved connection. */
 export async function remoteDeviceModels(devices, request, id) {
@@ -34,6 +36,7 @@ export class RemoteChatStream {
     if (!streamId(stream) || typeof send !== 'function') throw new Error('Invalid assistant stream.');
     this.id = stream; this.send = send; this.expected = 1; this.buffer = ''; this.bytes = 0; this.maxBytes = maxBytes; this.done = false;
     this.terminal = false; this.timedOut = false; this.cancelSent = false;
+    this.cancelPending = false; this.cancelInFlight = null;
     this.decoder = new StringDecoder('utf8'); this.idleMs = idleMs; this.onTimeout = onTimeout;
     this.totalTimer = setTimeout(() => this.timeout('The model took too long.'), maxDurationMs); this.totalTimer.unref?.();
     this.idle();
@@ -70,6 +73,35 @@ export class RemoteChatStream {
       else { this.done = true; this.terminal = true; this.close(); onEvent({ type: frame.type }); return; }
     }
   }
-  async cancel() { if (!this.done || !this.terminal) { this.done = true; if (!this.cancelSent) { this.cancelSent = true; await this.send({ action: 'assistant:chat:cancel', stream: this.id }); } } this.close(); }
+  async cancel({ automatic = false } = {}) {
+    // Local teardown never waits for pairing preflight or a remote RPC.
+    if (!this.done || !this.terminal) { this.done = true; this.close(); }
+    if (this.cancelSent || this.terminal && !this.cancelPending) return false;
+    if (this.cancelInFlight) return this.cancelInFlight;
+    // Finally/automatic cleanup must not release an earlier deferred intent just
+    // because policy cleared. Only an explicit cancel() may retry that intent.
+    if (automatic && this.cancelPending) return false;
+    this.cancelPending = true;
+    const task = (async () => {
+      try {
+        // sparkRequest repeats this check after restricted-pairing preflight and
+        // immediately before SSH creation; this check closes the initial await.
+        assertNetworkWorkAllowed();
+        await this.send({ action: 'assistant:chat:cancel', stream: this.id });
+        this.cancelSent = true;
+        this.cancelPending = false;
+        return true;
+      } catch (error) {
+        // Denial is a deferred remote intent, not confirmation that cancel ran.
+        // An explicit later cancel() may retry; local state remains closed.
+        this.cancelPending = true;
+        if (deferredError(error)) return false;
+        throw error;
+      }
+    })();
+    this.cancelInFlight = task;
+    try { return await task; }
+    finally { if (this.cancelInFlight === task) this.cancelInFlight = null; }
+  }
   close() { clearTimeout(this.totalTimer); clearTimeout(this.idleTimer); this.buffer = ''; }
 }

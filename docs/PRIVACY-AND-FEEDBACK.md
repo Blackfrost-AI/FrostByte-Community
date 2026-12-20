@@ -1,6 +1,6 @@
-# FrostByte 3.3.4 privacy and feedback
+# FrostByte 3.4.0 privacy and feedback
 
-FrostByte 3.3.4 does not collect analytics, automatic diagnostic reports or in-app
+FrostByte 3.4.0 does not collect analytics, automatic diagnostic reports or in-app
 feedback. This is an enforced backend boundary, not a default-off checkbox.
 Previous diagnostics opt-ins cannot activate collection.
 
@@ -45,7 +45,7 @@ Community source is public at
 https://github.com/Blackfrost-AI/FrostByte-Community under the owner-approved
 November 23 legal revision, terms `frostbyte-terms-2026-11-23-v1`; updates and
 pull requests are managed by Blackfrost AI/SI. The privacy notice remains
-`frostbyte-privacy-2026-10-12-v1`. FrostByte Community 3.3.4 is licensed under
+`frostbyte-privacy-2026-10-12-v1`. FrostByte Community 3.4.0 is licensed under
 Apache-2.0; this does not relicense private historical Founders releases,
 artifacts or documentation.
 
@@ -72,6 +72,32 @@ artifacts or documentation.
 
 Review the bundled privacy notice for credentials, retention and connected-device
 details. Do not describe the whole application as network-free or anonymous.
+
+## Optional SOCKS5 torrent proxy
+
+Settings → Connection can route only specifically listed local traffic through
+an existing SOCKS5 proxy (for example Tor at `127.0.0.1:9050`): local BitTorrent
+peer TCP, metadata previews, HTTP(S) trackers, and Hugging Face requests handled
+by the app's torrent dispatcher. Remote DNS is used for covered requests.
+Covered connections fail rather than using a direct fallback.
+
+- DHT, uTP, LSD and UDP/WebSocket trackers are disabled while the proxy is
+  enabled; inbound TCP is loopback-only. Router port mapping (UPnP/NAT-PMP) is
+  skipped.
+- Remote Spark transfer startup is blocked while the proxy is enabled; existing
+  remote activity must be stopped manually.
+- Public OpenTrackr announces are off by default and require explicit opt-in.
+  Extra tracker changes also require native review.
+- Remote Spark companions, local/remote IPFS, Hub, updater traffic, other
+  applications, and OS DNS are not proxied. Interface/VPN binding is not in this
+  release; this is not a VPN kill switch.
+- The proxy operator can observe traffic, and anonymity is not guaranteed.
+  Excluded traffic may still expose your IP address. Tor does not accept
+  inbound connections; this mode does not provide public inbound reachability.
+
+Proxy changes take effect after restart. Clearing the proxy returns to direct
+connections after restart. While restart is pending, existing transfers retain
+their previous reviewed policy and new network activity is blocked.
 
 ## Verification
 

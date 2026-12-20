@@ -77,6 +77,8 @@ jobs:
         run: npm run build:electron
       - name: Enforce production dependency advisory policy
         run: npm run audit:production
+      - name: Run torrent privacy and network-gate regressions
+        run: npm run test:network-gates
       - name: Check companion fixtures
         run: npm run test:spark
       - name: Run release and identity-policy tests

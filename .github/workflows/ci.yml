@@ -96,6 +96,8 @@ jobs:
           npm run test:hf-options
           npm run test:discovery
           npm run test:hybrid
+      - name: Run torrent privacy and network-gate regressions
+        run: npm run test:network-gates
       - name: Check portable paths and launch arguments
         run: node --test tests/windows-runtime.test.js
       - name: Run companion, SSH, setup, and recovery fixtures

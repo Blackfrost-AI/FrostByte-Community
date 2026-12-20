@@ -25,8 +25,26 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { filesystemPathKey, validatePortablePathSet, validatePortableRelativePath } from './portable-path.js';
 import { verifyHfTransferAuthorization } from './hf-authorizations.js';
+import { assertNetworkWorkAllowed } from './torrent-policy.js';
 
 const HF = 'https://huggingface.co';
+// Process-local egress policy for local desktop HF requests. The main process
+// sets this to the local torrent engine's SOCKS5 dispatcher in anonymous mode.
+// Centralizing it closes metadata, direct-download, and hybrid fallback bypasses.
+let activeHfDispatcher = null;
+export function setHfDispatcher(dispatcher) {
+  activeHfDispatcher = dispatcher ?? null;
+}
+function withHfDispatcher(options = {}) {
+  // Anonymous mode is fail-closed: callers cannot replace the active proxy
+  // with a direct dispatcher. Direct mode retains normal fetch behavior.
+  return activeHfDispatcher ? { ...options, dispatcher: activeHfDispatcher } : options;
+}
+function hfFetch(url, options = {}) {
+  // Re-evaluate after metadata/path preflight and before every request or redirect.
+  assertNetworkWorkAllowed();
+  return fetch(url, withHfDispatcher(options));
+}
 const activeDestinations = new Set();
 const MAX_HF_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_HF_SEARCH_ROWS = 100;
@@ -156,7 +174,7 @@ async function fetchHttps(value, options = {}) {
   let url = safeHttpsUrl(value);
   let headers = { ...(options.headers || {}) };
   for (let redirects = 0; ; redirects++) {
-    const response = await fetch(url, { ...options, headers, redirect: 'manual' });
+    const response = await hfFetch(url, { ...options, headers, redirect: 'manual' });
     if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     const location = response.headers.get('location');
     await response.body?.cancel();
@@ -187,19 +205,24 @@ function requestSignal(signal, duration = HF_REQUEST_TIMEOUT_MS) {
   return signal ? AbortSignal.any([signal, deadline]) : deadline;
 }
 
-async function fetchHeaders(value, { signal, requestTimeoutMs, ...options } = {}) {
+async function fetchHeaders(value, { signal, requestTimeoutMs, dispatcher, ...options } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('HuggingFace request timed out.')), timeoutMs(requestTimeoutMs, HF_REQUEST_TIMEOUT_MS, 'request'));
   timer.unref?.();
   const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  try { return await fetchHttps(value, { ...options, signal: combined }); }
-  finally { clearTimeout(timer); }
+  try {
+    return await fetchHttps(value, {
+      ...options,
+      ...(dispatcher ? { dispatcher } : {}),
+      signal: combined,
+    });
+  } finally { clearTimeout(timer); }
 }
 
 /** Public, credential-free range fetch used by the paired HF piece scheduler.
  * Keep this narrow so hybrid downloads get the same exact-host, manual-redirect,
  * credential-stripping and response-header deadline as ordinary HF downloads. */
-export async function hfFetchRange(value, { headers, token, signal, requestTimeoutMs } = {}) {
+export async function hfFetchRange(value, { headers, token, signal, requestTimeoutMs, dispatcher } = {}) {
   const keys = headers && typeof headers === 'object' && !Array.isArray(headers) ? Object.keys(headers) : [];
   const range = keys.length === 1 ? headers[keys[0]] : '';
   if (keys.length !== 1 || keys[0].toLowerCase() !== 'range' || typeof range !== 'string'
@@ -211,6 +234,7 @@ export async function hfFetchRange(value, { headers, token, signal, requestTimeo
     headers: { Range: range, 'Accept-Encoding': 'identity', ...(url.origin === HF ? authHeaders(token) : {}) },
     signal,
     requestTimeoutMs,
+    ...(dispatcher ? { dispatcher } : {}),
   });
 }
 
@@ -225,7 +249,7 @@ async function fetchOnceHeaders(value, { signal, requestTimeoutMs, ...options } 
   const timer = setTimeout(() => controller.abort(new Error('HuggingFace request timed out.')), timeoutMs(requestTimeoutMs, HF_REQUEST_TIMEOUT_MS, 'request'));
   timer.unref?.();
   const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
-  try { return await fetch(safeHttpsUrl(value), { ...options, redirect: 'manual', signal: combined }); }
+  try { return await hfFetch(safeHttpsUrl(value), { ...options, redirect: 'manual', signal: combined }); }
   finally { clearTimeout(timer); }
 }
 
@@ -668,7 +692,7 @@ async function hashOpenFile(handle, algorithm, prefix, signal) {
 }
 
 async function jsonFetch(url, { token, signal, notFoundMessage } = {}) {
-  const res = await fetch(url, {
+  const res = await hfFetch(url, {
     headers: { Accept: 'application/json', ...authHeaders(token) },
     signal: requestSignal(signal),
     // Hub API endpoints return JSON directly. Following an unexpected redirect
@@ -732,7 +756,7 @@ export function hfBrowseRequest(q, options = {}) {
 
 export async function hfBrowse(q, options = {}) {
   const request = hfBrowseRequest(q, options);
-  const res = await fetch(request.url, {
+  const res = await hfFetch(request.url, {
     headers: { Accept: 'application/json' }, signal: requestSignal(options.signal), redirect: 'error',
   });
   if (!res.ok) throw new Error(res.status === 429 ? 'HuggingFace is rate limiting search. Wait a moment and try again.' : `HuggingFace search failed (${res.status}). Try again.`);
