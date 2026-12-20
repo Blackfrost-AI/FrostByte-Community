@@ -906,9 +906,9 @@
     "originalNoticeFiles": 1
   },
   {
-    "name": "semver@7.8.5",
+    "name": "semver@7.8.6",
     "license": "ISC",
-    "notices": "licenses/npm/semver@7.8.5",
+    "notices": "licenses/npm/semver@7.8.6",
     "originalNoticeFiles": 1
   },
   {

@@ -35156,7 +35156,7 @@ SOFTWARE.
 }
 
 
-===== npm/semver@7.8.5/LICENSE =====
+===== npm/semver@7.8.6/LICENSE =====
 
 The ISC License
 
@@ -35175,11 +35175,11 @@ ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
 IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 
-===== npm/semver@7.8.5/upstream-package.json =====
+===== npm/semver@7.8.6/upstream-package.json =====
 
 {
   "name": "semver",
-  "version": "7.8.5",
+  "version": "7.8.6",
   "license": "ISC",
   "author": "GitHub Inc.",
   "repository": {

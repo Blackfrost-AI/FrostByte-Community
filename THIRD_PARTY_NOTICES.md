@@ -187,7 +187,7 @@ statements are preserved without silently replacing either one.
 | safer-buffer@2.1.2 | MIT | [Files](licenses/npm/safer-buffer@2.1.2) |
 | sax@1.6.1 | BlueOak-1.0.0 | [Files](licenses/npm/sax@1.6.1) |
 | scheduler@0.28.0 | MIT | [Files](licenses/npm/scheduler@0.28.0) |
-| semver@7.8.5 | ISC | [Files](licenses/npm/semver@7.8.5) |
+| semver@7.8.6 | ISC | [Files](licenses/npm/semver@7.8.6) |
 | shebang-command@2.0.0 | MIT | [Files](licenses/npm/shebang-command@2.0.0) |
 | shebang-regex@3.0.0 | MIT | [Files](licenses/npm/shebang-regex@3.0.0) |
 | signal-exit@3.0.7 | ISC | [Files](licenses/npm/signal-exit@3.0.7) |
