@@ -59,11 +59,27 @@ test('entitlements: cache tier + grace + gates', () => {
 
 test('hub-updates: engine + recipe nudges', () => {
   const installed = { engines: [{ name: 'vllm', version: '0.6.3', digest: 'a'.repeat(64) }], recipes: [{ id: 'r1', digest: 'b'.repeat(64) }] };
-  const feed = { engines: [{ name: 'vllm', version: '0.6.4', digest: 'c'.repeat(64), severity: 'security', notes: 'CVE' }], recipes: [{ id: 'r1', digest: 'd'.repeat(64) }] };
+  const feed = {
+    engines: [{ name: 'vllm', version: '0.6.4', digest: 'c'.repeat(64), severity: 'security', notes: 'CVE' }],
+    recipes: [{ id: 'r1', digest: 'd'.repeat(64), severity: 'recommended', notes: 'recipe update' }],
+  };
   const nudges = checkUpdates({ installed, feed });
   assert.equal(nudges.length, 2);
-  assert.equal(nudges[0].kind, 'engine');
-  assert.equal(compareVersions('0.6.4', '0.6.3') > 0, true);
+  const engine = nudges.find(nudge => nudge.kind === 'engine');
+  const recipe = nudges.find(nudge => nudge.kind === 'recipe');
+  assert.ok(engine && recipe, 'both engine and recipe nudges are present');
+  assert.equal(engine.name, 'vllm');
+  assert.equal(engine.from, '0.6.3');
+  assert.equal(engine.to, '0.6.4');
+  assert.equal(engine.digest, 'c'.repeat(64));
+  assert.equal(engine.severity, 'security');
+  assert.equal(engine.notes, 'CVE');
+  assert.equal(recipe.id, 'r1');
+  assert.equal(recipe.from, 'b'.repeat(64));
+  assert.equal(recipe.to, 'd'.repeat(64));
+  assert.equal(recipe.severity, 'recommended');
+  assert.equal(recipe.notes, 'recipe update');
+  assert.equal(compareVersions('0.6.4', '0.6.3'), 1);
 });
 
 test('recipe-manifest: validate + canonical + digest', () => {

@@ -1067,8 +1067,22 @@ async function downloadFile({
     }
     throw pathBoundaryError('A file already exists at the HuggingFace destination. Move or remove it before downloading.');
   }
-  if (meta && !partBefore) throw pathBoundaryError('The HuggingFace resume sidecar has no matching partial and was preserved.');
-  if (partBefore && !meta) throw pathBoundaryError('The HuggingFace partial has no valid resume sidecar and was preserved.');
+  if (meta && !partBefore) {
+    if (meta.repoId !== repoId || meta.revision !== revision || meta.filePath !== filePath) {
+      throw pathBoundaryError('The HuggingFace resume sidecar belongs to a different download and was preserved.');
+    }
+    // A crash/error between unlinking the partial and its sidecar leaves a
+    // childless sidecar. It owns no bytes, so retire it and start fresh.
+    const currentSidecar = await optionalSidecarFile(sidecar, 'The HuggingFace resume sidecar');
+    if (!sameObject(savedSidecar, currentSidecar)) throw pathBoundaryError('The HuggingFace resume sidecar changed before the download resumed.');
+    await fs.promises.unlink(sidecar);
+    await verifyParent(boundary);
+    meta = null;
+    savedSidecar = null;
+  }
+  // A crash between creating the partial and publishing its sidecar leaves a
+  // zero-byte orphan; adopt it as a fresh download instead of wedging forever.
+  if (partBefore && !meta && partBefore.size !== 0) throw pathBoundaryError('The HuggingFace partial has no valid resume sidecar and was preserved.');
   if (meta && (meta.repoId !== repoId || meta.revision !== revision || meta.filePath !== filePath)) {
     throw pathBoundaryError('The HuggingFace resume sidecar belongs to a different download and was preserved.');
   }
@@ -1233,6 +1247,18 @@ async function downloadFile({
     await verifyParent(boundary);
     onProgress?.({ downloaded, total: downloaded, speedBps: 0, etaMs: 0 });
     return { path: requestedDest, bytes: downloaded, partial: false };
+  } catch (error) {
+    if (!partBefore) {
+      try {
+        const sidecarNow = await optionalSidecarFile(sidecar, 'The HuggingFace resume sidecar');
+        const current = await fs.promises.lstat(part).catch(() => null);
+        if (!sidecarNow && current && sameObject(partIdentity, current) && current.size === 0) {
+          await fs.promises.unlink(part);
+          await verifyParent(boundary);
+        }
+      } catch { /* preserve partial if cleanup cannot be verified */ }
+    }
+    throw error;
   } finally {
     await res.body?.cancel().catch(() => {});
     await writing.catch(() => {});
@@ -1347,6 +1373,8 @@ export function normalizeHfTransferRecord(value, { forRestore = false, defaultPe
     status,
     error: boundedString(value.error, 4000), startedAt: boundedNumber(value.startedAt),
     speedBps: forRestore ? 0 : boundedNumber(value.speedBps), etaMs: forRestore ? 0 : boundedNumber(value.etaMs),
+    sha256: /^[a-f0-9]{64}$/i.test(value.sha256 || '') ? String(value.sha256).toLowerCase() : null,
+    retryCount: Number.isSafeInteger(value.retryCount) && value.retryCount >= 0 ? Math.min(value.retryCount, 3) : 0,
   };
   if (value.authorization !== undefined) {
     result.authorization = verifyHfTransferAuthorization(result, value.authorization);

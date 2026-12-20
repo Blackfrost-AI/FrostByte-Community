@@ -14,6 +14,7 @@ import { createHubClient } from '../src/main/hub-client.js';
 import { HUB_API_BASE } from '../src/main/hub-security.js';
 import { normalizeHubAccount } from '../src/main/hub-store.js';
 import { signChallenge, bindChallengeMessage } from '../src/main/publisher.js';
+import { PublisherManager } from '../src/main/publisher-manager.js';
 import * as shared from '../src/shared/identity-rules.js';
 import * as backend from '../platform/functions/src/identity.js';
 import { CLIENT_WRITABLE_USER_FIELDS as BACKEND_WRITABLE } from '../platform/functions/src/store/contract.js';
@@ -151,7 +152,13 @@ test('signChallenge signs the domain-separated bind frame the SPKI verifier acce
   const unlocked = { pubKey: pubHex, privateKey, publicKey };
   const nonce = 'ef'.repeat(32);
 
-  const message = bindChallengeMessage(pubHex, nonce);
+  assert.equal(bindChallengeMessage(pubHex, nonce), `frostbyte-bind/1\n${pubHex}\n${nonce}`);
+  // Production calls publisher.bindChallengeMessage(...) on the PublisherManager
+  // instance (src/main/index.js); exercise the same method on the manager class.
+  const manager = new PublisherManager({ store: { getPublisherAccount: () => null }, protection: {}, confirm: async () => true });
+  assert.equal(typeof manager.bindChallengeMessage, 'function');
+  const message = manager.bindChallengeMessage(pubHex, nonce);
+  assert.equal(message, bindChallengeMessage(pubHex, nonce));
   const sigHex = signChallenge(unlocked, message);
   assert.match(sigHex, /^[a-f0-9]{128}$/);
 

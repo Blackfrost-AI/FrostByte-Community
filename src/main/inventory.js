@@ -273,8 +273,29 @@ export class DownloadInventory {
         throw new Error('A downloaded file changed during review. Review it again.');
       }
     }
+    const verifyParents = file => {
+      let current = plan.root;
+      const components = file.relative.split('/');
+      for (let index = 0; index < components.length - 1; index++) {
+        current = path.join(current, components[index]);
+        let stat;
+        try { stat = fs.lstatSync(current); }
+        catch (error) { if (error.code === 'ENOENT' && file.missing) return false; throw new Error('A downloaded folder changed during review. Review it again.'); }
+        if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('A downloaded folder changed during review. Review it again.');
+      }
+      return true;
+    };
     for (const file of plan.files) {
       if (file.missing) continue;
+      // Re-verify every parent directory and the root identity immediately
+      // before each unlink so a swapped intermediate link cannot redirect it.
+      if (!verifyParents(file)) continue;
+      const liveRoot = fs.lstatSync(plan.root), liveRootStat = fs.statSync(plan.root);
+      if (liveRoot.isSymbolicLink() || !liveRoot.isDirectory()
+        || !sameObject(identity(liveRootStat), plan.rootIdentity)
+        || fs.realpathSync(plan.root) !== plan.root) {
+        throw new Error('The download folder changed during review. Review it again.');
+      }
       const stat = fs.lstatSync(file.target);
       if (stat.isSymbolicLink() || !stat.isFile() || !sameSnapshot(identity(stat), file.expected)) {
         throw new Error('A downloaded file changed before it could be deleted.');

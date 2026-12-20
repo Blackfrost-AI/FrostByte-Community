@@ -9,6 +9,8 @@
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ENTITLEMENT_TIERS, PAID_TIERS } from '../../src/shared/hub-protocol.js';
 
 const VALID_TIERS = new Set(ENTITLEMENT_TIERS);
@@ -26,6 +28,32 @@ function timingSafeStringEqual(a, b) {
 
 function tokenDigestHex(token) {
   return sha256Buf(token).toString('hex');
+}
+
+// Canonical base64url (no padding, no ignored characters). Used to reject
+// signature malleability such as `token + '='` or `token + '!'`.
+function isCanonicalB64url(segment) {
+  if (typeof segment !== 'string' || !segment || !/^[A-Za-z0-9_-]+$/.test(segment)) return false;
+  const decoded = Buffer.from(segment, 'base64url');
+  return decoded.length > 0 && decoded.toString('base64url') === segment;
+}
+
+// Collapse any decoder-accepted variant of a JWT back to its canonical string so
+// revocation lookups cannot be bypassed by suffix/padding edits.
+function normalizeTokenForRevocation(token) {
+  if (typeof token !== 'string' || !token) return token;
+  const parts = token.split('.');
+  if (parts.length !== 3) return token;
+  const normalized = parts.map(part => {
+    if (!part) return part;
+    try {
+      const bytes = Buffer.from(part, 'base64url');
+      return bytes.length ? bytes.toString('base64url') : part;
+    } catch {
+      return part;
+    }
+  });
+  return normalized.join('.');
 }
 
 function b64urlJson(value) {
@@ -87,13 +115,14 @@ export function verifyHs256Jwt(token, secret, nowSec = Math.floor(Date.now() / 1
   const parts = token.split('.');
   if (parts.length !== 3 || parts.some(p => !p || p.length > 4096)) return null;
   const [h64, p64, s64] = parts;
+  if (!isCanonicalB64url(h64) || !isCanonicalB64url(p64) || !isCanonicalB64url(s64)) return null;
   let header, payload, sig;
   try {
     header = JSON.parse(Buffer.from(h64, 'base64url').toString('utf8'));
     payload = JSON.parse(Buffer.from(p64, 'base64url').toString('utf8'));
     sig = Buffer.from(s64, 'base64url');
   } catch { return null; }
-  if (!header || header.alg !== 'HS256') return null;
+  if (!header || typeof header !== 'object' || Array.isArray(header) || header.alg !== 'HS256') return null;
   const expected = crypto.createHmac('sha256', secret).update(`${h64}.${p64}`).digest();
   if (sig.length !== expected.length || !crypto.timingSafeEqual(sig, expected)) return null;
   if (!payload || typeof payload !== 'object') return null;
@@ -121,7 +150,7 @@ export function extractBearerToken(authHeader) {
   return token;
 }
 
-function buildDirectory(accounts, { allowDefaultDev = false, devPassword = 'frostbyte-dev', devTier = 'pro' } = {}) {
+function buildDirectory(accounts, { allowDefaultDev = false, devPassword = '', devTier = 'pro' } = {}) {
   const entries = [];
   const pushAccount = raw => {
     if (!raw || typeof raw !== 'object') return;
@@ -184,15 +213,47 @@ export function createAuth(options = {}) {
   }
 
   const allowDefaultDev = options.devMode != null ? Boolean(options.devMode) : !explicitTokens;
+  const explicitDevPassword = typeof options.devPassword === 'string' && options.devPassword.length >= 6
+    ? options.devPassword : '';
+  const generatedDevPassword = !explicitDevPassword;
+  const devPassword = explicitDevPassword || crypto.randomBytes(18).toString('base64url');
   const signingSecret = (typeof options.secret === 'string' && options.secret)
     || (allowDefaultDev || Array.isArray(options.accounts) ? crypto.randomBytes(32).toString('hex') : '');
   const directory = buildDirectory(options.accounts, {
     allowDefaultDev,
-    devPassword: options.devPassword,
+    devPassword,
     devTier,
   });
 
   const revoked = new Map();
+  const revocationsFile = options.dataDir ? path.join(String(options.dataDir), 'auth-revocations.json') : null;
+
+  if (revocationsFile) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(revocationsFile, 'utf8'));
+      if (saved && typeof saved === 'object' && saved.revoked && typeof saved.revoked === 'object') {
+        for (const [digest, exp] of Object.entries(saved.revoked)) {
+          if (/^[a-f0-9]{64}$/.test(digest) && Number.isFinite(exp)) revoked.set(digest, exp);
+        }
+      }
+    } catch { /* missing or corrupt revocation file starts empty */ }
+  }
+
+  function persistRevoked() {
+    if (!revocationsFile) return;
+    try {
+      fs.mkdirSync(path.dirname(revocationsFile), { recursive: true });
+      const tmp = `${revocationsFile}.${process.pid}.tmp`;
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ revoked: Object.fromEntries(revoked) }));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, revocationsFile);
+    } catch { /* revocation persistence is best-effort */ }
+  }
 
   function pruneRevoked(nowSec = Math.floor(Date.now() / 1000)) {
     for (const [digest, exp] of revoked) {
@@ -206,7 +267,7 @@ export function createAuth(options = {}) {
   }
 
   function isRevoked(token, nowSec = Math.floor(Date.now() / 1000)) {
-    const digest = tokenDigestHex(token);
+    const digest = tokenDigestHex(normalizeTokenForRevocation(token));
     const exp = revoked.get(digest);
     if (!exp) return false;
     if (exp <= nowSec) {
@@ -305,7 +366,8 @@ export function createAuth(options = {}) {
     const token = extractBearerToken(authHeader);
     if (!token) return false;
     pruneRevoked(nowSec);
-    revoked.set(tokenDigestHex(token), nowSec + DEFAULT_SESSION_TTL_SEC * 7);
+    revoked.set(tokenDigestHex(normalizeTokenForRevocation(token)), nowSec + DEFAULT_SESSION_TTL_SEC * 7);
+    persistRevoked();
     return true;
   }
 
@@ -328,6 +390,8 @@ export function createAuth(options = {}) {
 
   return {
     devToken,
+    devAccountsEnabled: allowDefaultDev && directory.length > 0,
+    devPassword: allowDefaultDev && generatedDevPassword ? devPassword : null,
     resolve,
     login,
     revoke,

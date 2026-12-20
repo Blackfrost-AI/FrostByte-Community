@@ -514,12 +514,38 @@ def watchdog(stage):
     for descriptor in (0, 1, 2):
         with open(os.devnull, 'r+' if descriptor == 0 else 'a') as null:
             os.dup2(null.fileno(), descriptor)
-    time.sleep(150)
+
+    def log(message):
+        try:
+            with open(ROOT / 'watchdog.log', 'a', encoding='utf-8') as stream:
+                stream.write(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + ' [' + stage.name + '] ' + message + '\n')
+        except OSError:
+            pass
+
     try:
-        if (stage / 'transaction.json').exists():
-            with lock():
-                if (stage / 'transaction.json').exists():
-                    rollback(stage)
+        # Give activation its full budget, then retry acquiring the activation
+        # lock until a generous hard deadline. A slow activation (stop_service
+        # plus the readiness loop) must not race the watchdog into exiting
+        # without ever attempting rollback.
+        time.sleep(150)
+        hard_deadline = time.monotonic() + 600
+        while time.monotonic() < hard_deadline:
+            if not (stage / 'transaction.json').exists():
+                return
+            try:
+                with lock():
+                    if (stage / 'transaction.json').exists():
+                        result = rollback(stage)
+                        log('watchdog rollback result: ' + repr(result))
+                    return
+            except RuntimeError as error:
+                # The activating process still holds the lock; keep waiting and
+                # retry instead of abandoning automatic rollback.
+                log('waiting for activation lock: ' + str(error))
+                time.sleep(1)
+        log('watchdog hard deadline reached without acquiring the activation lock')
+    except Exception as error:
+        log('watchdog error: ' + repr(error))
     finally:
         os._exit(0)
 
@@ -640,6 +666,12 @@ def dispatch(payload):
 
 
 if __name__ == '__main__':
+    if 'payload' not in globals():
+        try:
+            payload = json.load(sys.stdin)
+        except Exception as error:
+            print(json.dumps({'ok': False, 'error': 'Invalid setup payload on stdin: ' + str(error)}))
+            sys.exit(1)
     try:
         print(json.dumps({'ok': True, 'data': dispatch(payload)}))
     except Exception as error:

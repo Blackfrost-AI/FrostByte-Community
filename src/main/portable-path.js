@@ -75,6 +75,9 @@ export function validatePortablePathSet(values, {
   const namespaces = new Map();
   for (const value of values) {
     const components = value.split('/');
+    // Validate every segment, not just the last (S09-10); callers may invoke
+    // the set validator/collision checker without a prior relative-path check.
+    for (const component of components) validatePortableComponent(component, { platform, label });
     const keys = components.map(component => filesystemPathKey(component, platform));
     for (let index = 1; index < keys.length; index++) {
       const ancestor = keys.slice(0, index).join('/');

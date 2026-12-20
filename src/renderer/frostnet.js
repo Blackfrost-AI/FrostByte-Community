@@ -28,6 +28,7 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
   let cursor = null;
   let busy = false;
   let selected = null;
+  let detailRequest = 0;
   let publishBusy = false;
   let seq = 0;
 
@@ -74,7 +75,7 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
     }
   }
 
-  function render() {
+  function render({ preserveSelection = false } = {}) {
     const tbody = $('#grid-fn tbody');
     if (!tbody) return;
     tbody.innerHTML = results.map((row) => `<tr tabindex="0" data-fn-id="${esc(row.id)}" aria-selected="${selected === row.id}">
@@ -87,18 +88,23 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
     const empty = $('#empty-fn'); if (empty) empty.hidden = results.length > 0;
     const grid = $('#grid-fn'); if (grid) grid.hidden = results.length === 0;
     const pag = $('#fn-pagination'); if (pag) pag.hidden = !cursor;
-    if (selected && !results.some((r) => r.id === selected)) closeDetail();
+    if (!preserveSelection && selected && !results.some((r) => r.id === selected)) closeDetail({ rerender: false });
   }
 
   async function openDetail(id) {
+    const request = ++detailRequest;
     selected = id;
-    render();
+    // A recipe opened from the FrostNet home may not be in the current search
+    // results; keep the selection so this load is not closed by its own render.
+    render({ preserveSelection: true });
     const panel = $('#fn-detail');
     if (!panel) return;
     panel.hidden = false;
     panel.innerHTML = '<p class="hint">Loading recipe…</p>';
-    const res = await api.hubRecipe({ id });
-    if (selected !== id) return; // user moved on
+    let res;
+    try { res = await api.hubRecipe({ id }); }
+    catch (error) { res = { ok: false, error: error?.message || 'FrostNet is unreachable right now.' }; }
+    if (request !== detailRequest || selected !== id) return; // user moved on
     if (!res.ok) {
       panel.innerHTML = `<div class="hf-head"><div class="hf-detail-title"><h3>${esc(id)}</h3><button class="btn sm hf-detail-close" data-fn-close aria-label="Close">✕</button></div></div>
         <div class="hf-detail-body fn-body"><p class="hint">${res.code === 'hub_withdrawn'
@@ -136,12 +142,12 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
         </div>
         <p class="hint">Recipes are instructions, not code — FrostByte never auto-executes them. Review before using. Model files download from their original Hugging Face repos through the normal pipeline.</p>
       </div>`;
-    $('#btn-fn-download')?.addEventListener('click', () => downloadFiles(m));
+    $('#btn-fn-download')?.addEventListener('click', () => downloadFiles(m).catch((err) => toast(err?.message || 'Could not start this download.', 'warn')));
     $('#btn-fn-copy')?.addEventListener('click', async () => {
       try { await navigator.clipboard.writeText(JSON.stringify(m, null, 2)); toast('Recipe JSON copied.'); }
       catch { toast('Clipboard unavailable.', 'warn'); }
     });
-    $('#btn-fn-withdraw')?.addEventListener('click', () => withdraw(id, m.title || id));
+    $('#btn-fn-withdraw')?.addEventListener('click', () => withdraw(id, m.title || id).catch((err) => toast(err?.message || 'Could not withdraw this recipe.', 'warn')));
   }
 
   function serveSummary(m) {
@@ -154,11 +160,12 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
     return '';
   }
 
-  function closeDetail() {
+  function closeDetail({ rerender = true } = {}) {
+    detailRequest++;
     selected = null;
     const panel = $('#fn-detail');
     if (panel) { panel.hidden = true; panel.innerHTML = ''; }
-    render();
+    if (rerender) render();
   }
 
   function isMine(manifest) {
@@ -217,6 +224,10 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
   // Draft a recipe from a completed download. The user picks kind + serve
   // details; the MAIN process validates + signs (hub:publish). The normalized
   // draft is shown for review before anything is signed or sent.
+  const boundKeys = value => Array.isArray(value)
+    ? value.filter((k) => k && typeof k === 'object' && typeof k.pubKey === 'string' && !k.unboundAt)
+    : null;
+
   function publishGate() {
     const s = getState();
     const pub = s.publisher ?? {};
@@ -225,7 +236,11 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
     if (pub.invalid) return 'The saved publisher identity cannot be read. Restore it under Settings → Publisher.';
     if (!pub.unlocked) return 'Unlock your publisher identity first (Settings → Publisher).';
     if (!acct.signedIn) return 'Sign in to your FrostByte account first (top-right account chip).';
-    const bound = Array.isArray(acct.publisherKeys) ? acct.publisherKeys.filter((k) => k && !k.unboundAt) : [];
+    const bound = boundKeys(acct.publisherKeys);
+    // Older main builds omit publisherKeys from the account snapshot. Do not
+    // block a signed-in user on the missing cache — openPublish verifies the
+    // bound keys through the Hub before showing the form.
+    if (bound === null) return '';
     if (!bound.some((k) => k.pubKey === pub.pubKey)) return 'Bind this device’s publisher key to your account first (Settings → FrostNet account).';
     return '';
   }
@@ -234,8 +249,23 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
     return (getState().downloads ?? []).filter((d) => d.status === 'done' && d.repoId && d.filePath);
   }
 
-  function openPublish() {
-    const gate = publishGate();
+  async function openPublish() {
+    let gate = publishGate();
+    if (!gate) {
+      const s = getState();
+      const acct = s.hubAccount ?? {};
+      const pub = s.publisher ?? {};
+      if (boundKeys(acct.publisherKeys) === null && acct.signedIn && pub.pubKey) {
+        try {
+          const keysResult = await api.hubPublisherKeys();
+          if (keysResult?.ok) {
+            const bound = boundKeys(keysResult.data?.keys) ?? [];
+            if (bound.some((k) => k.pubKey === pub.pubKey)) acct.publisherKeys = bound;
+            else gate = 'Bind this device’s publisher key to your account first (Settings → FrostNet account).';
+          }
+        } catch { /* keep the cached state; a later refresh can retry */ }
+      }
+    }
     if (gate) { toast(gate, 'warn'); return; }
     const panel = $('#fn-publish');
     if (!panel) return;
@@ -279,7 +309,10 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
     $('#fn-pub-kind')?.addEventListener('change', renderKindFields);
     $('#fn-pub-repo')?.addEventListener('change', prefillFromRepo);
     $('#btn-fn-pub-cancel')?.addEventListener('click', closePublish);
-    $('#btn-fn-pub-review')?.addEventListener('click', reviewAndSign);
+    $('#btn-fn-pub-review')?.addEventListener('click', () => reviewAndSign().catch((err) => {
+      publishBusy = false;
+      toast(String(err?.message ?? err ?? 'Could not review this recipe.'), 'warn');
+    }));
     prefillFromRepo();
   }
 
@@ -400,16 +433,27 @@ export function createFrostnet({ api, getState, esc, toast, fmtBytes, askModal, 
       <div class="fn-actions"><button class="btn sm primary" id="btn-fn-pub-confirm">Sign &amp; publish</button></div>`;
     preview.hidden = false;
     $('#btn-fn-pub-confirm')?.addEventListener('click', async () => {
-      const res = await api.hubPublish(draft);
-      publishBusy = false;
-      if (res.ok) {
-        toast(`Published "${draft.title}".`);
-        closePublish();
-        search();
-      } else {
-        toast(`Publish failed: ${res.error ?? res.code}`, 'warn');
+      publishBusy = true;
+      const button = $('#btn-fn-pub-confirm');
+      if (button) button.disabled = true;
+      try {
+        const res = await api.hubPublish(draft);
+        publishBusy = false;
+        if (res.ok) {
+          toast(`Published "${draft.title}".`);
+          closePublish();
+          search();
+        } else {
+          toast(`Publish failed: ${res.error ?? res.code}`, 'warn');
+        }
+      } catch (error) {
+        publishBusy = false;
+        toast(`Publish failed: ${error?.message || 'network error'}`, 'warn');
+      } finally {
+        const current = $('#btn-fn-pub-confirm');
+        if (current) current.disabled = false;
       }
-    }, { once: true });
+    });
   }
 
   function wire() {

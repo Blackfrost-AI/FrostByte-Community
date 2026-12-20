@@ -8,7 +8,7 @@
  * count as missing, not as evidence of integrity.
  */
 import path from 'node:path';
-import { getUpstreamHashes as fetchUpstreamHashes, validateHfRepoId } from './hf.js';
+import { getUpstreamHashes as fetchUpstreamHashes, HfNotFoundError, validateHfFilePath, validateHfRepoId } from './hf.js';
 import { sha256File as hashFile } from './file-hash.js';
 
 const MAX_MISMATCHES = 50;
@@ -48,7 +48,9 @@ export async function verifyAgainstUpstream(item, { getUpstreamHashes = fetchUps
   catch (err) {
     // 404 / gated / offline: honest unknown, while tagging genuine 404 removals so
     // Preservation badges can highlight Rescued (deleted upstream) models.
-    const gone = err?.status === 404 || err?.statusCode === 404 || /\b404\b/.test(String(err?.message || ''));
+    const gone = err instanceof HfNotFoundError || err?.name === 'HfNotFoundError'
+      || err?.status === 404 || err?.statusCode === 404
+      || /^(?:HuggingFace API|Download failed:|Not found on HuggingFace:)\s*404\b/.test(String(err?.message || ''));
     return unknown(0, 0, repo.repoId, gone ? { upstreamGone: true } : {});
   }
   if (!(upstream instanceof Map)) return unknown(0, 0, repo.repoId);
@@ -56,12 +58,18 @@ export async function verifyAgainstUpstream(item, { getUpstreamHashes = fetchUps
   let compared = 0, missing = 0, unreadable = 0;
   const mismatches = [];
   for (const file of files) {
-    const relative = typeof file?.relative === 'string' ? file.relative : '';
-    if (!relative) { missing++; continue; }
+    const rawRelative = typeof file?.relative === 'string' ? file.relative : '';
+    if (!rawRelative) { missing++; continue; }
+    let relative;
+    try { relative = validateHfFilePath(rawRelative); }
+    catch { missing++; continue; }
     const expected = upstream.get(relative);
     if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected)) { missing++; continue; }
+    const target = path.resolve(item.path, relative);
+    const inside = path.relative(path.resolve(item.path), target);
+    if (!inside || path.isAbsolute(inside) || inside === '..' || inside.startsWith(`..${path.sep}`)) { missing++; continue; }
     let actual;
-    try { actual = await sha256File(path.join(item.path, relative), { signal }); }
+    try { actual = await sha256File(target, { signal }); }
     catch { unreadable++; continue; }
     compared++;
     if (actual.toLowerCase() !== expected && mismatches.length < MAX_MISMATCHES) mismatches.push(relative);

@@ -23,6 +23,18 @@ export function createFrostnetHome({ api, toast, getState, goTab, openRecipeInSe
   let migrateDismissed = false;
   let serverFollows = null; // null = unknown; [] = signed-in with empty graph
   let lastFeed = null;
+  // Profile lookups are reviewed by the main process, so fetch each followed
+  // creator once per session instead of re-requesting the whole strip on every
+  // FrostNet-tab visit.
+  const creatorProfiles = new Map();
+  const creatorPending = new Set();
+  const creatorCard = (key, profile, loading) => {
+    if (!profile) return `<div class="fn-home-creator-card" data-creator-key="${esc(key)}"><strong>${esc(key.slice(0, 8))}…</strong><span class="hf-help">${loading ? 'Loading profile…' : 'profile unavailable'}</span></div>`;
+    return `<div class="fn-home-creator-card" data-creator-key="${esc(key)}">
+          <strong>${esc(profile.name)}</strong>${profile.verified ? ' <span class="fn-verified" title="Bound publisher key">✓</span>' : ''}
+          <span class="hf-help">${profile.recipes} recipes · ${profile.followers} followers</span>
+        </div>`;
+  };
 
   // Every call goes through preload, which wraps main's result as { ok, data }.
   // Unwrap once here so callers never accidentally read the envelope as the
@@ -129,21 +141,32 @@ export function createFrostnetHome({ api, toast, getState, goTab, openRecipeInSe
       return;
     }
     const shown = keys.slice(0, 8);
-    const cards = await Promise.all(shown.map(async (key) => {
+    const more = keys.length > shown.length ? `<p class="hf-help">+${keys.length - shown.length} more</p>` : '';
+    const cached = shown.map((key) => creatorCard(key, creatorProfiles.get(key), true));
+    el.innerHTML = cached.join('') + more;
+    for (const key of shown) {
+      if (creatorProfiles.has(key) || creatorPending.has(key)) continue;
+      creatorPending.add(key);
       try {
         const data = unwrap(await api.hubCreator(key));
         const c = data.creator || data;
-        const name = c.handle ? `@${c.handle}` : (c.displayName || `${key.slice(0, 8)}…`);
         const stats = data.stats || c.stats || {};
-        return `<div class="fn-home-creator-card">
-          <strong>${esc(name)}</strong>${c.verified ? ' <span class="fn-verified" title="Bound publisher key">✓</span>' : ''}
-          <span class="hf-help">${Number(stats.recipes || 0)} recipes · ${Number(stats.followers || 0)} followers</span>
-        </div>`;
+        const profile = {
+          name: c.handle ? `@${c.handle}` : (c.displayName || `${key.slice(0, 8)}…`),
+          verified: Boolean(c.verified),
+          recipes: Number(stats.recipes || 0),
+          followers: Number(stats.followers || 0),
+        };
+        creatorProfiles.set(key, profile);
+        const node = el.querySelector(`[data-creator-key="${CSS.escape(key)}"]`);
+        if (node) node.outerHTML = creatorCard(key, profile, false);
       } catch {
-        return `<div class="fn-home-creator-card"><strong>${esc(key.slice(0, 8))}…</strong><span class="hf-help">profile unavailable</span></div>`;
+        const node = el.querySelector(`[data-creator-key="${CSS.escape(key)}"]`);
+        if (node) node.outerHTML = creatorCard(key, null, false);
+      } finally {
+        creatorPending.delete(key);
       }
-    }));
-    el.innerHTML = cards.join('') + (keys.length > shown.length ? `<p class="hf-help">+${keys.length - shown.length} more</p>` : '');
+    }
   }
 
   // The home page reports the app-binary update status (the same metadata-only

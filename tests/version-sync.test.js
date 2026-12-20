@@ -42,25 +42,31 @@ test('V3.3 release identity is explicit and public artifact records remain immut
   const notes = read('docs/RELEASE-NOTES.md');
   const siteReleases = read('site/src/lib/releases.ts');
 
-  assert.equal(pkg.version, '3.3.3');
-  assert.match(matrix, /\|\s*`package\.json`\s*\|\s*`3\.3\.3`/);
-  assert.match(notes, /^# FrostByte 3\.3\.3/m);
-  assert.match(siteReleases, /PRODUCT_VERSION = '3\.3\.3'/);
-  assert.match(siteReleases, /PRODUCT_RELEASE_STATUS[^=]*=\s*'released'/);
-  assert.match(siteReleases, /version: '3\.3\.3',[\s\S]{0,200}?current: true/);
-  assert.match(siteReleases, /version: '3\.0\.0',[\s\S]{0,200}?current: false/);
+  assert.equal(pkg.version, '3.3.4');
+  assert.match(matrix, /\|\s*`package\.json`\s*\|\s*`3\.3\.4`/);
+  assert.match(notes, /^# FrostByte 3\.3\.4/m);
+  assert.match(siteReleases, /PRODUCT_VERSION = '3\.3\.4'/);
+  assert.match(siteReleases, /PRODUCT_RELEASE_STATUS[^=]*=\s*'(?:released|pending-public-artifacts)'/);
+  const released = /PRODUCT_RELEASE_STATUS[^=]*=\s*'released'/.test(siteReleases);
+  if (released) {
+    assert.match(siteReleases, /version: '3\.3\.4',[\s\S]{0,200}?current: true/);
+    assert.match(siteReleases, /version: '3\.3\.3',[\s\S]{0,200}?current: false/);
+    assert.match(siteReleases, /version: '3\.0\.0',[\s\S]{0,200}?current: false/);
+    assert.match(siteReleases, /FrostByte-3\.3\.4-mac-arm64\.dmg/);
+  } else {
+    assert.match(siteReleases, /version: '3\.3\.3',[\s\S]{0,200}?current: true/);
+  }
   assert.match(siteReleases, /version: '2\.0\.0',[\s\S]{0,200}?current: false/);
   assert.match(siteReleases, /version: '1\.2\.0',[\s\S]{0,200}?current: false/);
   assert.match(siteReleases, /version: '1\.0\.0',[\s\S]{0,200}?current: false/);
-  assert.match(siteReleases, /FrostByte-3\.3\.3-mac-arm64\.dmg/);
 });
 
 test('active product-facing docs use V3.3 identity', () => {
   const development = read('docs/DEVELOPMENT.md');
   const privacyDoc = read('docs/PRIVACY-AND-FEEDBACK.md');
-  assert.match(development, /Current Community version: \*\*3\.3\.3\*\*/);
-  assert.match(privacyDoc, /^# FrostByte 3\.3 privacy and feedback/m);
-  assert.match(privacyDoc, /FrostByte 3\.3\.3 does not collect/);
+  assert.match(development, /Current Community version: \*\*3\.3\.4\*\*/);
+  assert.match(privacyDoc, /^# FrostByte 3\.3\.4 privacy and feedback/m);
+  assert.match(privacyDoc, /FrostByte 3\.3\.4 does not collect/);
   assert.doesNotMatch(development, /Community 1\.0 downloads/);
   assert.doesNotMatch(privacyDoc, /^# FrostByte 1\.0/m);
 });
@@ -82,7 +88,7 @@ test('active user-facing product versions are runtime-derived rather than pinned
 
   assert.doesNotMatch(html, /Welcome to FrostByte 1\.0|VERSION 1\.0/);
   assert.match(html, /id="welcome-version-number"/);
-  assert.match(app, /const PACKAGE_VERSION = '3\.3\.3'/);
+  assert.match(app, /const PACKAGE_VERSION = '3\.3\.4'/);
   assert.match(app, /function renderProductVersion\(version\)/);
   assert.match(app, /renderProductVersion\(PACKAGE_VERSION\)/);
   assert.match(app, /welcomeVersionNumber\.textContent = activeVersion/);

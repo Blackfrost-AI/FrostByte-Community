@@ -25,16 +25,25 @@ export class ShareLinks {
   async start(request) {
     const key = JSON.stringify([request.device || 'local', request.deviceId || '', request.id]);
     if (this.running.has(key)) return key;
-    const manifest = await this.resolve(request);
-    const job = { key, request, name: manifest.name, status: 'hashing', startedAt: Date.now(), error: '' };
-    const jobs = this.jobs.filter(row => row.key !== key);
-    if (jobs.length >= 200) throw new Error('Clear completed link jobs before creating more links.');
-    this.saveJobs([...jobs, job]);
-    const controller = new AbortController(); this.running.set(key, controller);
+    // Reserve the key synchronously before awaiting resolve so concurrent
+    // starts cannot launch duplicate hash jobs or orphan a controller (S09-04).
+    const controller = new AbortController();
+    this.running.set(key, controller);
+    let manifest;
+    try {
+      manifest = await this.resolve(request);
+      const job = { key, request, name: manifest.name, status: 'hashing', startedAt: Date.now(), error: '' };
+      const jobs = this.jobs.filter(row => row.key !== key);
+      if (jobs.length >= 200) throw new Error('Clear completed link jobs before creating more links.');
+      this.saveJobs([...jobs, job]);
+    } catch (error) {
+      if (this.running.get(key) === controller) this.running.delete(key);
+      throw error;
+    }
     void (async () => {
       try {
         const result = await createShareMetadata(manifest.path, { files: manifest.files, signal: controller.signal,
-          onProgress: (completed, total) => this.progress.set(key, { completed, total }) });
+          onProgress: (completed, total) => { if (this.running.get(key) === controller) this.progress.set(key, { completed, total }); } });
         const directory = path.join(this.store.appDir, 'share-metainfo'); fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         atomicExport(path.join(directory, result.infohash + '.torrent'), result.metadata);
         this.remember({ ...request, path: manifest.path }, result);
@@ -42,7 +51,10 @@ export class ShareLinks {
       } catch (error) {
         try { this.saveJobs(this.jobs.map(row => row.key === key ? { ...row, status: controller.signal.aborted ? 'paused' : 'error', error: error.message } : row)); }
         catch { this.progress.set(key, { error: 'Could not save link progress. Restart to recover the paused job.' }); }
-      } finally { this.running.delete(key); if (!this.progress.get(key)?.error) this.progress.delete(key); }
+      } finally {
+        if (this.running.get(key) === controller) this.running.delete(key);
+        if (!this.progress.get(key)?.error) this.progress.delete(key);
+      }
     })();
     return key;
   }

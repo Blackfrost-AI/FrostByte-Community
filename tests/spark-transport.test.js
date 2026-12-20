@@ -106,6 +106,14 @@ async function fixture(t, { hold = false, privateKeyOnly = false, exitCode = 0, 
             } else if (request.action === 'pairing:ping') response = { ok: true, data: { restricted: true } };
             else if (request.action === 'pairing:revoke') response = { ok: true, data: { revoked: true } };
             else if (request.action === 'status') response = { ok: true, data: { version: '0.2.0-beta.15', hostname: 'managed-fixture', downloadDir: '/models', torrents: [], downloads: [] } };
+            else if (request.action === 'assistant:chat:start') {
+              stream.write(JSON.stringify({ stream: request.stream, seq: 1, type: 'delta', text: 'Hel' }) + '\n');
+              stream.write(JSON.stringify({ stream: request.stream, seq: 2, type: 'delta', text: 'lo' }) + '\n');
+              stream.write(JSON.stringify({ stream: request.stream, seq: 3, type: 'done' }) + '\n');
+              stream.exit(0);
+              stream.end();
+              return;
+            }
             else throw new Error('Unexpected managed RPC action.');
           } else response = sharingRpc ? { ok: true, data: true } : { command: record.command, input: record.input };
           if (response) stream.write(JSON.stringify(response) + '\n');
@@ -238,6 +246,28 @@ test('a chat on a managed pairing streams its frames instead of parsing them as 
   assert.deepEqual(events, [{ type: 'delta', text: 'Hel' }, { type: 'delta', text: 'lo' }, { type: 'done' }]);
 });
 
+
+test('managed assistant chat streams NDJSON through sparkRequest while ordinary RPC parses one envelope', { timeout: 20000 }, async t => {
+  const ssh = await fixture(t, { privateKeyOnly: true, managedRpc: true });
+  const { password: unused, ...base } = ssh.profile;
+  const profile = { ...base, privateKey: ssh.userKeys.private, runtime: 'docker' };
+  const streamed = [];
+  const result = await sparkRequest(profile, {
+    action: 'assistant:chat:start', stream: 's_stream0001',
+    model: { deviceId: 'paired-device', provider: 'vllm', name: 'fixture-chat' },
+    messages: [{ role: 'user', content: 'Hello' }],
+  }, { onOutput: (chunk, source) => { if (source === 'stdout') streamed.push(chunk); } });
+  assert.equal(result.code, 0);
+  const frames = result.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(frames.map(frame => frame.seq), [1, 2, 3]);
+  assert.deepEqual(frames.filter(frame => frame.type === 'delta').map(frame => frame.text), ['Hel', 'lo']);
+  assert.equal(frames.at(-1).type, 'done');
+  assert.equal(streamed.join(''), result.stdout, 'every NDJSON frame is delivered incrementally');
+  // Ordinary actions still go through restrictedRpc -> parseSparkResult's single-envelope parser.
+  const status = await sparkRequest(profile, { action: 'status' });
+  assert.equal(status.hostname, 'managed-fixture');
+  assert.deepEqual(await sparkRequest(profile, { action: 'pairing:revoke' }), { revoked: true });
+});
 
 test('a large-model sharing response can take longer than the ordinary thirty-second Spark timeout', { timeout: 45000 }, async t => {
   const host = await fixture(t, { sharingRpc: true, responseDelayMs: 31000 });

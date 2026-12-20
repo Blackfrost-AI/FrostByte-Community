@@ -76,7 +76,8 @@ Flags:
   --json             Emit machine-readable JSON (default for piping).
 
 Env:
-  FROSTBYTE_HUB_URL   Hub origin (no default — nothing is contacted until set)
+  FROSTBYTE_HUB_URL   Hub API base (default: the pinned production FrostByte
+                      Hub; when set it must match the production Hub API)
   FROSTBYTE_HUB_TOKEN Hub JWT (or --token)
 `;
 
@@ -530,8 +531,7 @@ async function main() {
       return;
     }
     if (sub === 'show') {
-      const fileIdx = args.indexOf('--file');
-      const id = fileIdx !== -1 ? undefined : pos[2];
+      const id = pos[2];
       if (!id) { console.error('recipe show <id>'); process.exit(2); }
       requireNetwork(offline, 'recipe show');
       const client = hubClient();

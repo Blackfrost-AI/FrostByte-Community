@@ -74,14 +74,17 @@ export class PreservationService {
       const prev = this._sessionMarks.get(hash) ?? 0;
       if (uploaded > prev) {
         deltaTotal += uploaded - prev;
-        this._sessionMarks.set(hash, uploaded);
       } else if (uploaded < prev) {
         // Torrent was restarted in-session; reset mark without losing prior counted bytes.
-        this._sessionMarks.set(hash, uploaded);
         deltaTotal += uploaded;
       }
+      // Refresh recency (delete + set) so eviction drops genuinely inactive
+      // torrents rather than an active one whose high-water mark would then
+      // be re-counted from zero as a full-cumulative double count.
+      this._sessionMarks.delete(hash);
+      this._sessionMarks.set(hash, uploaded);
     }
-    if (this._sessionMarks.size > MAX_HIGHWATER_KEYS) {
+    while (this._sessionMarks.size > MAX_HIGHWATER_KEYS) {
       const oldestKey = this._sessionMarks.keys().next().value;
       this._sessionMarks.delete(oldestKey);
     }

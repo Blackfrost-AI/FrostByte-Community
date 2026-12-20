@@ -85,6 +85,37 @@ export class PublicationQueue {
   }
 }
 
+const MAX_RESPONSE_BYTES = 1_000_000;
+
+/** Stream-read a response with a hard byte cap before buffering (S09-09). */
+async function readBoundedText(response, maxBytes) {
+  const body = response.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) throw new Error('Frostnet returned an oversized response.');
+        chunks.push(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* already released */ }
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+    return new TextDecoder('utf-8').decode(merged);
+  }
+  // Stub fetchers (tests) may only implement .text(); enforce the cap on bytes.
+  const text = await response.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) throw new Error('Frostnet returned an oversized response.');
+  return text;
+}
+
 export function frostnetOrigin(value) {
   const url = new URL(value);
   if (url.protocol !== 'https:' || !['frostnet.si', 'frostnet-si.web.app'].includes(url.hostname) || url.port || url.username || url.password || url.pathname !== '/' || url.search || url.hash) throw new Error('Choose https://frostnet.si or the official Firebase preview https://frostnet-si.web.app.');
@@ -100,7 +131,7 @@ export class FrostnetProvider {
       headers: { Authorization: 'Bearer ' + connection.token, Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
     if (response.status === 404) return null;
     if (!response.ok) throw Object.assign(new Error(`Frostnet returned ${response.status}. ${[401, 403].includes(response.status) ? 'Reconnect your publishing token.' : 'Review the release or retry after the service recovers.'}`), { status: response.status, retryAfter: Math.min(3600, Number(response.headers.get('retry-after')) || 0) * 1000 });
-    const text = await response.text(); if (text.length > 1_000_000) throw new Error('Frostnet returned an oversized response.'); return JSON.parse(text);
+    const text = await readBoundedText(response, MAX_RESPONSE_BYTES); return JSON.parse(text);
   }
   lookup(job) { return this.request('/v1/submissions/' + job.id); }
   submit(job, manifest) { return this.request(job.operation === 'withdraw' ? '/v1/releases/' + job.digest + '/withdraw' : '/v1/submissions', { method: 'POST', body: { idempotency_key: job.id, manifest, digest: job.digest, terms: job.terms } }); }

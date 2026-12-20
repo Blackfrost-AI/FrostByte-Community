@@ -1,6 +1,11 @@
 """Fixed SSH-to-loopback adapter. No token, arbitrary URL or shell reaches the app."""
 # Bump when the device:telemetry contract gains fields; the desktop uses it to detect a stale paired helper.
 BRIDGE_REVISION = 2
+# Single source of truth for the loopback port the Spark-profile installer and
+# hostd use for device management. Defined here as a literal so install_user.py
+# can read it without importing http.client; keep install_user.SPARK_HOSTD_PORT
+# in sync (the installer passes this port explicitly for --spark-profile).
+SPARK_HOSTD_PORT = 8758
 import datetime
 import http.client
 import json
@@ -35,6 +40,31 @@ def _metric(value, low=0.0, high=1e15):
     return round(float(value), 2)
 
 
+def _token_paths():
+    """Candidate token locations, matching install_user.layout(): XDG_CONFIG_HOME
+    on Linux, ~/Library/Application Support/FrostByte on macOS, plus the legacy
+    ~/.config path so manually installed hosts keep working."""
+    system = platform.system().lower()
+    legacy = os.path.expanduser('~/.config/frostbyte/hostd/token')
+    paths = []
+    if system == 'linux':
+        xdg = os.environ.get('XDG_CONFIG_HOME')
+        if xdg and os.path.isabs(xdg):
+            paths.append(os.path.join(xdg, 'frostbyte', 'hostd', 'token'))
+        paths.append(legacy)
+    elif system in ('darwin', 'macos'):
+        home = os.path.expanduser('~')
+        paths.append(os.path.join(home, 'Library', 'Application Support', 'FrostByte', 'hostd', 'token'))
+        paths.append(legacy)
+    else:
+        paths.append(legacy)
+    seen = []
+    for path in paths:
+        if path not in seen:
+            seen.append(path)
+    return seen
+
+
 def spark_hostd_request(request):
     action = request.get('action') if isinstance(request, dict) else None
     allowed = {'action'} if action in ('device:telemetry', 'device:recipes') else {'action', 'operation', 'recipeId', 'reviewDigest'}
@@ -46,24 +76,29 @@ def spark_hostd_request(request):
         if request['operation'] != 'check' and not re.fullmatch(r'[a-f0-9]{64}', str(request.get('reviewDigest', ''))):
             raise ValueError('Review this exact model recipe before changing it.')
 
-    token_path = os.path.expanduser('~/.config/frostbyte/hostd/token')
-    try:
-        descriptor = os.open(token_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    token_paths = _token_paths()
+    descriptor = None
+    for candidate in token_paths:
         try:
-            info = os.fstat(descriptor)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077 or not 1 <= info.st_size <= 4096:
-                raise ValueError('The FrostByte host-service token must be a private owned file.')
-            token = os.read(descriptor, 4097).decode().strip()
-        finally:
-            os.close(descriptor)
-    except OSError:
-        raise ValueError('Install the restricted FrostByte host service on this Spark first.') from None
+            descriptor = os.open(candidate, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+            break
+        except OSError:
+            continue
+    if descriptor is None:
+        raise ValueError('Install the restricted FrostByte host service on this Spark first.')
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077 or not 1 <= info.st_size <= 4096:
+            raise ValueError('The FrostByte host-service token must be a private owned file.')
+        token = os.read(descriptor, 4097).decode().strip()
+    finally:
+        os.close(descriptor)
     if not token or any(ord(c) < 33 or ord(c) > 126 for c in token):
         raise ValueError('The FrostByte host-service token is invalid.')
 
     def call(route, body=None):
         # http.client does not honor proxy environment variables or follow redirects.
-        connection = http.client.HTTPConnection('127.0.0.1', 8758, timeout=60 if body else 20)
+        connection = http.client.HTTPConnection('127.0.0.1', SPARK_HOSTD_PORT, timeout=60 if body else 20)
         try:
             connection.request('POST' if body else 'GET', route, json.dumps(body) if body else None,
                                {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
@@ -76,7 +111,7 @@ def spark_hostd_request(request):
                 raise ValueError('The host service returned an unsupported response.')
             return result
         except (OSError, http.client.HTTPException):
-            raise ValueError('Cannot reach the restricted FrostByte host service on Spark localhost:8758.') from None
+            raise ValueError(f'Cannot reach the restricted FrostByte host service on Spark localhost:{SPARK_HOSTD_PORT}.') from None
         finally:
             connection.close()
 

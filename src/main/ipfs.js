@@ -113,7 +113,7 @@ function normalizedMirror(raw) {
 }
 
 export class IpfsTransfers extends EventEmitter {
-  constructor({ directory: home, binaryDirectory, isolated = false, requireDestination = async value => value }) {
+  constructor({ directory: home, binaryDirectory, isolated = false, requireDestination = async value => value, requireIntegrity = !isolated }) {
     super(); this.home = home; this.stateFile = path.join(home, 'transfers.json');
     this.reader = new KuboRuntime({ directory: path.join(home, 'receive'), binaryDirectory, isolated });
     this.publisher = new KuboRuntime({ directory: path.join(home, 'publish'), binaryDirectory, isolated });
@@ -125,7 +125,8 @@ export class IpfsTransfers extends EventEmitter {
     // user joined the AEON Model Share index; never a reason to keep the node running.
     this.keepPins = new Set();
     // Assigned by the app after construction; null in standalone/test use.
-    this.integrity = null;
+    // Non-isolated (app and companion) instances fail closed without it.
+    this.integrity = null; this.requireIntegrity = requireIntegrity;
     this.shareTail = Promise.resolve(); this.stopping = false; this.stats = { uploadSpeed: 0, uploaded: 0, peers: 0 }; this.polling = false;
   }
   async load() {
@@ -428,8 +429,12 @@ export class IpfsTransfers extends EventEmitter {
       job.origin = await this.checkOrigin(job, signal); this.persist();
       if (originBlocksSharing(job.origin)) throw new Error(ORIGIN_SHARE_BLOCKED);
       // File-integrity gate: scan the exact finished collection before the
-      // serving node is touched. A risky format is never published.
-      if (this.integrity && integrityBlocksSharing(await this.integrity.ensure(id, {
+      // serving node is touched. A risky format is never published. A
+      // non-isolated instance (the app or a Spark companion) with no wired
+      // gate fails closed instead of publishing unscanned bytes.
+      if (!this.integrity) {
+        if (this.requireIntegrity) throw new Error('Sharing is blocked because the file-integrity gate is unavailable. ' + INTEGRITY_SHARE_BLOCKED);
+      } else if (integrityBlocksSharing(await this.integrity.ensure(id, {
         item: { path: path.join(job.destination, job.folder), files: job.files.map(file => ({ path: file.path, size: file.size })) },
         signal,
       }))) throw new Error(INTEGRITY_SHARE_BLOCKED);
@@ -531,8 +536,8 @@ export class IpfsTransfers extends EventEmitter {
    * any failure leaves it stopped. */
   async applySharing(record, enabled, entries, signal) {
     await this.publisher.stop(); this.publisher.publishing = false; this.stats.uploadSpeed = 0;
-    if (!enabled) { record.sharing = false; this.persist(); }
     try {
+      if (!enabled) { record.sharing = false; this.persist(); }
       await this.publisher.ensure();
       if (enabled) record.shareCid = await this.importCollection(entries(), signal);
       record.sharing = enabled;
@@ -544,7 +549,28 @@ export class IpfsTransfers extends EventEmitter {
       await drainGc(gc);
       this.persist(); await this.publisher.stop();
       if (permitted.size && !this.stopping) { this.publisher.publishing = true; await this.publisher.ensure(); }
-    } catch (error) { record.sharing = false; await this.publisher.stop(); this.publisher.publishing = false; this.persist(); throw error; }
+    } catch (error) {
+      record.sharing = false;
+      await this.publisher.stop().catch(() => {});
+      this.publisher.publishing = false;
+      // A failure enabling one share must not take every other share offline
+      // while their records still say sharing is on: restore the publisher
+      // for remaining shares, or normalize them consistently offline. A
+      // persistence failure here must not mask the original error.
+      try { this.persist(); } catch { /* preserve the sharing error */ }
+      if (this.shared().length && !this.stopping) {
+        try {
+          this.publisher.publishing = true;
+          await this.publisher.ensure();
+        } catch {
+          this.publisher.publishing = false;
+          for (const row of this.shared()) row.sharing = false;
+          try { this.persist(); } catch { /* preserve the sharing error */ }
+        }
+      }
+      this.emit('change', this.snapshot());
+      throw error;
+    }
     this.emit('change', this.snapshot());
   }
   async clearCache() {

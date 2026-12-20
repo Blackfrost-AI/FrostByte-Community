@@ -9,6 +9,7 @@
  * be exercised without the Admin SDK installed and without a network.
  */
 
+import { badRequest } from '../http.js';
 import { COLLECTIONS, encodeRecipeCursor, decodeRecipeCursor, recipeSearchHaystack, recipeMatchesTokens, RECIPE_SCAN_WINDOW, FOLLOW_CAP, PINNED_ANNOUNCEMENT_CAP } from './contract.js';
 
 /**
@@ -165,6 +166,53 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
       return hydrate(await col(COLLECTIONS.usage).doc(`${uid}:${day}`).get());
     },
 
+    async consumeFixedWindow(uid, windowId, bucket, limit) {
+      const id = `${uid}:${windowId}`;
+      const ref = col(COLLECTIONS.usage).doc(id);
+      const runTx = typeof firestore.runTransaction === 'function'
+        ? (fn) => firestore.runTransaction(fn)
+        : async (fn) => fn({
+          get: (r) => r.get(),
+          set: (r, data, opts) => r.set(data, opts),
+        });
+      return runTx(async (tx) => {
+        const data = hydrate(await tx.get(ref)) || {};
+        const current = Number(data[bucket]) || 0;
+        if (current >= limit) return { allowed: false, used: current, limit };
+        const used = current + 1;
+        tx.set(ref, { uid, day: windowId, [bucket]: used }, { merge: true });
+        return { allowed: true, used, limit };
+      });
+    },
+
+    async consumeRateLimit({ uid, minuteWindow, dayWindow, bucket, perMinute, perDay }) {
+      const mRef = col(COLLECTIONS.usage).doc(`${uid}:m${minuteWindow}`);
+      const dRef = col(COLLECTIONS.usage).doc(`${uid}:${dayWindow}`);
+      const runTx = typeof firestore.runTransaction === 'function'
+        ? (fn) => firestore.runTransaction(fn)
+        : async (fn) => fn({
+          get: (r) => r.get(),
+          set: (r, data, opts) => r.set(data, opts),
+        });
+      return runTx(async (tx) => {
+        const mData = hydrate(await tx.get(mRef)) || {};
+        const dData = hydrate(await tx.get(dRef)) || {};
+        const mUsed = Number(mData[bucket]) || 0;
+        const dUsed = Number(dData[bucket]) || 0;
+        if (mUsed >= perMinute) {
+          return { allowedMinute: false, allowedDay: dUsed < perDay, usedMinute: mUsed, usedDay: dUsed };
+        }
+        if (dUsed >= perDay) {
+          return { allowedMinute: mUsed < perMinute, allowedDay: false, usedMinute: mUsed, usedDay: dUsed };
+        }
+        const nextMinute = mUsed + 1;
+        const nextDay = dUsed + 1;
+        tx.set(mRef, { uid, day: `m${minuteWindow}`, [bucket]: nextMinute }, { merge: true });
+        tx.set(dRef, { uid, day: dayWindow, [bucket]: nextDay }, { merge: true });
+        return { allowedMinute: true, allowedDay: true, usedMinute: nextMinute, usedDay: nextDay };
+      });
+    },
+
     async incrementUsage(uid, day, field, amount = 1) {
       const ref = col(COLLECTIONS.usage).doc(`${uid}:${day}`);
       const { FieldValue } = firestore.constructor?.__fieldValue
@@ -212,7 +260,10 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
         let ordered = users.orderBy('createdAt', 'desc').limit(limit + 1);
         if (cursor) {
           const cursorDoc = await users.doc(cursor).get();
-          if (cursorDoc?.exists) ordered = ordered.startAfter(cursorDoc);
+          // Missing/stale cursor must be an explicit 400, never a silent reset
+          // to page 1 (which would loop clients forever).
+          if (!cursorDoc?.exists) throw badRequest('Invalid pagination cursor.', 'bad_cursor');
+          ordered = ordered.startAfter(cursorDoc);
         }
         const snapshot = await ordered.get();
         const docs = snapshot.docs.slice(0, limit);
@@ -220,9 +271,9 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
         const nextCursor = snapshot.docs.length > limit && docs.length ? docs[docs.length - 1].id : null;
 
         // Firestore orderBy('createdAt') excludes documents missing createdAt.
-        // On the first page (!cursor), merge any un-timestamped legacy docs so
+        // Merge un-timestamped legacy docs onto the page (bounded fallback) so
         // bootstrapped or pre-backfill profiles are never invisible in Admin.
-        if (!cursor && items.length < limit) {
+        if (items.length < limit) {
           const seen = new Set(items.map((item) => item.uid));
           const fallbackSnap = await users.limit(limit).get();
           for (const doc of fallbackSnap.docs) {
@@ -276,12 +327,38 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
       return entry;
     },
 
+    async claimStripeEvent(eventId) {
+      const ref = col(COLLECTIONS.stripeEventClaims).doc(eventId);
+      try {
+        await ref.create({ eventId, claimedAt: new Date(now()) });
+        return true;
+      } catch (error) {
+        if (error && (error.code === 6 || error.code === 'already-exists')) return false;
+        // Injected fakes without create(): fall back to a transaction.
+        if (typeof ref.create !== 'function' && typeof firestore.runTransaction === 'function') {
+          return firestore.runTransaction(async (tx) => {
+            const existing = await tx.get(ref);
+            if (existing?.exists) return false;
+            tx.set(ref, { eventId, claimedAt: new Date(now()) });
+            return true;
+          });
+        }
+        throw error;
+      }
+    },
+
+    async releaseStripeEventClaim(eventId) {
+      await col(COLLECTIONS.stripeEventClaims).doc(eventId).delete();
+      return true;
+    },
+
     async listStripeEvents({ limit = 50, cursor = null } = {}) {
       const events = col(COLLECTIONS.stripeEvents);
       let ordered = events.orderBy('processedAt', 'desc').limit(limit + 1);
       if (cursor) {
         const cursorDoc = await events.doc(cursor).get();
-        if (cursorDoc?.exists) ordered = ordered.startAfter(cursorDoc);
+        if (!cursorDoc?.exists) throw badRequest('Invalid pagination cursor.', 'bad_cursor');
+        ordered = ordered.startAfter(cursorDoc);
       }
       const snapshot = await ordered.get();
       const docs = snapshot.docs.slice(0, limit);
@@ -429,8 +506,20 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
     },
 
     async listModerationRules() {
-      const snapshot = await col(COLLECTIONS.frostnetModeration).limit(500).get();
-      return snapshot.docs
+      // Paginate past the old silent 500/200 scan ceilings so operator rules
+      // and featured pins are never truncated invisibly.
+      const all = [];
+      let last = null;
+      for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
+        let q = col(COLLECTIONS.frostnetModeration).limit(500);
+        if (last) q = q.startAfter(last);
+        const snapshot = await q.get();
+        if (snapshot.docs.length === 0) break;
+        all.push(...snapshot.docs);
+        if (snapshot.docs.length < 500) break;
+        last = snapshot.docs[snapshot.docs.length - 1];
+      }
+      return all
         .map(hydrate)
         .filter(Boolean)
         .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
@@ -459,8 +548,18 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
     },
 
     async listFeaturedModels() {
-      const snapshot = await col(COLLECTIONS.frostnetFeatured).limit(200).get();
-      return snapshot.docs
+      const all = [];
+      let last = null;
+      for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
+        let q = col(COLLECTIONS.frostnetFeatured).limit(200);
+        if (last) q = q.startAfter(last);
+        const snapshot = await q.get();
+        if (snapshot.docs.length === 0) break;
+        all.push(...snapshot.docs);
+        if (snapshot.docs.length < 200) break;
+        last = snapshot.docs[snapshot.docs.length - 1];
+      }
+      return all
         .map(hydrate)
         .filter(Boolean)
         .sort((a, b) => (Number(a.rank) || 100) - (Number(b.rank) || 100) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
@@ -511,7 +610,8 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
       let ordered = query.orderBy('at', 'desc').limit(limit + 1);
       if (cursor) {
         const cursorDoc = await log.doc(cursor).get();
-        if (cursorDoc?.exists) ordered = ordered.startAfter(cursorDoc);
+        if (!cursorDoc?.exists) throw badRequest('Invalid pagination cursor.', 'bad_cursor');
+        ordered = ordered.startAfter(cursorDoc);
       }
       const snapshot = await ordered.get();
       const docs = snapshot.docs.slice(0, limit);
@@ -868,8 +968,65 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
     },
 
     async listRecipeHeadsByDigest(digest) {
-      const snapshot = await col(COLLECTIONS.recipes).where('digest', '==', digest).limit(50).get();
-      return snapshot.docs.map(hydrate);
+      const all = [];
+      let last = null;
+      for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
+        let q = col(COLLECTIONS.recipes).where('digest', '==', digest).limit(50);
+        if (last) q = q.startAfter(last);
+        const snapshot = await q.get();
+        if (snapshot.docs.length === 0) break;
+        all.push(...snapshot.docs);
+        if (snapshot.docs.length < 50) break;
+        last = snapshot.docs[snapshot.docs.length - 1];
+      }
+      return all.map(hydrate);
+    },
+
+    async listRecipeDigestsById(id) {
+      const snapshot = await col(COLLECTIONS.recipeChanges).where('id', '==', id).limit(1000).get();
+      const digests = new Set();
+      for (const doc of snapshot.docs) {
+        const change = hydrate(doc);
+        if (change && typeof change.digest === 'string' && change.digest) digests.add(change.digest);
+      }
+      return [...digests];
+    },
+
+    async takedownRecipe(id, { nowMs = now() } = {}) {
+      const manifestDigests = [];
+      let last = null;
+      for (let pageIdx = 0; pageIdx < 50; pageIdx += 1) {
+        let q = col(COLLECTIONS.recipeManifests).limit(200);
+        if (last) q = q.startAfter(last);
+        const snapshot = await q.get();
+        if (snapshot.docs.length === 0) break;
+        for (const doc of snapshot.docs) {
+          const record = hydrate(doc);
+          if (record && record.manifest?.id === id) manifestDigests.push(doc.id);
+        }
+        if (snapshot.docs.length < 200) break;
+        last = snapshot.docs[snapshot.docs.length - 1];
+      }
+      const head = await this.getRecipeHead(id);
+      const digests = new Set([
+        ...(head?.digest ? [head.digest] : []),
+        ...(await this.listRecipeDigestsById(id)),
+        ...manifestDigests,
+      ]);
+      const marker = new Date(nowMs).toISOString();
+      for (const digest of digests) {
+        await col(COLLECTIONS.recipeManifests).doc(digest).set({
+          takedown: true,
+          takedownRecipeId: id,
+          takedownAt: marker,
+        }, { merge: true });
+      }
+      await col(COLLECTIONS.systemConfig).doc(`recipeTakedown:${id}`).set({
+        recipeId: id,
+        takedown: true,
+        takedownAt: marker,
+      }, { merge: true });
+      return { digests: [...digests] };
     },
 
     async withdrawRecipe(id, uid, { nowMs = now(), force = false } = {}) {
@@ -917,8 +1074,11 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
       });
     },
 
-    async listRecipes({ q = '', kind = '', task = '', format = '', quant = '', publisher = '', publishers = null, limit = 25, cursor = null } = {}) {
+    async listRecipes({ q = '', kind = '', task = '', format = '', quant = '', publisher = '', publishers = null, limit = 25, cursor = null, cursorBind = '' } = {}) {
       const after = decodeRecipeCursor(cursor);
+      if (after && cursorBind && after.filter && after.filter !== cursorBind) {
+        throw badRequest('Cursor does not match these filters.', 'bad_cursor');
+      }
       // Single-field inequality on withdrawnAt would need a composite index;
       // the plane is small at launch, so filter in memory after a bounded read.
       // Documented v1 ceiling: the RECIPE_SCAN_WINDOW newest heads (shared
@@ -952,7 +1112,7 @@ export function createFirestoreStore({ firestore, now = () => Date.now() }) {
           (String(head.publishedAt) === after.publishedAt && String(head.id) > after.id));
       }
       const items = rows.slice(0, limit);
-      const nextCursor = rows.length > limit && items.length ? encodeRecipeCursor(items[items.length - 1]) : null;
+      const nextCursor = rows.length > limit && items.length ? encodeRecipeCursor(items[items.length - 1], cursorBind) : null;
       return { items, nextCursor };
     },
 

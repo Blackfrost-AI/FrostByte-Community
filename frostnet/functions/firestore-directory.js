@@ -32,7 +32,7 @@ export class FirestoreDirectory {
       }
       const sequence = (count.data()?.sequence || 0) + 1, status = withdrawing ? 'withdrawn' : 'published';
       const release = { digest, manifest: manifest || previous.data().manifest, status, updated_at: new Date(now).toISOString(), availability: { status: 'unknown', observed_at: null } };
-      const receipt = { id: key, digest, publisher, status, withdrawal: true, terms };
+      const receipt = { id: key, digest, publisher, status, withdrawal: withdrawing, terms };
       if (identity) { transaction.set(identity, { digest }); transaction.set(ref('manifests', digest), manifest); }
       transaction.set(releaseRef, release); transaction.set(receiptRef, receipt);
       if (withdrawing) transaction.delete(ref('listings', digest)); else transaction.set(ref('listings', digest), { ...release, tokens: searchTokens(manifest) });

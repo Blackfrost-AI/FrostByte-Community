@@ -55,9 +55,10 @@ export function registerIpfsHandlers({ handle, local, devices, requestRemote, st
       remember: permission('ipfs-download', target, destination),
     })) return { cancelled: true };
     check(target); check(preview.target);
-    if (!preview.deviceId && destination !== store.getSettings().downloadDir) pathCapabilities.consume(options.destinationCapability, destination, 'save');
+    if (!preview.deviceId && destination !== store.getSettings().downloadDir) pathCapabilities.verify(options.destinationCapability, destination, 'save');
     const approved = { previewId: preview.id, selectedPaths, name, destination, kind: options.kind };
     const id = target ? await requestRemote(target.profile, { action: 'ipfs:add', ...approved }) : await local.add(approved);
+    if (!preview.deviceId && destination !== store.getSettings().downloadDir) pathCapabilities.consume(options.destinationCapability, destination, 'save');
     previews.delete(preview.id); if (target) await devices.refresh(preview.deviceId, { force: true });
     return { id, state: currentState() };
   });
@@ -71,8 +72,9 @@ export function registerIpfsHandlers({ handle, local, devices, requestRemote, st
     const before = binding(row);
     if (share && enabled && originBlocksSharing(row.origin)) throw new Error(ORIGIN_SHARE_BLOCKED);
     // Early refusal from a known integrity result, mirroring the cached origin
-    // check above. The authoritative scan runs in changeSharing before publish.
-    if (share && enabled && !target && integrity && integrityBlocksSharing(integrity.get(id))) throw new Error(INTEGRITY_SHARE_BLOCKED);
+    // check above. The authoritative scan runs in changeSharing before publish
+    // (and the companion fails closed when its gate is not wired).
+    if (share && enabled && integrity && integrityBlocksSharing(integrity.get(id))) throw new Error(INTEGRITY_SHARE_BLOCKED);
     if (action === 'remove' && !await confirm('Remove this IPFS transfer?', `Retain files at ${exactReviewText(row.destination)} and their resume records. Restore them from Hidden & retained entries. Sharing will stop.`, 'Keep files and remove')) return { cancelled: true };
     if (share && enabled || action === 'resume') {
       const accepted = await confirm(share ? 'Share this collection over IPFS?' : 'Resume this IPFS download?', `Source: ${row.source}\nCollection: ${exactReviewText(row.name)}\nDevice: ${target?.name || 'This computer'}\nFolder: ${exactReviewText(row.destination)}\nFiles: ${row.files.length}\nApproval SHA-256: ${before}\n\n${share ? 'These selected files will be copied into the IPFS publishing cache and made available to public peers until sharing is turned off. Confirm that redistribution is permitted.' : 'The device will reconnect to IPFS peers for this exact content.'}`, share ? 'Enable IPFS sharing' : 'Resume download', {

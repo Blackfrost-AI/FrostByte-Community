@@ -2,7 +2,7 @@
 export function bindNetworkDevices({ api, setup, goNetwork, toast }) {
   const $ = selector => document.querySelector(selector);
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
-  let state = { candidates: [], overlays: [], wireguard: { services: [] }, scan: { phase: 'idle', results: [] } }, busy = false;
+  let state = { candidates: [], overlays: [], wireguard: { services: [] }, scan: { phase: 'idle', results: [] } }, busy = false, lastResultsHtml = null;
   const status = (text, error = false) => { $('#network-message').textContent = text; $('#network-message').classList.toggle('inventory-error', error); };
   function renderResults() {
     const scan = state.scan, running = scan.phase === 'scanning';
@@ -11,10 +11,16 @@ export function bindNetworkDevices({ api, setup, goNetwork, toast }) {
     $('#network-scan-progress').textContent = running ? `Checking ${scan.checked} of ${scan.total} addresses…`
       : scan.phase === 'complete' ? `Check complete · ${scan.results.length} device${scan.results.length === 1 ? '' : 's'} with SSH or file sharing found.`
       : scan.phase === 'cancelled' ? `Scan stopped · ${scan.results.length} results kept.` : 'No scan has run. Nothing is scanned automatically.';
-    $('#network-results').innerHTML = scan.results.map((row, index) => `<article class="network-device"><div><h4>${esc(row.name)}</h4><p class="mono">${esc(row.address)}</p><p>${row.platformHint === 'windows' ? 'Windows SSH service' : 'Device type unverified'} · ${[row.ssh && 'SSH available', row.smb && 'File sharing available'].filter(Boolean).join(' · ')}</p><p class="hint">${row.platformHint === 'windows'
+    const html = scan.results.length ? scan.results.map((row, index) => `<article class="network-device"><div><h4>${esc(row.name)}</h4><p class="mono">${esc(row.address)}</p><p>${row.platformHint === 'windows' ? 'Windows SSH service' : 'Device type unverified'} · ${[row.ssh && 'SSH available', row.smb && 'File sharing available'].filter(Boolean).join(' · ')}</p><p class="hint">${row.platformHint === 'windows'
       ? 'Found, not paired. Native Windows remote management is not supported by this companion installer. Use a supported Linux/WSL host with its own SSH endpoint, or a mounted Windows share. Existing seeding is unchanged.'
-      : row.ssh ? 'SSH is reachable; OS, account access and companion compatibility are checked during setup. Mac and Linux/Docker hosts are supported.' : 'Mount an authorized share in Finder or File Explorer, then choose it in Settings → Folders. Share access is not transfer-client control.'}</p></div><div class="network-device-actions">${row.ssh && row.platformHint !== 'windows' ? `<button class="btn sm" data-network-setup="${index}">Set up companion</button>` : ''}<button class="btn sm" data-network-copy="${index}">Copy address</button></div></article>`).join('');
-    if (scan.phase === 'complete' && !scan.results.length) $('#network-results').innerHTML = '<p class="note">No supported service replied. This does not prove the device is offline. Check its firewall or enter its hostname/IP; discovery checks only ports 22 and 445.</p>';
+      : row.ssh ? 'SSH is reachable; OS, account access and companion compatibility are checked during setup. Mac and Linux/Docker hosts are supported.' : 'Mount an authorized share in Finder or File Explorer, then choose it in Settings → Folders. Share access is not transfer-client control.'}</p></div><div class="network-device-actions">${row.ssh && row.platformHint !== 'windows' ? `<button class="btn sm" data-network-setup="${index}">Set up companion</button>` : ''}<button class="btn sm" data-network-copy="${index}">Copy address</button></div></article>`).join('')
+      : scan.phase === 'complete' ? '<p class="note">No supported service replied. This does not prove the device is offline. Check its firewall or enter its hostname/IP; discovery checks only ports 22 and 445.</p>' : '';
+    // Progress events arrive for every probed address; only replace the result
+    // list when its content changes so focus and the live region stay stable.
+    if (html !== lastResultsHtml) {
+      lastResultsHtml = html;
+      $('#network-results').innerHTML = html;
+    }
   }
   function renderInventory() {
     const selected = $('#network-interface').value;

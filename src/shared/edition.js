@@ -16,7 +16,7 @@ try {
  */
 export function resolveEdition({ environment = process.env.FROSTBYTE_EDITION, packaged = packageEdition } = {}) {
   const value = String(environment || packaged || DEFAULT_EDITION_ID).trim().toLowerCase();
-  return EDITIONS[value] ? value : DEFAULT_EDITION_ID;
+  return Object.hasOwn(EDITIONS, value) && EDITIONS[value]?.id === value ? value : DEFAULT_EDITION_ID;
 }
 
 /**
@@ -50,7 +50,7 @@ export const APP_EDITION = resolveRuntimeEdition();
  * `EDITION_INFO` is forwarded to the renderer over IPC, and the renderer needs
  * identity and display strings, not packaging internals.
  */
-const manifest = EDITIONS[APP_EDITION];
+const manifest = Object.hasOwn(EDITIONS, APP_EDITION) ? EDITIONS[APP_EDITION] : EDITIONS[DEFAULT_EDITION_ID];
 export const EDITION_INFO = Object.freeze({
   id: manifest.id,
   name: manifest.name,

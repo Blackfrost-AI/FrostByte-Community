@@ -5,9 +5,23 @@ const validId = value => /^[a-f0-9]{64}$/.test(value || '');
 const problem = (status, message) => Object.assign(new Error(message), { status });
 
 export function searchTokens(manifest) {
-  const words = new Set([manifest.name, manifest.publisher, manifest.release, manifest.variant, ...`${manifest.name} ${manifest.release} ${manifest.variant}`.split(/\s+/)]);
-  const tokens = new Set(); for (const word of words) for (let i = 1; i <= Math.min(word.length, 80); i++) tokens.add(word.slice(0, i).toLowerCase());
-  return [...tokens].slice(0, 500);
+  const fields = [manifest.name, manifest.publisher, manifest.release, manifest.variant]
+    .filter(value => typeof value === 'string' && value);
+  const words = new Set();
+  for (const field of fields) {
+    for (const part of field.split(/\s+/)) if (part) words.add(part);
+  }
+  // Exact full field values are always indexed first; prefixes are deterministic
+  // and bounded by the schema maxima (name 200, other fields 96), so no valid
+  // long value is silently dropped by a fixed truncation.
+  const tokens = new Set();
+  for (const field of fields) tokens.add(field.toLowerCase());
+  for (const word of words) {
+    const lower = word.toLowerCase();
+    tokens.add(lower);
+    for (let i = 1; i <= Math.min(lower.length, 80); i++) tokens.add(lower.slice(0, i));
+  }
+  return [...tokens];
 }
 export function createApi({ storage, tokenHash, namespace = 'blackfrost', now = Date.now }) {
   const authorize = req => {
@@ -17,7 +31,7 @@ export function createApi({ storage, tokenHash, namespace = 'blackfrost', now = 
     return namespace;
   };
   return async (req, res) => {
-    res.setHeader('Content-Type', 'application/json; charset=utf-8'); res.setHeader('Cache-Control', 'no-store'); res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8'); res.setHeader('Cache-Control', 'no-store, private'); res.setHeader('Vary', 'Authorization'); res.setHeader('X-Content-Type-Options', 'nosniff');
     try {
       const url = new URL(req.url, 'https://frostnet.si'), route = url.pathname.replace(/\/$/, '');
       let result;
@@ -82,6 +96,6 @@ export class MemoryDirectory {
     this.data.releases[id] = release;
     this.data.changes.push({ sequence, digest: id, status, updated_at: release.updated_at });
     this.data.rates[rateKey] = (this.data.rates[rateKey] || 0) + 1;
-    const receipt = { id: key, digest: id, publisher, status, withdrawal: true, terms: request.terms }; this.data.submissions[key] = receipt; return receipt;
+    const receipt = { id: key, digest: id, publisher, status, withdrawal: withdrawing, terms: request.terms }; this.data.submissions[key] = receipt; return receipt;
   }
 }

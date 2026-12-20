@@ -166,10 +166,12 @@ export class SeedGoalManager {
       const hitRatio = ratioGoal > 0 && t.ratio >= ratioGoal;
       const hitTime = minutesGoal > 0 && t.seededMs >= minutesGoal * 60_000;
       if (hitRatio || hitTime) {
+        // Record the stop before removing so the durable journal is written
+        // first; only forget accounting after the live removal succeeded.
+        this.onStop(t, hitRatio ? 'ratio' : 'time');
         await this.engine.remove(t.infoHash, false); // keep the files
         this.engine.forget(t.infoHash);
         stopped.push(t.name);
-        this.onStop(t, hitRatio ? 'ratio' : 'time');
       }
     }
     return stopped;
@@ -337,14 +339,28 @@ function safeManifestEntries(manifest, rootIdentity) {
 
 function restoreClaimSync(value, quarantine) {
   try {
-    if (!fs.existsSync(value) && fs.existsSync(quarantine)) fs.renameSync(quarantine, value);
-  } catch { /* preserve the claimed path at its unpredictable sibling name */ }
+    if (!fs.existsSync(quarantine)) return true;
+    if (fs.existsSync(value)) return false;
+    fs.renameSync(quarantine, value);
+    return !fs.existsSync(quarantine);
+  } catch { return false; }
 }
 
 async function restoreClaim(value, quarantine) {
   try {
-    if (!fs.existsSync(value) && fs.existsSync(quarantine)) await fs.promises.rename(quarantine, value);
-  } catch { /* preserve the claimed path at its unpredictable sibling name */ }
+    if (!fs.existsSync(quarantine)) return true;
+    if (fs.existsSync(value)) return false;
+    await fs.promises.rename(quarantine, value);
+    return !fs.existsSync(quarantine);
+  } catch { return false; }
+}
+
+function claimPreservedError(original, quarantine, action) {
+  const error = new Error(`The original path was occupied during ${action}; the remaining data was preserved at ${quarantine}.`);
+  error.quarantine = quarantine;
+  error.cause = original;
+  error.completionRecoveryRequired = true;
+  return error;
 }
 
 function removeClaimedDirectorySync(value, quarantine, expected, manifest) {
@@ -373,7 +389,8 @@ function removeClaimedDirectorySync(value, quarantine, expected, manifest) {
   }
   try { fs.rmdirSync(quarantine); return true; }
   catch (error) {
-    restoreClaimSync(value, quarantine);
+    const restored = restoreClaimSync(value, quarantine);
+    if (!restored) throw claimPreservedError(error, quarantine, 'directory cleanup');
     if (['ENOTEMPTY', 'EEXIST'].includes(error.code)) return false;
     throw error;
   }
@@ -402,7 +419,8 @@ async function removeClaimedDirectory(value, quarantine, expected, manifest) {
   }
   try { await fs.promises.rmdir(quarantine); return true; }
   catch (error) {
-    await restoreClaim(value, quarantine);
+    const restored = await restoreClaim(value, quarantine);
+    if (!restored) throw claimPreservedError(error, quarantine, 'directory cleanup');
     if (['ENOTEMPTY', 'EEXIST'].includes(error.code)) return false;
     throw error;
   }
@@ -493,7 +511,10 @@ export function removeOwnedCompletionPathSync(value, expected, manifest = null, 
     fs.unlinkSync(quarantine);
   }
   catch (error) {
-    restoreClaimSync(value, quarantine);
+    if (!restoreClaimSync(value, quarantine)) {
+      error.quarantine = quarantine;
+      error.message = `${error.message} (remaining data preserved at ${quarantine})`;
+    }
     throw error;
   }
   return true;
@@ -526,7 +547,10 @@ export async function removeOwnedCompletionPath(value, expected, manifest = null
     await fs.promises.unlink(quarantine);
   }
   catch (error) {
-    await restoreClaim(value, quarantine);
+    if (!await restoreClaim(value, quarantine)) {
+      error.quarantine = quarantine;
+      error.message = `${error.message} (remaining data preserved at ${quarantine})`;
+    }
     throw error;
   }
   return true;
@@ -1369,7 +1393,10 @@ export async function moveCompleted(torrentPath, destDir, {
       });
       if (stagingWarning) warnings.push(`staging cleanup: ${stagingWarning}`);
       else stagingIdentity = null;
-      return { moved: true, dest, ...(warnings.length ? { cleanupWarning: warnings.join(' ') } : {}) };
+      return { moved: true, dest, ...(warnings.length ? { cleanupWarning: warnings.join(' ') } : {}),
+        // When staging cleanup fails, return enough information for the caller
+        // to retain the completion-move journal and retry until it is gone.
+        ...(stagingWarning ? { staging: temporary, stagingIdentity, stagingCleanupRequired: true } : {}) };
     } catch (error) {
       if (reservation?.handle) {
         const reservationHandle = reservation.handle;

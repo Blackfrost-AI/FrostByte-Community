@@ -18,7 +18,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { requireAdmin, requireAuditReason, ADMIN_STEP_UP_MAX_AGE_MS } from './admin-auth.js';
 import { resolveEntitlement, publicEntitlement, capabilitiesFor } from './entitlements.js';
 import { PROVIDERS } from './providers/model.js';
-import { badRequest, notFound, conflict, unavailable, readJsonBody, sendJson } from './http.js';
+import { badRequest, notFound, conflict, forbidden, unavailable, readJsonBody, sendJson } from './http.js';
 import { consume } from './rate-limit.js';
 
 const MAX_ADMIN_BODY_BYTES = 64 * 1024;
@@ -220,6 +220,22 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
       }
       if (!result?.pageToken || authUsers.length === 0) break;
       pageToken = result.pageToken;
+    }
+  };
+
+  /**
+   * S13-01: a non-owner admin may not modify an active admin or owner account
+   * (disable, revoke keys, override entitlement, force-release handle, reset
+   * password). Refuse with owner clearance required.
+   */
+  const assertCanModifyTargetAdmin = async (caller, adminRecord, targetUid) => {
+    if (!targetUid || targetUid === caller.uid) return;
+    const targetAdmin = typeof store.getAdmin === 'function' ? await store.getAdmin(targetUid) : null;
+    if (!targetAdmin || targetAdmin.status !== 'active') return;
+    const isAdminTarget = targetAdmin.role === 'owner' || targetAdmin.role === 'admin';
+    if (!isAdminTarget) return;
+    if (adminRecord?.role !== 'owner') {
+      throw forbidden('Only an owner can modify another admin or owner account.', 'admin_owner_required');
     }
   };
 
@@ -475,10 +491,11 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
     };
   });
 
-  addRoute('post', '/v1/admin/users/:uid/entitlement-override', async ({ caller, params, req }) => {
+  addRoute('post', '/v1/admin/users/:uid/entitlement-override', async ({ caller, adminRecord, params, req }) => {
     const body = await readJsonBody(req, MAX_ADMIN_BODY_BYTES);
     const reason = requireAuditReason(body);
     await ensureTargetUser(params.uid);
+    await assertCanModifyTargetAdmin(caller, adminRecord, params.uid);
 
     const tier = cleanText(body.tier, 10).toLowerCase();
     const before = await store.getEntitlementOverride(params.uid);
@@ -508,12 +525,13 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
     return { ok: true, override: after };
   });
 
-  addRoute('post', '/v1/admin/users/:uid/status', async ({ caller, params, req }) => {
+  addRoute('post', '/v1/admin/users/:uid/status', async ({ caller, adminRecord, params, req }) => {
     const body = await readJsonBody(req, MAX_ADMIN_BODY_BYTES);
     const reason = requireAuditReason(body);
     if (params.uid === caller.uid) throw badRequest('You cannot disable your own admin account.', 'cannot_disable_self');
     if (typeof body.disabled !== 'boolean') throw badRequest('disabled must be a boolean.');
     const user = await ensureTargetUser(params.uid);
+    await assertCanModifyTargetAdmin(caller, adminRecord, params.uid);
 
     const before = { disabled: user.disabled === true };
     if (adminDirectory) {
@@ -542,10 +560,11 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
   // ADR 003 moderation hook: operator forced-release of an abusive handle.
   // The alias enters the same 30-day grace window as a voluntary rename, so a
   // squatter cannot immediately re-register it under a fresh account.
-  addRoute('post', '/v1/admin/users/:uid/handle/release', async ({ caller, params, req }) => {
+  addRoute('post', '/v1/admin/users/:uid/handle/release', async ({ caller, adminRecord, params, req }) => {
     const body = await readJsonBody(req, MAX_ADMIN_BODY_BYTES);
     const reason = requireAuditReason(body);
     const user = await ensureTargetUser(params.uid);
+    await assertCanModifyTargetAdmin(caller, adminRecord, params.uid);
     if (!user.handleLower) throw notFound('That account has no handle to release.', 'no_handle');
     const before = { handle: user.handle, handleLower: user.handleLower };
     const result = await store.setHandle(params.uid, '', { nowMs: now(), graceMs: 30 * 24 * 60 * 60 * 1000 });
@@ -561,10 +580,11 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
     return { ok: true, released: before.handleLower };
   });
 
-  addRoute('post', '/v1/admin/users/:uid/reset-password', async ({ caller, params, req }) => {
+  addRoute('post', '/v1/admin/users/:uid/reset-password', async ({ caller, adminRecord, params, req }) => {
     const body = await readJsonBody(req, MAX_ADMIN_BODY_BYTES);
     const reason = requireAuditReason(body);
     const user = await ensureTargetUser(params.uid);
+    await assertCanModifyTargetAdmin(caller, adminRecord, params.uid);
     if (!user || !user.email) throw notFound('No such user.');
     if (!adminDirectory) throw conflict('Auth directory is not configured on this deployment.');
     // The reset is delivered by Firebase to the user's inbox. The raw link /
@@ -581,10 +601,13 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
     return { ok: true, sentTo: user.email };
   });
 
-  addRoute('delete', '/v1/admin/users/:uid/api-keys/:prefix', async ({ caller, params, req }) => {
+  addRoute('delete', '/v1/admin/users/:uid/api-keys/:prefix', async ({ caller, adminRecord, params, req }) => {
     const body = await readJsonBody(req, MAX_ADMIN_BODY_BYTES);
     const reason = requireAuditReason(body);
     if (!/^[a-z0-9]{8}$/.test(params.prefix)) throw badRequest('Malformed key prefix.');
+    // S13-14: tenant-scope the target uid before touching its keys.
+    await ensureTargetUser(params.uid);
+    await assertCanModifyTargetAdmin(caller, adminRecord, params.uid);
     const keys = await store.listApiKeysForUser(params.uid);
     const target = keys.find((key) => key.prefix === params.prefix && !key.revokedAt);
     if (!target) throw notFound('No active key with that prefix for this user.');
@@ -600,7 +623,7 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
     return { ok: true };
   });
 
-  addRoute('post', '/v1/admin/users/:uid/admin-role', async ({ caller, params, req }) => {
+  addRoute('post', '/v1/admin/users/:uid/admin-role', async ({ caller, adminRecord, params, req }) => {
     const body = await readJsonBody(req, MAX_ADMIN_BODY_BYTES);
     const reason = requireAuditReason(body);
     const role = cleanText(body.role, 10).toLowerCase();
@@ -610,6 +633,7 @@ export function registerAdminRoutes(router, { store, now = () => Date.now(), adm
     }
     const user = await ensureTargetUser(params.uid);
     if (!user) throw notFound('No such user.');
+    await assertCanModifyTargetAdmin(caller, adminRecord, params.uid);
     if (!adminDirectory) throw conflict('Auth directory is not configured on this deployment.');
 
     const before = await store.getAdmin(params.uid);

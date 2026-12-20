@@ -26,6 +26,7 @@ import { IpfsTransfers } from './ipfs.js';
 import { registerIpfsHandlers } from './ipfs-handlers.js';
 import { aeonDeviceUrl } from './aeon-device.js';
 import { PublisherManager } from './publisher-manager.js';
+import { bindChallengeMessage } from './publisher.js';
 import { settleTorrentRemoval } from './transfer-removal.js';
 import { applyDurableTransferIntent, commitTransferIntent, TransferMutationCoordinator } from './transfer-intent.js';
 import { armShutdownFailsafe, ShutdownCleanup } from './shutdown.js';
@@ -35,7 +36,7 @@ import { RateManager, QueueManager, SeedGoalManager, UpnpManager, moveCompleted,
 import { fetchCardImage } from './card-images.js';
 import { hfBrowse, hfFacets, hfRefs, hfModelInfo, hfReadme, hfModelConfig, hfWhoami, hfDownloadFile, hfStatFile, hfDestination, hfDestinationPathKeys, hfTransferId, normalizeHfTransferRecord, validateHfDownloadSelection, validateHfRepoId, HfAuthError, planHfRetry, sha256File } from './hf.js';
 import { parseConfigGeometry } from '../shared/model-fit.js';
-import { LlamaBenchService, trimBenchmarks } from './llama-bench.js';
+import { LlamaBenchService, trimBenchmarks, resolvePrimaryGguf } from './llama-bench.js';
 import { detectLocalRunners, exportToOllama, exportToLmStudio, unlinkLmStudioExport } from './runner-bridge.js';
 import { verifyOmsBundle } from './oms-verify.js';
 import { buildSafetyPassport } from '../shared/safety-passport.js';
@@ -62,7 +63,7 @@ import {
 import { SparkSetup } from './spark-setup.js';
 import { downloadSourcesFromArguments, LaunchSourceQueue } from './source-arguments.js';
 import { DownloadInventory } from './inventory.js';
-import { OriginRegistry, collectionFiles } from './aeon-origin-check.js';
+import { OriginRegistry, collectionFiles, checkOrigin, originFingerprint } from './aeon-origin-check.js';
 import { ModelShare } from './aeon-modelshare.js';
 import { verifyPeerBinding } from '../shared/aeon-origin.js';
 import { originBlocksSharing, ORIGIN_SHARE_BLOCKED } from '../shared/aeon-origin-status.js';
@@ -171,6 +172,11 @@ const pendingSources = new LaunchSourceQueue({
 let sourceListenerReady = false;
 const pendingNotices = [];
 const pendingAuthUrls = [];
+// P3 home feed cache: 60s in-memory TTL + manual Refresh bypass. Keyed by
+// mode/limit/account generation so one account's feed can never be served to
+// another or for a different page size.
+const hubFeedCache = new Map();
+const HUB_FEED_TTL_MS = 60_000;
 let startupReady = false;
 let win = null;
 function focusWindow() {
@@ -185,7 +191,11 @@ function focusWindow() {
 function receiveSource(value) {
   const source = pendingSources.capture(value);
   if (!source) return;
-  if (!pendingSources.enqueue(source)) return;
+  if (!pendingSources.enqueue(source)) {
+    note('The launch queue is full. Finish or dismiss a queued item, then open it again.', 'warn');
+    focusWindow();
+    return;
+  }
   const contents = win && !win.isDestroyed() ? win.webContents : null;
   if (startupReady && sourceListenerReady && contents && !contents.isDestroyed()) {
     // This is only a wake-up signal. The renderer explicitly requests one
@@ -195,12 +205,20 @@ function receiveSource(value) {
   }
   focusWindow();
 }
+function flushPendingAuthUrls() {
+  if (!startupReady) return;
+  for (const authUrl of pendingAuthUrls.splice(0)) {
+    completeDesktopAuthUrl(authUrl).catch((err) => push('hub:auth-status', { status: 'error', message: err.message }));
+  }
+}
 function receiveDesktopAuthUrl(value) {
   if (!isDesktopAuthCandidate(value)) return;
-  if (sourceListenerReady) {
+  if (startupReady) {
     focusWindow();
+    flushPendingAuthUrls();
     completeDesktopAuthUrl(value).catch((err) => push('hub:auth-status', { status: 'error', message: err.message }));
-  } else if (pendingAuthUrls.length < 8) {
+  } else {
+    if (pendingAuthUrls.length >= 8) pendingAuthUrls.shift();
     pendingAuthUrls.push(value);
   }
 }
@@ -262,18 +280,30 @@ const llamaBench = new LlamaBenchService();
 const preservation = new PreservationService(store);
 const governance = new GovernanceService(store);
 function resolveLocalModelTarget(id) {
-  const inv = inventory.list({ refresh: true }).find(row => row.id === id && row.device === 'local' && row.available !== false);
+  // Inventory rows are local-only and carry no `device` field.
+  const inv = inventory.list({ refresh: true }).find(row => row.id === id && row.available !== false);
   if (inv?.path) {
     const files = Array.isArray(inv.files) && inv.files.length ? inv.files : (Array.isArray(inv.fileNames) ? inv.fileNames : null);
     return { id: inv.id, name: inv.name, path: inv.path, repoId: inv.repoId || '', revision: inv.revision || '', files };
   }
-  const scanned = modelLibrary.entry(id);
+  let scanned = null;
+  try { scanned = modelLibrary.entry(id); } catch { /* not a scanned model id */ }
   if (scanned && scanned.device === 'local' && scanned.available !== false) {
     return { id: scanned.id, name: scanned.name, path: scanned.path, repoId: '', revision: '', files: scanned.files || null };
   }
   const shared = store.getLibrary().find(row => ('shared:' + row.infohash) === id && row.path);
   if (shared?.path) return { id, name: shared.name || path.basename(shared.path), path: shared.path, repoId: '', revision: '', files: null };
   return null;
+}
+/** Preserve the pinned download anchors (sha256, retryCount) that
+ * normalizeHfTransferRecord drops while still normalizing the core shape. */
+function normalizeHfRecord(value, options) {
+  const record = normalizeHfTransferRecord(value, options);
+  if (value && typeof value === 'object') {
+    if (/^[a-f0-9]{64}$/i.test(String(value.sha256 || ''))) record.sha256 = String(value.sha256).toLowerCase();
+    if (Number.isSafeInteger(value.retryCount) && value.retryCount > 0) record.retryCount = Math.min(value.retryCount, 10);
+  }
+  return record;
 }
 const entryLifecycle = new EntryLifecycle(store);
 try { entryLifecycle.recover(inventory); } catch (error) { console.error('Entry reconciliation needs retry:', error.message); }
@@ -315,6 +345,71 @@ const resolveIntegrityItem = async id => {
 };
 const integrity = new IntegrityRegistry(store, { resolveItem: resolveIntegrityItem });
 ipfs.integrity = integrity;
+/** Content-based AEON origin check for a local file/folder (library, shared or
+ * unknown paths). OriginRegistry only resolves inventory rows; this evaluates
+ * the folder's own model-card.json so library/shared folders are not exempt. */
+async function checkLocalPathOrigin(targetPath, files = null, { id = null } = {}) {
+  try {
+    const p = path.resolve(targetPath);
+    const stat = await fs.promises.stat(p);
+    if (!stat.isDirectory() && !stat.isFile()) return null;
+    const root = stat.isDirectory() ? p : path.dirname(p);
+    const list = files || (stat.isDirectory() ? await listFolderFiles(p) : [{ path: path.basename(p), size: stat.size }]);
+    // Reuse a stored origin result when its recorded bytes are unchanged so
+    // large model folders are not re-hashed on every share/startup gate.
+    const cached = id ? origins.get(id) : null;
+    if (cached?.fingerprint) {
+      try { if (await originFingerprint(root, list) === cached.fingerprint) return cached; } catch { /* re-check below */ }
+    }
+    return await checkOrigin(root, list);
+  } catch { return null; }
+}
+/** Mirror the local sharing gates for a path: cached ids plus the folder's own
+ * AEON card and a content scan. Used by remote Spark share/seed and shared
+ * folder paths that have no inventory row. */
+async function assertLocalPathSharingAllowed(targetPath, { id = null, files = null } = {}) {
+  if (typeof targetPath !== 'string' || !targetPath) return;
+  const p = path.resolve(targetPath);
+  const recordedAtPath = inventory.list({ refresh: true }).find(item => sameLocalPath(item.path, p));
+  const sharedAtPath = store.getLibrary().find(item => sameLocalPath(item.path, p));
+  let item = null;
+  try {
+    const stat = await fs.promises.stat(p);
+    if (stat.isFile()) item = { path: path.dirname(p), files: files || [{ path: path.basename(p), size: stat.size }] };
+    else if (stat.isDirectory()) item = { path: p, files: files || await listFolderFiles(p) };
+  } catch { item = null; }
+  const scanItem = item ? { item } : {};
+  const originIds = new Set();
+  const integrityIds = new Set();
+  if (id) { originIds.add(id); integrityIds.add(id); }
+  if (recordedAtPath?.id) { originIds.add(recordedAtPath.id); integrityIds.add(recordedAtPath.id); }
+  if (sharedAtPath) integrityIds.add('shared:' + sharedAtPath.infohash);
+  if (item) integrityIds.add(folderIntegrityId(p));
+  for (const checkId of originIds) {
+    if (checkId.startsWith('folder:') || checkId.startsWith('shared:')) continue;
+    if (originBlocksSharing(await origins.ensure(checkId))) throw new Error(ORIGIN_SHARE_BLOCKED);
+  }
+  for (const checkId of integrityIds) {
+    if (integrityBlocksSharing(await integrity.ensure(checkId, scanItem))) throw new Error(INTEGRITY_SHARE_BLOCKED);
+  }
+  if (item) {
+    const originId = sharedAtPath ? 'shared:' + sharedAtPath.infohash : (recordedAtPath?.id || id);
+    const origin = await checkLocalPathOrigin(p, item.files, { id: originId });
+    if (sharedAtPath && origin) { try { origins.save('shared:' + sharedAtPath.infohash, origin); } catch { /* cache best effort */ } }
+    if (originBlocksSharing(origin)) throw new Error(ORIGIN_SHARE_BLOCKED);
+  }
+}
+/** Cached origin/integrity verdict mirror for remote Spark paths (main has no
+ * local bytes to scan; the companion scan is a separate follow-up). */
+function assertSparkSharingGates(id, { sharePath = null } = {}) {
+  const ids = new Set();
+  if (id) ids.add(id);
+  if (sharePath) ids.add(folderIntegrityId(sharePath));
+  for (const key of ids) {
+    if (originBlocksSharing(origins.get(key))) throw new Error(ORIGIN_SHARE_BLOCKED);
+    if (integrityBlocksSharing(integrity.get(key))) throw new Error(INTEGRITY_SHARE_BLOCKED);
+  }
+}
 const hubEntitlements = createEntitlementCache();
 /** Hub token lives encrypted with the OS keychain, bound to the exact origin it was saved for. */
 function hubToken(expectedOrigin) {
@@ -356,8 +451,11 @@ function evictStaleTenantHubSession() {
   try {
     const rawCfgUrl = typeof store.state.hubConfig?.hubUrl === 'string' ? store.state.hubConfig.hubUrl : '';
     if (rawCfgUrl && rawCfgUrl !== HUB_API_BASE) {
+      // applyHubConfig({ hubUrl: HUB_API_BASE }) does not flag a legacy
+      // mismatch, so clear the complete credential/session explicitly.
       applyHubConfig(store, { hubUrl: HUB_API_BASE });
-      store.setHubRefreshCredential({ hubRefreshEnc: '', hubRefreshOrigin: '' });
+      clearHubAccount(store);
+      hubFeedCache.clear();
       return true;
     }
     if (!FIREBASE_CONFIG.tenantId) return false;
@@ -396,23 +494,24 @@ function persistFirebaseSession({ token, refreshToken, expiresAt }, origin) {
   if (safeStorage.getSelectedStorageBackend?.() === 'basic_text') throw new Error('This system provides only plaintext credential storage; FrostByte refuses to save the session there.');
   const described = describeHubToken(token);
   const enc = safeStorage.encryptString(token).toString('base64');
-  store.setHubCredential({ hubTokenEnc: enc, hubTokenOrigin: origin, hubTokenFingerprint: described.fingerprint });
   // The local development Hub issues no refresh token (short-lived HS256 JWT);
   // store no refresh credential in that case so a stale one cannot be resurrected.
-  if (refreshToken) {
-    store.setHubRefreshCredential({
-      hubRefreshEnc: safeStorage.encryptString(refreshToken).toString('base64'),
-      hubRefreshOrigin: origin,
-    });
-  } else {
-    store.setHubRefreshCredential({ hubRefreshEnc: '', hubRefreshOrigin: '' });
-  }
-  // Bind expiry to this origin only when known. Store rejects an origin-bound
-  // expiry of 0; throwing here AFTER the token was written would leave a partial
-  // persist (hasToken true, signedIn false). Clear the origin when unknown so an
-  // unparseable expiry degrades gracefully instead of aborting the sign-in.
+  const refreshEnc = refreshToken ? safeStorage.encryptString(refreshToken).toString('base64') : '';
+  const refreshOrigin = refreshToken ? origin : '';
+  // Bind expiry to this origin only when known. An unparseable expiry clears
+  // the origin so it degrades gracefully instead of aborting the sign-in.
   const safeExpiry = Number.isSafeInteger(expiresAt) && expiresAt > 0 ? expiresAt : 0;
-  store.setHubTokenExpiry({ hubTokenExpiresAt: safeExpiry, hubTokenExpiryOrigin: safeExpiry ? origin : '' });
+  // One atomic commit so a partial flush can never pair a new ID token with a
+  // previous account's refresh token or expiry.
+  store._commitStateFields({
+    hubTokenEnc: enc,
+    hubTokenOrigin: origin,
+    hubTokenFingerprint: described.fingerprint,
+    hubRefreshEnc: refreshEnc,
+    hubRefreshOrigin: refreshOrigin,
+    hubTokenExpiresAt: safeExpiry,
+    hubTokenExpiryOrigin: safeExpiry ? origin : '',
+  });
   return described;
 }
 
@@ -634,8 +733,10 @@ ipfs.on('failure', error => note(error.message, 'error'));
 // large library do continuous metadata I/O. Poll stats frequently, but stat
 // files at most every 30 seconds unless transfer state actually changed.
 const ipfsTimer = setInterval(() => {
-  void ipfs.sampleStats();
-  void ipfs.sampleInventoryLazy();
+  try {
+    Promise.resolve(ipfs.sampleStats()).catch(() => {});
+    Promise.resolve(ipfs.sampleInventoryLazy()).catch(() => {});
+  } catch { /* a background stats poll must never trip fatal shutdown */ }
 }, 2000);
 let ipfsInventorySignature = '';
 ipfs.on('change', value => {
@@ -732,6 +833,7 @@ const sparkSetup = new SparkSetup({
   onProgress: event => push('spark:setup-progress', event),
 });
 const sparkTargetApprovals = new Map();
+const trustedSparkProbes = new Map();
 async function approveSparkTarget(input) {
   let key, label;
   if (input?.mode === 'ssh') {
@@ -1131,7 +1233,7 @@ function clearHfPersistRetry() {
 }
 function persistHf(records = hfDownloads) {
   const previous = store.state.hfDownloads;
-  store.state.hfDownloads = [...records.values()].slice(-10_000).map(({ controller, ...record }) => normalizeHfTransferRecord(record));
+  store.state.hfDownloads = [...records.values()].slice(-10_000).map(({ controller, ...record }) => normalizeHfRecord(record));
   try { store._flush(); clearHfPersistRetry(); }
   catch (error) { store.state.hfDownloads = previous; throw error; }
 }
@@ -1179,7 +1281,10 @@ async function hfRun(rec) {
   pushHfState();
   try {
     const credential = currentHfCredentialContext();
-    verifyHfTransferAuthorization(rec, rec.authorization, credential.generation);
+    const verifiedAuthorization = verifyHfTransferAuthorization(rec, rec.authorization, credential.generation);
+    if (verifiedAuthorization.sha256 !== undefined && verifiedAuthorization.sha256 !== (rec.sha256 || '')) {
+      throw new Error('The pinned Hugging Face file hash changed after native authorization. Review the download again.');
+    }
     const approvedToken = credential.token ?? undefined;
     const onProgress = p => {
       Object.assign(rec, p); rec.phase = p.phase || 'downloading';
@@ -1650,7 +1755,11 @@ function startEngine() {
         });
         if (res.moved) {
           record.path = path.dirname(res.dest);
-          move.destination = res.dest; move.phase = 'published'; delete move.staging; delete move.stagingIdentity;
+          move.destination = res.dest; move.phase = 'published';
+          if (res.stagingCleanupRequired && typeof res.staging === 'string') {
+            move.staging = res.staging;
+            if (res.stagingIdentity) move.stagingIdentity = res.stagingIdentity;
+          } else { delete move.staging; delete move.stagingIdentity; }
           pendingCompletionRecords.set(t.infoHash, structuredClone(record));
           persistCompletionRecovery();
           recordInventory(() => inventory.registerTorrent({ ...t, path: record.path, dataPath: res.dest }), t.name);
@@ -1698,8 +1807,9 @@ function startEngine() {
     }
   }
 
-  const saved = [...(store.state.transfers ?? [])];
-  const savedByHash = new Map(saved.filter(item => item && typeof item === 'object').map(item => [item.infohash, item]));
+  const saved = (Array.isArray(store.state.transfers) ? store.state.transfers : [])
+    .filter(item => item && typeof item === 'object' && !Array.isArray(item) && typeof item.infohash === 'string');
+  const savedByHash = new Map(saved.map(item => [item.infohash, item]));
   const blockedCompletionRestores = new Set();
   const deferredCompletionRestores = new Set();
   for (const [infoHash, move] of completionMoves) {
@@ -1763,6 +1873,19 @@ function startEngine() {
     }
 
     let recovery = completionRecoveryDisposition(move, { sourceState, destinationState, recoveredPublishedFile });
+    // A published move whose staging cleanup failed is retried here only when
+    // both the recorded staging identity and the published destination identity
+    // still match, so cleanup can never remove a replaced copy.
+    if (recovery.published && move.staging && move.stagingIdentity) {
+      const liveStaging = safeCompletionPathState(move.staging);
+      const liveDestination = safeCompletionPathState(move.destination);
+      if (liveStaging.state === 'present' && sameCompletionIdentity(liveStaging.identity, move.stagingIdentity)
+        && liveDestination.state === 'present' && sameCompletionIdentity(liveDestination.identity, move.destinationIdentity)) {
+        try {
+          if (removeOwnedCompletionPathSync(move.staging, move.stagingIdentity)) { delete move.staging; delete move.stagingIdentity; }
+        } catch (error) { note(`Could not clean the staged copy after publication: ${error.message}`, 'warn'); }
+      }
+    }
     if (recovery.published) {
       // A live hard-link is sufficient proof even if the crash happened just
       // before onDestinationCreated journaled its inode. Persist that proof
@@ -1882,13 +2005,23 @@ function startEngine() {
       continue;
     }
     withTransferMutation(async () => {
+      // Content-based origin check for library/shared folders (the cached
+      // shared: lookup is a no-op for paths without an inventory row).
+      const libraryOrigin = await checkLocalPathOrigin(item.path, null, { id: 'shared:' + item.infohash });
+      if (libraryOrigin) {
+        try { origins.save('shared:' + item.infohash, libraryOrigin); } catch { /* best effort */ }
+      }
+      if (originBlocksSharing(libraryOrigin)) {
+        note(`${item.name} was not re-shared: its origin check blocked sharing.`, 'warn');
+        return;
+      }
       await engine.seed(item.path, { name: item.name, inventoryId: 'shared:' + item.infohash, announce: extraTrackers() });
       commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
     }).catch(err => note(`Could not resume seeding ${item.name}: ${err.message}`, 'warn'));
   }
   for (const item of store.state.hfDownloads ?? []) {
     try {
-      const rec = normalizeHfTransferRecord(item, { forRestore: true, defaultPeerDeviceId: devices.selectedId });
+      const rec = normalizeHfRecord(item, { forRestore: true, defaultPeerDeviceId: devices.selectedId });
       if (rec.status === 'cancelled') { rec.status = 'paused'; rec.cancelled = false; }
       if (rec.status === 'queued') { rec.cancelled = false; hfQueue.push(rec); }
       hfDownloads.set(rec.id, rec);
@@ -2091,6 +2224,8 @@ handle('aeon:integrity-scan', async ({ id, upstream = true } = {}) => {
     const pathsOverlap = (a, b) => { const x = normKey(a), y = normKey(b); return x === y || x.startsWith(y + path.sep) || y.startsWith(x + path.sep); };
     if (id.startsWith('ipfs:')) {
       try { await ipfs.sharing(id, false); revoked = true; } catch { /* not published */ }
+      const hadTwin = engine.list().some(t => t.inventoryId === id && !t.paused && (t.seeding || t.explicitShare || t.done));
+      try { await setTorrentTwin(id, false); if (hadTwin) revoked = true; } catch { /* no BitTorrent twin */ }
     }
     if (root) {
       siblings.add(folderIntegrityId(root));
@@ -2110,12 +2245,12 @@ handle('aeon:integrity-scan', async ({ id, upstream = true } = {}) => {
       for (const t of engine.list()) {
         if (!t.dataPath || !pathsOverlap(t.dataPath, root)) continue;
         siblings.add('torrent:' + t.infoHash);
-        if (t.inventoryId) continue; // revoked via its inventory/shared row above
-        if (t.seeding || t.explicitShare) {
-          // Unregistered explicit share: revoke at the engine level.
+        // Revoke EVERY overlapping torrent, including BitTorrent twins
+        // (inventoryId set) and orphans whose inventory row is gone.
+        if (t.seeding || t.explicitShare || t.inventoryId) {
           try {
             await withTransferMutation(async () => {
-              await engine.setSharing(t.infoHash, false);
+              await engine.setSessionIntent(t.infoHash, { paused: true, explicitShare: false });
               commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
             });
             revoked = true;
@@ -2149,7 +2284,7 @@ handle('aeon:open', async ({ deviceId, tool } = {}) => {
   if (!devices.isApprovalCurrent(approved)) throw new Error('The device changed during review.');
   await shell.openExternal(url); return true;
 });
-handle('app:state', () => currentState());
+handle('app:state', () => { flushPendingAuthUrls(); return currentState(); });
 const modelarkHolds = new ModelArkHoldTracker();
 function requireModelark() {
   const settings = store.getSettings();
@@ -2266,7 +2401,7 @@ handle('updates:download', () => {
   if (!updateDownloadUrl) throw new Error('Public beta downloads are unavailable right now.');
   return openExternal(updateDownloadUrl);
 });
-handle('privacy:status', () => privacy.status());
+handle('privacy:status', () => { flushPendingAuthUrls(); return privacy.status(); });
 handle('privacy:documents', () => legalDocuments);
 handle('privacy:accept', async value => {
   const status = privacy.status();
@@ -2279,6 +2414,7 @@ handle('privacy:accept', async value => {
   if (JSON.stringify(privacy.consent) !== before) throw new Error('Privacy choices changed during review. Review the current notices again.');
   privacy.accept(value);
   startRuntime();
+  flushPendingAuthUrls();
   return { ...privacy.status(), cancelled: false };
 });
 handle('privacy:quit', () => { app.quit(); return true; });
@@ -2298,9 +2434,7 @@ handle('clipboard:write', async value => {
 });
 handle('app:sources', () => {
   sourceListenerReady = true;
-  for (const authUrl of pendingAuthUrls.splice(0)) {
-    completeDesktopAuthUrl(authUrl).catch((err) => push('hub:auth-status', { status: 'error', message: err.message }));
-  }
+  flushPendingAuthUrls();
   for (const payload of pendingNotices.splice(0)) push('engine:notice', payload);
   return pendingSources.deliverNext();
 });
@@ -2383,7 +2517,20 @@ handle('spark:connect', async host => {
 handle('spark:setup-probe', async request => {
   const { input, binding } = resolveSparkSetupProbe(request);
   if (!await approveSparkTarget(input)) return { cancelled: true };
-  const result = await sparkSetup.probe(input, binding);
+  // Strip any renderer-supplied trustFingerprint on the initial probe so the
+  // native SSH-fingerprint review cannot be bypassed by re-calling with the
+  // fingerprint returned from an earlier probe. Only a fingerprint trusted in
+  // this main process (short-lived, single-use) may complete a probe.
+  const trustKey = input?.mode === 'password' ? `direct\0${input.username}@${input.host}:${input.port}` : `ssh\0${input?.host || ''}`;
+  const pendingTrust = trustedSparkProbes.get(trustKey);
+  const suppliedFingerprint = typeof input?.trustFingerprint === 'string' ? input.trustFingerprint : '';
+  let probeInput = input;
+  if (input?.mode === 'password' && !binding) {
+    const reuse = pendingTrust && pendingTrust.expiresAt > Date.now() && suppliedFingerprint === pendingTrust.fingerprint;
+    if (reuse) trustedSparkProbes.delete(trustKey);
+    else probeInput = { ...input, trustFingerprint: undefined };
+  }
+  const result = await sparkSetup.probe(probeInput, binding);
   if (binding && result.stage === 'trust') throw new Error('The device SSH identity changed. Verify the device and pair it again before changing storage.');
   if (result.stage !== 'trust') return result;
   const trust = await showReview({
@@ -2393,7 +2540,14 @@ handle('spark:setup-probe', async request => {
     detail: `${exactReviewDetails({ endpoint: input.host, fingerprint: result.fingerprint })}\n\nVerify this exact fingerprint belongs to the device. FrostByte will send the password only after you trust it.`,
   });
   if (trust.response !== 1) return { cancelled: true };
-  return sparkSetup.probe({ ...input, trustFingerprint: result.fingerprint });
+  const trustedResult = await sparkSetup.probe({ ...probeInput, trustFingerprint: result.fingerprint }, binding);
+  if (!binding && input?.mode === 'password' && trustedResult?.stage !== 'trust') {
+    const now = Date.now();
+    for (const [key, value] of trustedSparkProbes) if (value.expiresAt <= now) trustedSparkProbes.delete(key);
+    if (trustedSparkProbes.size >= 32) trustedSparkProbes.delete(trustedSparkProbes.keys().next().value);
+    trustedSparkProbes.set(trustKey, { fingerprint: result.fingerprint, expiresAt: now + 2 * 60 * 1000 });
+  }
+  return trustedResult;
 });
 handle('spark:setup-install', async request => {
   if (!await confirmCompanionChange(request?.sessionId, 'install', request?.downloadDir)) return { cancelled: true };
@@ -2530,6 +2684,9 @@ async function controlSpark(action, id, root, deviceId = devices.selectedId, opt
       || !current.storage?.some(item => item.available && item.path === root)) {
       throw new Error('The device or storage folder changed during review. Review sharing again.');
     }
+    // Mirror the local origin/integrity gates as far as main can see them.
+    const remoteSeedPath = path.posix.join(root, id === '.' ? '' : id.replaceAll('\\', '/'));
+    assertSparkSharingGates(null, { sharePath: remoteSeedPath });
     profile = sparkProfile(deviceId);
   }
   if (action === 'hf:resume') return resumeRemoteHf([id], deviceId);
@@ -2677,7 +2834,7 @@ const shareLinks = new ShareLinks({ store, resolve: localLinkManifest });
 registerShareExport({ handle, state: currentState, store, inventory, dialog, review: showReview, links: shareLinks, resolve: localLinkManifest });
 const publishing = new PublishingService({ store, protection: safeStorage, resolve: localLinkManifest, inventory, sessions: () => engine?.sessions() || [], review: showReview, dialog, state: currentState, handle,
   sharedCid: files => ipfs.sharedCid(collectionFiles(files)) });
-const removeLocalItem = ({ device, id, deleteFiles = false, expectedFiles }) => itemJob(`${device}:local:${id}`, async () => {
+const removeLocalItem = ({ device, id, deleteFiles = false, expectedFiles }) => itemJob(`${device}:item:${id}`, async () => {
   if (device !== 'local') throw new Error('Remote file deletion is not available in this Mac-first build.');
   if (typeof deleteFiles !== 'boolean') throw new Error('Choose whether to keep or delete the downloaded files.');
   const entry = localItem(id);
@@ -2726,7 +2883,7 @@ const removeLocalItem = ({ device, id, deleteFiles = false, expectedFiles }) => 
   }
   inventory.deleteFiles(deletionPlan, { forget: false });
   entryLifecycle.step(operation, 'files-complete');
-  const terminalHf = entryLifecycle.finish(operation, inventory, [...hfDownloads.values()].map(record => normalizeHfTransferRecord(record)));
+  const terminalHf = entryLifecycle.finish(operation, inventory, [...hfDownloads.values()].map(record => normalizeHfRecord(record)));
   hfDownloads.clear();
   for (const record of terminalHf) hfDownloads.set(record.id, record);
   } catch (error) {
@@ -2754,7 +2911,7 @@ handle('item:remove', async request => {
   entryLifecycle.hide({ ...entry, device: 'spark', deviceId });
   await sparkStatusWithInventory({ force: true, deviceId }); return { state: currentState() };
 });
-const changeItemSharing = ({ device, deviceId = devices.selectedId, id, enabled }) => itemJob(`${device}:${deviceId}:${id}`, async () => {
+const changeItemSharing = ({ device, deviceId = devices.selectedId, id, enabled }) => itemJob(`${device}:item:${id}`, async () => {
   if (typeof enabled !== 'boolean') throw new Error('Choose whether sharing is on or off.');
   if (device === 'spark') {
     let profile;
@@ -2785,6 +2942,7 @@ const changeItemSharing = ({ device, deviceId = devices.selectedId, id, enabled 
       if (!devices.isApprovalCurrent(deviceApproval) || reviewedIdentity !== entryIdentity) {
         throw new Error('The device item changed during review. Review sharing again.');
       }
+      assertSparkSharingGates(id, { sharePath: reviewedEntry?.path || entry.path });
       profile = sparkProfile(deviceId);
     }
     await sparkRequest(profile || sparkProfile(deviceId), { action: 'inventory:sharing', id, enabled });
@@ -2803,8 +2961,9 @@ const changeItemSharing = ({ device, deviceId = devices.selectedId, id, enabled 
   };
   if (enabled) {
     if (entry.available === false) throw new Error('Reconnect storage or restore the missing files before sharing.');
-    if (originBlocksSharing(await origins.ensure(id))) throw new Error(ORIGIN_SHARE_BLOCKED);
-    if (integrityBlocksSharing(await integrity.ensure(id))) throw new Error(INTEGRITY_SHARE_BLOCKED);
+    // Covers inventory ids plus shared:/library folders (including their own
+    // AEON model-card.json origin statement) and a content integrity scan.
+    await assertLocalPathSharingAllowed(entry.path, { id });
     if ([...hfDownloads.values()].some(record => ['active', 'queued'].includes(record.status) && (record.dest === entry.path || record.dest.startsWith(entry.path + path.sep)))) throw new Error('Finish downloads in this model before sharing it.');
     if (!live.some(torrent => torrent.seeding) && !await confirmShare({ name: entry.name, location: entry.path })) {
       return { cancelled: true, state: currentState() };
@@ -2964,9 +3123,8 @@ async function authorizedTorrentSource(request, { consume = false, action = 'dow
   const normalized = normalizeSource(source);
   const infoHash = extractInfoHash(normalized);
   if (!infoHash && /\.torrent$/i.test(normalized.trim())) {
-    if (consume) pathCapabilities.consume(capability, normalized, 'torrent');
-    else pathCapabilities.verify(capability, normalized, 'torrent');
-    return { source: normalized, infoHash: null };
+    pathCapabilities.verify(capability, normalized, 'torrent');
+    return { source: normalized, infoHash: null, sourceCapability: consume ? capability : undefined };
   }
   const catalogTrusted = catalogTrustsInfoHash(infoHash);
   const reviewed = torrentDiscoveryAuthorizations.has(infoHash, action);
@@ -3002,13 +3160,18 @@ handle('torrent:add', async (source, options = {}) => {
   if (options.target === 'spark') {
     const metadata = !extractInfoHash(src) && /\.torrent$/i.test(src.trim()) ? (await readTorrent(src)).toString('base64') : undefined;
     const torrent = await sparkRequest(sparkProfile(options.deviceId), { action: 'torrent:add', source: metadata ? undefined : src, metadata, selectedPaths, destination: options.destination, kind: options.kind });
+    if (authorization.sourceCapability) pathCapabilities.consume(authorization.sourceCapability, src, 'torrent');
     return { torrent, remote: true, state: currentState() };
   }
   const localSource = !extractInfoHash(src) && /\.torrent$/i.test(src.trim()) ? await readTorrent(src) : src;
   let destination = store.getSettings().downloadDir;
+  let destinationCapability = null;
   if (typeof options.destination === 'string' && path.isAbsolute(options.destination)) {
     const requested = path.resolve(options.destination);
-    if (requested !== path.resolve(destination)) pathCapabilities.consume(options.destinationCapability, requested, 'save');
+    if (requested !== path.resolve(destination)) {
+      destinationCapability = options.destinationCapability;
+      pathCapabilities.verify(destinationCapability, requested, 'save');
+    }
     destination = requested;
   }
   const hfWebSeed = options.hfWebSeed ? validateHfWebSeedSpec(options.hfWebSeed) : undefined;
@@ -3020,7 +3183,7 @@ handle('torrent:add', async (source, options = {}) => {
         selectedPaths,
         kind: options.kind,
         announce: extraTrackers(),
-        ...(hfWebSeed ? { hfWebSeed } : {}),
+        ...(hfWebSeed ? { hfWebSeed, hfWebSeedToken: hfTokenGet() ?? undefined } : {}),
       });
       commitTransferIntent(store, transferSessionRecords(), completionMoveRecords());
       return added;
@@ -3032,6 +3195,8 @@ handle('torrent:add', async (source, options = {}) => {
       throw error;
     }
   });
+  if (authorization.sourceCapability) pathCapabilities.consume(authorization.sourceCapability, src, 'torrent');
+  if (destinationCapability) pathCapabilities.consume(destinationCapability, destination, 'save');
   enforceQueue().catch(() => {});
   return { torrent: t, state: currentState() };
 });
@@ -3062,6 +3227,15 @@ handle('torrent:resume', async (rawInfoHash) => {
     for (const id of gateIds) {
       if (originBlocksSharing(origins.get(id))) throw new Error(ORIGIN_SHARE_BLOCKED);
       if (integrityBlocksSharing(integrity.get(id))) throw new Error(INTEGRITY_SHARE_BLOCKED);
+    }
+    // Library-shared folders have no inventory row, so evaluate the folder's
+    // own AEON card directly (and cache it under shared: for next time).
+    if (resuming.dataPath) {
+      const origin = await checkLocalPathOrigin(resuming.dataPath, null, { id: resuming.inventoryId?.startsWith('shared:') ? resuming.inventoryId : null });
+      if (origin && resuming.inventoryId?.startsWith('shared:')) {
+        try { origins.save(resuming.inventoryId, origin); } catch { /* best effort */ }
+      }
+      if (originBlocksSharing(origin)) throw new Error(ORIGIN_SHARE_BLOCKED);
     }
   }
   try {
@@ -3112,6 +3286,15 @@ async function shareLocalFolder({ targetPath, name, remember = true, pathCapabil
   if (!p) return { cancelled: true };
   const recordedItems = inventory.list({ refresh: true });
   if (recordedItems.some(item => sameLocalPath(item.path, p) && originBlocksSharing(origins.get(item.id)))) throw new Error(ORIGIN_SHARE_BLOCKED);
+  // Origin gate for shared/library folders and unknown paths: OriginRegistry
+  // cannot resolve non-inventory ids, so check the folder's own AEON card.
+  const sharedAtPathForOrigin = store.getLibrary().find(item => sameLocalPath(item.path, p));
+  const originCacheId = sharedAtPathForOrigin ? 'shared:' + sharedAtPathForOrigin.infohash : (recordedItems.find(item => sameLocalPath(item.path, p))?.id || null);
+  const originAtPath = await checkLocalPathOrigin(p, null, { id: originCacheId });
+  if (sharedAtPathForOrigin && originAtPath) {
+    try { origins.save('shared:' + sharedAtPathForOrigin.infohash, originAtPath); } catch { /* best effort */ }
+  }
+  if (originBlocksSharing(originAtPath)) throw new Error(ORIGIN_SHARE_BLOCKED);
   // Integrity gate for anything already known at this path — recorded download,
   // discovered model, or previously shared folder. Scanned before the review
   // dialog so a risky copy is refused without prompting. Unknown paths are left
@@ -3151,8 +3334,12 @@ async function shareLocalFolder({ targetPath, name, remember = true, pathCapabil
   const known = store.getLibrary().some(item => sameLocalPath(item?.path, p))
     || recordedItems.some(item => sameLocalPath(item?.path, p)) || recordedHfFile || Boolean(scanned);
   if (targetPath && !known) pathCapabilities.verify(pathCapability, p, 'seed');
-  if (!await confirmShare({ name: name || path.basename(p), location: p })) return { cancelled: true, state: currentState() };
-  if (targetPath && !known) pathCapabilities.consume(pathCapability, p, 'seed');
+  const ownedForReview = recordedItems.find(item => sameLocalPath(item.path, p));
+  const reviewSeededName = ownedForReview?.source === 'hf' && ownedForReview.repoId
+    ? canonicalTorrentName({ repoId: ownedForReview.repoId, fallbackName: ownedForReview.name })
+    : path.basename(p);
+  if (!await confirmShare({ name: reviewSeededName, location: p })) return { cancelled: true, state: currentState() };
+  if (targetPath && !known) pathCapabilities.verify(pathCapability, p, 'seed');
   if (scanned && JSON.stringify(modelLibrary.entry(scanId)) !== scanIdentity) throw new Error('The discovered model changed during review. Scan it again.');
   if (scanned && integrityBlocksSharing(await integrity.ensure(scanId))) throw new Error(INTEGRITY_SHARE_BLOCKED);
   // TOCTOU (round-2 N8): the review dialog can stay open while the folder
@@ -3197,7 +3384,6 @@ async function shareLocalFolder({ targetPath, name, remember = true, pathCapabil
     try {
       const ownedHf = owned?.source === 'hf' && Boolean(owned.repoId);
       seeded = await engine.seed(p, {
-        name: name || path.basename(p),
         announce: extraTrackers(),
         ...(owned ? { inventoryId: owned.id, files: inventory.shareManifest(owned.id).files } : scanManifest ? { files: scanManifest.files } : {}),
         ...(ownedHf ? { canonical: true, canonicalName: canonicalTorrentName({ repoId: owned.repoId, fallbackName: owned.name }) } : {}),
@@ -3216,6 +3402,7 @@ async function shareLocalFolder({ targetPath, name, remember = true, pathCapabil
       throw error;
     }
   });
+  if (targetPath && !known) pathCapabilities.consume(pathCapability, p, 'seed');
   recordInventory(() => inventory.registerTorrent(t), t.name);
   note(`Now sharing ${t.name}.`);
   return { torrent: t, state: currentState() };
@@ -3233,7 +3420,7 @@ handle('library:import-folder', async () => {
     properties: ['openDirectory'],
   });
   if (pick.canceled || !pick.filePaths?.[0]) return { cancelled: true };
-  return modelLibrary.importLocalFolder(pick.filePaths[0], { name: store.getLocalDevice()?.name || 'This computer' });
+  return modelLibrary.importLocalFolder(pick.filePaths[0], { name: localDevice?.name || 'This computer' });
 });
 const setDiscoveredSharing = ({ id, enabled } = {}) => itemJob(`scan:${id}`, async () => {
   if (typeof enabled !== 'boolean') throw new Error('Choose whether sharing is on or off.');
@@ -3281,6 +3468,17 @@ registerLibraryBatch({ handle, resolve: knownEntry,
 handle('library:unseed', async ({ infoHash }) => {
   await withTransferMutation(() => settleTorrentRemoval({ engine, store, infoHash, pendingCompletionRecords,
     completionMoves, transferSessionRecords, completionMoveRecords }));
+  // Stop a second-network share (IPFS mirror or BitTorrent twin) for the same
+  // item so "Stop sharing" does not leave an IPFS publisher serving the files.
+  const stopIds = new Set([`torrent:${infoHash}`, `shared:${infoHash}`]);
+  const owned = inventory.list({ refresh: true }).filter(item => item.infoHash === infoHash);
+  for (const row of owned) stopIds.add(row.id);
+  for (const id of stopIds) {
+    try { await followSharing(id, false); } catch { /* no second network */ }
+  }
+  for (const row of owned) {
+    try { await ipfs.forgetMirror(row.id); } catch { /* no mirror */ }
+  }
   return currentState();
 });
 
@@ -3338,11 +3536,14 @@ handle('settings:set', (patch, capabilities = {}) => settingsMutations.run(async
     if (approval.response !== 1) return { cancelled: true, state: currentState() };
     if (JSON.stringify(store.getSettings()) !== JSON.stringify(prev)) throw new Error('Settings changed during review. Review this change again.');
   }
+  const pendingCapabilities = [];
   if (Object.hasOwn(patch ?? {}, 'downloadDir') && !sameLocalPath(patch.downloadDir, prev.downloadDir)) {
-    pathCapabilities.consume(capabilities.downloadDir, patch.downloadDir, 'save');
+    pathCapabilities.verify(capabilities.downloadDir, patch.downloadDir, 'save');
+    pendingCapabilities.push([capabilities.downloadDir, patch.downloadDir, 'save']);
   }
   if (patch?.completedDir && !sameLocalPath(patch.completedDir, prev.completedDir || prev.downloadDir)) {
-    pathCapabilities.consume(capabilities.completedDir, patch.completedDir, 'completed');
+    pathCapabilities.verify(capabilities.completedDir, patch.completedDir, 'completed');
+    pendingCapabilities.push([capabilities.completedDir, patch.completedDir, 'completed']);
   }
   const changesLoginItem = typeof patch?.openAtLogin === 'boolean' && patch.openAtLogin !== prev.openAtLogin;
   if (changesLoginItem) {
@@ -3399,6 +3600,7 @@ handle('settings:set', (patch, capabilities = {}) => settingsMutations.run(async
     }
     throw error;
   }
+  for (const [capability, target, purpose] of pendingCapabilities) pathCapabilities.consume(capability, target, purpose);
   if (next.autoCheckUpdates && !prev.autoCheckUpdates) updates.check({ automatic: true }).catch(() => {});
   return currentState();
 }));
@@ -3622,8 +3824,7 @@ handle('model:benchmark', async ({ id, promptTokens, genTokens, gpuLayers } = {}
   llamaBench.deviceName = localDevice?.name || 'This computer';
   const result = await llamaBench.run({ targetPath: target.path, allowedFiles: target.files, promptTokens, genTokens, gpuLayers });
   const next = trimBenchmarks({ ...(store.state.benchmarks || {}), [id]: result });
-  store.state.benchmarks = next;
-  store.saveState();
+  store._commitStateFields({ benchmarks: next });
   push('state:changed', currentState());
   return result;
 });
@@ -3665,8 +3866,7 @@ handle('runner:export:lmstudio', async ({ id } = {}) => {
   });
   if (approval.response !== 1) return { cancelled: true };
   const record = await exportToLmStudio({ targetPath: target.path, allowedFiles: target.files, repoId: target.repoId, modelName: target.name });
-  store.state.runnerExports = { ...(store.state.runnerExports || {}), [id]: record };
-  store.saveState();
+  store._commitStateFields({ runnerExports: { ...(store.state.runnerExports || {}), [id]: record } });
   push('state:changed', currentState());
   return { ...record, cancelled: false };
 });
@@ -3676,8 +3876,7 @@ handle('runner:unlink', async ({ id } = {}) => {
   const result = unlinkLmStudioExport(existing);
   const next = { ...(store.state.runnerExports || {}) };
   delete next[id];
-  store.state.runnerExports = next;
-  store.saveState();
+  store._commitStateFields({ runnerExports: next });
   push('state:changed', currentState());
   return result;
 });
@@ -3735,14 +3934,12 @@ handle('model:verify-quant', async ({ id, runLiveSmoke = true } = {}) => {
   const nextAtt = { ...(store.state.attestations || {}), [id]: result };
   // Bound persisted attestations to 500 newest records
   const entries = Object.entries(nextAtt);
-  if (entries.length > 500) {
-    entries.sort((a, b) => Date.parse(b[1]?.createdAt || 0) - Date.parse(a[1]?.createdAt || 0));
-    store.state.attestations = Object.fromEntries(entries.slice(0, 500));
-  } else {
-    store.state.attestations = nextAtt;
-  }
+  const attestations = entries.length > 500
+    ? Object.fromEntries(entries.sort((a, b) => Date.parse(b[1]?.createdAt || 0) - Date.parse(a[1]?.createdAt || 0)).slice(0, 500))
+    : nextAtt;
+  const statePatch = { attestations };
   if (result.genTokPerSec != null || result.promptTokPerSec != null) {
-    store.state.benchmarks = trimBenchmarks({
+    statePatch.benchmarks = trimBenchmarks({
       ...(store.state.benchmarks || {}),
       [id]: {
         promptTokPerSec: result.promptTokPerSec,
@@ -3757,7 +3954,7 @@ handle('model:verify-quant', async ({ id, runLiveSmoke = true } = {}) => {
       },
     });
   }
-  store.saveState();
+  store._commitStateFields(statePatch);
   preservation.recordWireEvent({
     kind: 'attestation',
     title: target.name,
@@ -3776,8 +3973,11 @@ handle('attestation:import', async ({ id, envelope } = {}) => {
   let expectedSha256 = '';
   try {
     const stat = fs.lstatSync(target.path);
-    if (stat.isFile()) expectedSha256 = await hashSingleFile(target.path);
-  } catch { /* directory models match via envelope sha256 if file check omitted */ }
+    const primary = stat.isFile() ? target.path : resolvePrimaryGguf(target.path, target.files).path;
+    expectedSha256 = await hashSingleFile(primary);
+  } catch (error) {
+    throw new Error(`Could not resolve the model's primary weight file to bind this attestation: ${error.message}`);
+  }
   const verified = verifyAttestationEnvelope(envelope, { expectedSha256 });
   if (!verified.valid) throw new Error(verified.reason || 'Attestation verification failed.');
   const record = {
@@ -3788,8 +3988,7 @@ handle('attestation:import', async ({ id, envelope } = {}) => {
     importedAt: Date.now(),
     summary: verified.reason,
   };
-  store.state.attestations = { ...(store.state.attestations || {}), [id]: record };
-  store.saveState();
+  store._commitStateFields({ attestations: { ...(store.state.attestations || {}), [id]: record } });
   push('state:changed', currentState());
   return record;
 });
@@ -3831,12 +4030,17 @@ handle('seedbox:prepare', async ({ id, repoId = '', revision = '', license = '' 
   const target = resolveLocalModelTarget(id);
   if (!target) throw new Error('That model is not available on this computer.');
   const targetDir = fs.lstatSync(target.path).isDirectory() ? target.path : path.dirname(target.path);
+  const cleanRepoId = String(repoId || target.repoId || '');
+  const cleanRevision = String(revision || target.revision || '');
+  if (cleanRepoId) validateHfRepoId(cleanRepoId);
+  if (cleanRevision && !/^[A-Za-z0-9._-]{1,80}$/.test(cleanRevision)) throw new Error('The release revision is not valid.');
+  if (typeof license !== 'string' || /[\x00-\x1f\x7f]/.test(license)) throw new Error('The license text contains invalid characters.');
   const kit = await prepareLabSeedboxKit({
     targetDir,
-    repoId: repoId || target.repoId || '',
-    revision: revision || target.revision || '',
+    repoId: cleanRepoId,
+    revision: cleanRevision,
     orgName: governance.getPolicy().orgName || '',
-    license,
+    license: license.slice(0, 80),
   });
   governance.record({
     event: 'seedbox.prepared',
@@ -3974,7 +4178,7 @@ handle('hf:download', async ({ repoId, revision, files, source = 'hf', peerDevic
       dest,
       baseDir: base,
       total: Number(f.size) || 0,
-      sha256: f.sha256 || null,
+      sha256: /^[a-f0-9]{64}$/i.test(String(f.sha256 || '')) ? String(f.sha256).toLowerCase() : null,
       downloaded: 0,
       speedBps: 0,
       etaMs: 0,
@@ -4020,7 +4224,7 @@ handle('hf:download', async ({ repoId, revision, files, source = 'hf', peerDevic
     throw new Error('The Hugging Face download changed during review. Review the current request again.');
   }
   for (const record of queued) {
-    record.authorization = hfTransferAuthorization(authorization, { path: record.filePath, size: record.total });
+    record.authorization = { ...hfTransferAuthorization(authorization, { path: record.filePath, size: record.total }), sha256: record.sha256 || '' };
   }
   // Commit the durable queue before exposing it to the worker. A failed state
   // write must not leave an RPC-rejected download parked in memory.
@@ -4063,7 +4267,7 @@ async function resumeLocalHf(ids) {
   const resumed = records.map(record => {
     clearHfRetryTimer(record.id);
     return { ...record, retryCount: 0, pauseRequested: false, cancelled: false,
-      error: '', status: 'queued', authorization: hfTransferAuthorization(authorization, { path: record.filePath, size: record.total }) };
+      error: '', status: 'queued', authorization: { ...hfTransferAuthorization(authorization, { path: record.filePath, size: record.total }), sha256: record.sha256 || '' } };
   });
   const nextDownloads = new Map(hfDownloads);
   for (const record of resumed) nextDownloads.set(record.id, record);
@@ -4111,7 +4315,8 @@ handle('hf:remove', async ({ ids } = {}) => {
     throw new Error('Pause or cancel active downloads before removing their transfer records.');
   }
   const partials = records.filter(record => record.status !== 'done');
-  let removePartials = false, plans;
+  let removePartials = false, plans, partialCleanupError = null;
+  let retainedRows = store.state.retainedHf || [];
   if (partials.length) {
     // A missing/unmounted drive must not prevent keeping recoverable history.
     let cleanupError;
@@ -4122,18 +4327,27 @@ handle('hf:remove', async ({ ids } = {}) => {
     if (approval.response === 0) return { cancelled: true };
     removePartials = approval.response === 2;
     if (records.some(row => hfDownloads.get(row.id) !== row || ['active', 'queued'].includes(row.status))) throw new Error('A transfer changed during review. Pause and review again.');
-    const retained = (store.state.retainedHf || []).filter(row => !selected.has(row.id));
-    if (retained.length + partials.length > 10000) throw new Error('Restore or clean retained downloads before removing more.');
-    store._commitStateFields({ retainedHf: [...retained, ...partials.map(row => normalizeHfTransferRecord({ ...row, status: 'paused', cancelled: false }))] });
-    if (removePartials) deleteHfPartials(plans);
+    if (retainedRows.filter(row => !selected.has(row.id)).length + partials.length > 10000) throw new Error('Restore or clean retained downloads before removing more.');
+    // Delete partials before the single atomic state commit. If cleanup fails,
+    // keep resumable history for every partial (never duplicate rows).
+    if (removePartials) {
+      try { deleteHfPartials(plans); }
+      catch (error) { removePartials = false; partialCleanupError = error; }
+    }
+    retainedRows = [...retainedRows.filter(row => !selected.has(row.id)),
+      ...partials.map(row => normalizeHfRecord({ ...row, status: 'paused', cancelled: false }))];
   }
-  inventory.migrateHf(records);
   const nextDownloads = new Map(hfDownloads);
   for (const id of selected) nextDownloads.delete(id);
-  store._commitStateFields({ hfDownloads: [...nextDownloads.values()].map(row => normalizeHfTransferRecord(row)),
-    retainedHf: (store.state.retainedHf || []).filter(row => !removePartials || !selected.has(row.id)) });
+  store._commitStateFields({
+    hfDownloads: [...nextDownloads.values()].map(row => normalizeHfRecord(row)),
+    retainedHf: retainedRows.filter(row => !removePartials || !selected.has(row.id)),
+  });
+  try { inventory.migrateHf(records); }
+  catch (error) { note(`Inventory reconciliation after removing transfers needs retry: ${error.message}`, 'warn'); }
   hfDownloads.clear();
   for (const [id, record] of nextDownloads) hfDownloads.set(id, record);
+  if (partialCleanupError) note(`Some partial files were kept for you to clean up later: ${partialCleanupError.message}`, 'warn');
   pushHfState();
   return true;
 });
@@ -4142,10 +4356,10 @@ handle('hf:restore-retained', async ({ id, deviceId }) => {
   if (deviceId) { await sparkRequest(sparkProfile(deviceId), { action: 'hf:restore', id }); await sparkStatusWithInventory({ force: true, deviceId }); return currentState(); }
   const saved = (store.state.retainedHf || []).find(row => row.id === id);
   if (!saved) throw new Error('This retained transfer is no longer available.');
-  const record = normalizeHfTransferRecord({ ...saved, status: 'paused', cancelled: false }, { forRestore: true });
+  const record = normalizeHfRecord({ ...saved, status: 'paused', cancelled: false }, { forRestore: true });
   if (hfDownloads.has(id)) throw new Error('This transfer is already present.');
   const next = new Map(hfDownloads); next.set(id, record);
-  store._commitStateFields({ hfDownloads: [...next.values()].map(row => normalizeHfTransferRecord(row)), retainedHf: store.state.retainedHf.filter(row => row.id !== id) });
+  store._commitStateFields({ hfDownloads: [...next.values()].map(row => normalizeHfRecord(row)), retainedHf: store.state.retainedHf.filter(row => row.id !== id) });
   hfDownloads.set(id, record); pushHfState(); return currentState();
 });
 
@@ -4226,8 +4440,7 @@ function verifiedUpdateFeed(data) {
     );
   }
   if (!pinnedKey) {
-    store.state.pinnedHubFeedPubKey = data.feedPubKey.toLowerCase();
-    store.saveState();
+    store._commitStateFields({ pinnedHubFeedPubKey: data.feedPubKey.toLowerCase() });
   }
   const feed = normalizeUpdateFeed(data);
   if (!feed) throw refuse('Hub returned no usable update feed.', 'hub_bad_feed');
@@ -4304,8 +4517,40 @@ async function refreshVerifiedAccount(client) {
   return { account, entitlement };
 }
 
+const PROFILE_LOCALE_RE = /^[A-Za-z0-9_-]{2,35}$/;
+const PROFILE_TIMEZONE_RE = /^[A-Za-z0-9_+./-]{1,64}$/;
+function validateProfileLocaleField(key, raw) {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, value: '' };
+  if (typeof raw !== 'string' || raw.length > (key === 'locale' ? 35 : 64) || /[\x00-\x1f\x7f]/.test(raw)) {
+    return { ok: false, message: `${key === 'locale' ? 'Locale' : 'Timezone'} must be a short plain string.` };
+  }
+  if (!(key === 'locale' ? PROFILE_LOCALE_RE : PROFILE_TIMEZONE_RE).test(raw)) {
+    return { ok: false, message: `${key === 'locale' ? 'Locale' : 'Timezone'} is not valid.` };
+  }
+  return { ok: true, value: raw };
+}
+function validateProfilePreferencesField(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: {} };
+  if (typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, message: 'Preferences must be a plain object.' };
+  let json;
+  try { json = JSON.stringify(raw); } catch { return { ok: false, message: 'Preferences must be serializable.' }; }
+  if (!json || json.length > 4096) return { ok: false, message: 'Preferences are too large.' };
+  const walk = (value, depth) => {
+    if (depth > 4) return false;
+    if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return true;
+    if (Array.isArray(value)) return value.length <= 100 && value.every(item => walk(item, depth + 1));
+    if (typeof value === 'object') {
+      const keys = Object.keys(value);
+      return keys.length <= 64 && keys.every(key => key.length <= 64 && !/[\x00-\x1f\x7f]/.test(key) && walk(value[key], depth + 1));
+    }
+    return false;
+  };
+  if (!walk(raw, 0)) return { ok: false, message: 'Preferences contain unsupported values.' };
+  const clone = JSON.parse(json);
+  return { ok: true, value: clone };
+}
+
 async function accountClient(action) {
-  evictStaleTenantHubSession();
   const client = await hubClient({ authenticated: true }) || refuse(HUB_NOT_CONFIGURED_MESSAGE, 'hub_not_configured');
   if (!client.getToken()) throw refuse('Sign in to your FrostByte account first.', 'hub_unauthorized');
   if (!await reviewHub(client, action, { authenticated: true })) throw new HubRefusal('Hub request cancelled.', 'hub_cancelled');
@@ -4334,6 +4579,14 @@ handle('hub:update-me', async (patch) => {
       const check = validatePhotoUrl(patch.photoUrl);
       if (!check.ok) throw refuse(check.message, 'hub_bad_request');
       clean.photoUrl = check.photoUrl;
+    } else if (key === 'locale' || key === 'timezone') {
+      const check = validateProfileLocaleField(key, patch[key]);
+      if (!check.ok) throw refuse(check.message, 'hub_bad_request');
+      clean[key] = check.value;
+    } else if (key === 'preferences') {
+      const check = validateProfilePreferencesField(patch.preferences);
+      if (!check.ok) throw refuse(check.message, 'hub_bad_request');
+      clean.preferences = check.value;
     } else {
       clean[key] = patch[key];
     }
@@ -4381,7 +4634,7 @@ handle('hub:bind-publisher', async () => {
   try {
     // Domain-separated bind frame: the Hub-supplied nonce is embedded, never
     // signed raw. A hostile Hub cannot smuggle other protocol payloads.
-    signature = publisher.signChallenge(publisher.bindChallengeMessage(keyCheck.pubKey, nonce));
+    signature = publisher.signChallenge(bindChallengeMessage(keyCheck.pubKey, nonce));
   }
   catch (err) { throw refuse(err.message || 'Could not sign the binding challenge.', 'hub_publisher_locked'); }
   const res = await client.bindPublisherKey({ pubKey: keyCheck.pubKey, challengeId, signature }).catch(hubErr);
@@ -4511,11 +4764,8 @@ function hubSessionPresent() {
   } catch { return false; }
 }
 
-// P3 home feed cache: 60s in-memory TTL + manual Refresh bypass (Gate P3:
-// app shows operator content within one feed TTL). Keyed by mode so the
-// signed-in following feed never serves the anonymous composition.
-const hubFeedCache = new Map();
-const HUB_FEED_TTL_MS = 60_000;
+// P3 home feed cache: 60s in-memory TTL + manual Refresh bypass. Keyed by
+// mode/limit/account generation (declared at module top).
 
 function validateFollowKey(pubkey) {
   if (typeof pubkey !== 'string' || !/^[a-f0-9]{64}$/i.test(pubkey)) throw refuse('Follow with a 64-character creator key.', 'hub_bad_request');
@@ -4525,11 +4775,15 @@ function validateFollowKey(pubkey) {
 handle('hub:feed', async (options = {}) => {
   const { limit, cursor, following, refresh } = options && typeof options === 'object' ? options : {};
   const mode = following ? 'following' : 'home';
-  if (!refresh) {
-    const cached = hubFeedCache.get(mode);
+  evictStaleTenantHubSession();
+  // Account generation is part of the cache key so a signed-out request can
+  // never reuse a cached authenticated feed, and a page-size change re-fetches.
+  const generation = mode === 'following' ? hubToken(HUB_API_BASE).generation : 'anonymous';
+  const cacheKey = `${mode}:${limit ?? ''}:${generation}`;
+  if (!refresh && !cursor) {
+    const cached = hubFeedCache.get(cacheKey);
     if (cached && Date.now() - cached.at < HUB_FEED_TTL_MS) return cached.data;
   }
-  evictStaleTenantHubSession();
   // Anonymous-readable; following=1 rides the session bearer (server refuses
   // API keys). When signed in, the home feed still works anonymously — the
   // renderer asks for following=1 explicitly.
@@ -4542,7 +4796,7 @@ handle('hub:feed', async (options = {}) => {
   const data = res.data;
   // Cache only first pages (cursors compose; caching mid-walk would strand
   // the client on a stale page).
-  if (!cursor) hubFeedCache.set(mode, { at: Date.now(), data });
+  if (!cursor) hubFeedCache.set(cacheKey, { at: Date.now(), data });
   return data;
 });
 handle('hub:announcements', async () => {
@@ -4567,7 +4821,7 @@ handle('hub:follow', async (pubkey) => {
     // unchanged and surfaces honestly.
     const client = await accountClient('follow');
     await client.follow(key).catch(hubErr);
-    hubFeedCache.delete('following');
+    hubFeedCache.clear();
     return { follows: null, server: true, pubkey: key };
   }
   // Signed-out: local-only device list. Nothing is sent anywhere.
@@ -4584,7 +4838,7 @@ handle('hub:unfollow', async (pubkey) => {
     const client = await accountClient('unfollow');
     // Server DELETE is idempotent — a missing follow is success.
     await client.unfollow(key).catch(hubErr);
-    hubFeedCache.delete('following');
+    hubFeedCache.clear();
     return { follows: null, server: true, pubkey: key };
   }
   const cfg = getHubConfigStore(store);
@@ -4676,7 +4930,8 @@ handle('hub:check-update', async ({ installed } = {}) => {
   const client = await hubClient({ authenticated: true }) || refuse(HUB_NOT_CONFIGURED_MESSAGE, 'hub_not_configured');
   if (!await reviewHub(client, 'updates', { authenticated: true })) throw new HubRefusal('Hub request cancelled.', 'hub_cancelled');
   const res = await client.updates({ limit: 1 }).catch(hubErr);
-  const feed = verifiedUpdateFeed(res?.data);
+  if (!res) throw refuse('Hub update feed is not available right now.', 'hub_not_found');
+  const feed = verifiedUpdateFeed(res.data);
   const result = compareAgainstFeed({ installed: installed || {}, feed });
   const fetchedAt = Date.now();
   store.setHubUpdates({ fetchedAt, nudges: result.nudges });
@@ -4701,6 +4956,7 @@ handle('hub:set-config', (patch) => {
   const entitlement = getHubEntitlementStore(store);
   if (cleared) {
     hubEntitlements.set({ tier: entitlement.tier, status: entitlement.status, fetchedAt: entitlement.fetchedAt, currentPeriodEnd: entitlement.currentPeriodEnd, entitlements: entitlement.entitlements, source: entitlement.source });
+    hubFeedCache.clear();
     push('hub:updates', { tier: entitlement.tier });
   }
   push('hub:changes', { follows: after.follows, hubUrl: after.hubUrl, bundleDigest: after.bundleDigest, hasToken: after.hasToken, account, entitlement });
@@ -4720,6 +4976,7 @@ handle('hub:set-token', async (token) => {
   const cfg = getHubConfigStore(store);
   if (typeof token !== 'string' || !token) {
     const { account, entitlement } = clearHubAccount(store);
+    hubFeedCache.clear();
     hubEntitlements.set({ tier: entitlement.tier, status: entitlement.status, fetchedAt: entitlement.fetchedAt, currentPeriodEnd: entitlement.currentPeriodEnd, entitlements: entitlement.entitlements, source: entitlement.source });
     push('hub:changes', { hasToken: false, account, entitlement });
     push('hub:updates', { tier: entitlement.tier });
@@ -4735,20 +4992,22 @@ handle('hub:set-token', async (token) => {
   const approval = await showReview(hubTokenSaveReview({ origin: HUB_API_BASE, ...described }));
   if (approval.response !== 1) throw new HubRefusal('Saving the Hub token was cancelled.', 'hub_cancelled');
   if (store.state.hubConfig?.hubUrl !== HUB_API_BASE) applyHubConfig(store, { hubUrl: HUB_API_BASE });
-  const resetEntitlement = applyHubEntitlement(store, { tier: 'free', status: 'inactive', source: 'local', fetchedAt: Date.now() });
-  store.setHubCredential({
+  // A manually pasted token replaces any Firebase session for this origin. One
+  // atomic commit so a failed flush can never pair the new token with the
+  // previous account's refresh token/expiry and resurrect that session.
+  store._commitStateFields({
     hubTokenEnc: safeStorage.encryptString(trimmed).toString('base64'),
     hubTokenOrigin: HUB_API_BASE,
     hubTokenFingerprint: described.fingerprint,
-  });
-  store._commitStateFields({
     hubAccount: { ...EMPTY_HUB_ACCOUNT },
+    hubRefreshEnc: '',
+    hubRefreshOrigin: '',
+    hubTokenExpiresAt: 0,
+    hubTokenExpiryOrigin: '',
+    hubEntitlement: { tier: 'free', status: 'inactive', source: 'local', fetchedAt: Date.now(), currentPeriodEnd: null, entitlements: {} },
   });
-  // A manually pasted token replaces any Firebase session for this origin. Drop
-  // the old refresh token + expiry so ensureHubIdToken can never resurrect the
-  // previous account's credential over the manually saved one.
-  store.setHubRefreshCredential({ hubRefreshEnc: '', hubRefreshOrigin: '' });
-  store.setHubTokenExpiry({ hubTokenExpiresAt: 0, hubTokenExpiryOrigin: '' });
+  hubFeedCache.clear();
+  const resetEntitlement = getHubEntitlementStore(store);
   hubEntitlements.set({
     tier: resetEntitlement.tier,
     status: resetEntitlement.status,
@@ -4821,9 +5080,16 @@ handle('hub:sign-in-with-browser', async () => {
   if (pendingDesktopAuth.size >= 3) throw refuse('A sign-in is already in progress.', 'hub_signin_pending');
   const request = createDesktopAuthRequest();
   const signInUrl = validateDesktopSignInUrl(request.url).toString();
-  const approval = await showReview(desktopAuthBrowserReview());
-  if (approval.response !== 1) throw new HubRefusal('FrostByte sign-in was cancelled.', 'hub_cancelled');
+  // Reserve the slot before the native review await so concurrent requests
+  // cannot all pass the cap check.
   pendingDesktopAuth.set(request.state, request);
+  let approval;
+  try { approval = await showReview(desktopAuthBrowserReview()); }
+  catch (error) { pendingDesktopAuth.delete(request.state); throw error; }
+  if (approval.response !== 1) {
+    pendingDesktopAuth.delete(request.state);
+    throw new HubRefusal('FrostByte sign-in was cancelled.', 'hub_cancelled');
+  }
   push('hub:auth-status', { status: 'browser-open', message: 'Complete sign-in in your browser…' });
   try {
     await shell.openExternal(signInUrl);
@@ -4835,28 +5101,45 @@ handle('hub:sign-in-with-browser', async () => {
 });
 
 const inFlightDesktopAuth = new Set();
+const consumedDesktopCodes = new Set();
+function markDesktopCodeConsumed(code) {
+  consumedDesktopCodes.add(code);
+  if (consumedDesktopCodes.size > 256) consumedDesktopCodes.delete(consumedDesktopCodes.values().next().value);
+}
 
 /** Complete a one-time code received through frostbyte://auth. */
 async function completeDesktopAuthUrl(rawUrl) {
   const { code, state } = parseDesktopAuthUrl(rawUrl);
   const inFlightKey = `${state}:${code}`;
-  if (inFlightDesktopAuth.has(inFlightKey)) return null;
+  if (inFlightDesktopAuth.has(inFlightKey) || consumedDesktopCodes.has(code)) return null;
   pruneDesktopAuthRequests();
   const request = pendingDesktopAuth.get(state);
   if (!request) throw refuse('That sign-in link is no longer active. Start sign-in again.', 'hub_signin_state');
-  pendingDesktopAuth.delete(state);
   inFlightDesktopAuth.add(inFlightKey);
   try {
     const approval = await showReview(desktopAuthExchangeReview({ state }));
     if (approval.response !== 1) throw new HubRefusal('FrostByte sign-in was cancelled.', 'hub_cancelled');
+    if (request.expiresAt <= Date.now()) {
+      pendingDesktopAuth.delete(state);
+      throw refuse('That sign-in link has expired. Start sign-in again.', 'hub_signin_state');
+    }
     push('hub:auth-status', { status: 'exchanging', message: 'Completing browser sign-in…' });
     const exchangeClient = createHubClient({ hubUrl: HUB_API_BASE });
-    const exchange = await exchangeClient.desktopExchange({
+    const outcome = await exchangeClient.desktopExchange({
       code,
       state,
       codeVerifier: request.codeVerifier,
-    }).catch(() => null);
-    const payload = exchange?.data || null;
+    }).then(res => ({ ok: true, data: res?.data }), err => ({ ok: false, status: err?.status }));
+    if (!outcome.ok) {
+      // A definitive 4xx refusal consumes the pending request; a transient
+      // network/5xx failure keeps it so the same link can be retried.
+      if (outcome.status && outcome.status >= 400 && outcome.status < 500) pendingDesktopAuth.delete(state);
+      throw refuse('Browser sign-in could not be completed. Try the link again or start sign-in again.', 'hub_auth_error');
+    }
+    // Keep the pending request until the exchange outcome is terminal so a
+    // transient exchange/auth failure can retry the same link. A definitive
+    // 4xx above already consumed it.
+    const payload = outcome.data || null;
     if (!payload?.customToken || payload?.tenantId !== FIREBASE_CONFIG.tenantId) {
       throw refuse('Browser sign-in could not be completed. Start sign-in again.', 'hub_auth_error');
     }
@@ -4865,6 +5148,9 @@ async function completeDesktopAuthUrl(rawUrl) {
       throw refuse('That account does not belong to this FrostByte tenant.', 'hub_auth_error');
     }
     const result = await completeHubSignIn(session, HUB_API_BASE, payload.sessionId);
+    pendingDesktopAuth.delete(state);
+    markDesktopCodeConsumed(code);
+    hubFeedCache.clear();
     push('hub:auth-status', { status: 'complete', message: 'Signed in through FrostByte.', data: result });
     return result;
   } finally {
@@ -4886,6 +5172,7 @@ async function completeHubSignIn(session, origin, desktopSessionId = '') {
   const res = await client.me().catch(hubErr);
   if (!res?.data) throw refuse('Hub account endpoint was not found.', 'hub_not_found');
   const described = persistFirebaseSession(session, origin);
+  hubFeedCache.clear();
   const account = applyHubAccount(store, {
     ...res.data,
     // Real tenant only (review F1) — no configured-tenant fallback labeling.
@@ -4946,8 +5233,8 @@ handle('hub:logout', async () => {
   const sessionId = accountBeforeLogout.desktopSessionId || '';
   if (sessionId) {
     try {
-      const liveToken = hubToken(HUB_API_BASE).token
-        || (await ensureHubIdToken().then((s) => s.token).catch(() => ''));
+      // Never refresh during logout: use only the locally decryptable token.
+      const liveToken = hubToken(HUB_API_BASE).token;
       if (liveToken) {
         const revokeClient = createHubClient({ hubUrl: HUB_API_BASE, token: liveToken });
         await revokeClient.desktopRevoke({ sessionId, bearer: liveToken }).catch(() => null);
@@ -4955,6 +5242,7 @@ handle('hub:logout', async () => {
     } catch { /* Local logout still succeeds offline. */ }
   }
   const { account, entitlement } = clearHubAccount(store);
+  hubFeedCache.clear();
   hubEntitlements.set({
     tier: entitlement.tier,
     status: entitlement.status,
@@ -5056,6 +5344,7 @@ app.whenReady().then(async () => {
   buildMenu();
   startupReady = true;
   focusWindow();
+  flushPendingAuthUrls();
   for (const arg of process.argv || []) {
     if (isDesktopAuthCandidate(arg)) receiveDesktopAuthUrl(arg);
   }

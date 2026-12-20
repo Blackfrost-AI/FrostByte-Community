@@ -7,6 +7,7 @@
  * Firestore code until production.
  */
 
+import { badRequest } from '../http.js';
 import { COLLECTIONS, encodeRecipeCursor, decodeRecipeCursor, recipeSearchHaystack, recipeMatchesTokens, RECIPE_SCAN_WINDOW, FOLLOW_CAP, PINNED_ANNOUNCEMENT_CAP } from './contract.js';
 
 export function createMemoryStore({ now = () => Date.now() } = {}) {
@@ -42,7 +43,10 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
     let start = 0;
     if (cursor) {
       const index = rows.findIndex((row) => row.id === cursor);
-      start = index >= 0 ? index + 1 : 0;
+      // A missing/invalid cursor must fail loudly instead of silently
+      // restarting at page 1 (which would loop clients forever).
+      if (index < 0) throw badRequest('Invalid pagination cursor.', 'bad_cursor');
+      start = index + 1;
     }
     const items = rows.slice(start, start + limit).map(clone);
     const nextCursor = start + limit < rows.length && items.length ? items[items.length - 1].id : null;
@@ -152,6 +156,35 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return clone(next);
     },
 
+    // Atomic fixed-window consume (single-threaded here; Firestore transaction
+    // there) — check and increment in one step so concurrent bursts cannot
+    // overshoot the limit.
+    async consumeFixedWindow(uid, windowId, bucket, limit) {
+      const id = `${uid}:${windowId}`;
+      const existing = table(COLLECTIONS.usage).get(id) || { uid, day: windowId };
+      const current = Number(existing[bucket]) || 0;
+      if (current >= limit) return { allowed: false, used: current, limit };
+      const used = current + 1;
+      table(COLLECTIONS.usage).set(id, { ...existing, uid, day: windowId, [bucket]: used });
+      return { allowed: true, used, limit };
+    },
+
+    async consumeRateLimit({ uid, minuteWindow, dayWindow, bucket, perMinute, perDay }) {
+      const mId = `${uid}:m${minuteWindow}`;
+      const dId = `${uid}:${dayWindow}`;
+      const mExisting = table(COLLECTIONS.usage).get(mId) || { uid, day: `m${minuteWindow}` };
+      const dExisting = table(COLLECTIONS.usage).get(dId) || { uid, day: dayWindow };
+      const mUsed = Number(mExisting[bucket]) || 0;
+      const dUsed = Number(dExisting[bucket]) || 0;
+      if (mUsed >= perMinute) return { allowedMinute: false, allowedDay: dUsed < perDay, usedMinute: mUsed, usedDay: dUsed };
+      if (dUsed >= perDay) return { allowedMinute: mUsed < perMinute, allowedDay: false, usedMinute: mUsed, usedDay: dUsed };
+      const nextMinute = mUsed + 1;
+      const nextDay = dUsed + 1;
+      table(COLLECTIONS.usage).set(mId, { ...mExisting, uid, day: `m${minuteWindow}`, [bucket]: nextMinute });
+      table(COLLECTIONS.usage).set(dId, { ...dExisting, uid, day: dayWindow, [bucket]: nextDay });
+      return { allowedMinute: true, allowedDay: true, usedMinute: nextMinute, usedDay: nextDay };
+    },
+
     async getCache(key) {
       const entry = table(COLLECTIONS.discoveryCache).get(key);
       if (!entry) return null;
@@ -215,6 +248,17 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       const record = clone({ ...entry });
       table(COLLECTIONS.stripeEvents).set(record.eventId, record);
       return clone(record);
+    },
+
+    async claimStripeEvent(eventId, claimedAt) {
+      if (table(COLLECTIONS.stripeEventClaims).has(eventId)) return false;
+      table(COLLECTIONS.stripeEventClaims).set(eventId, { eventId, claimedAt: claimedAt || new Date(now()).toISOString() });
+      return true;
+    },
+
+    async releaseStripeEventClaim(eventId) {
+      table(COLLECTIONS.stripeEventClaims).delete(eventId);
+      return true;
     },
 
     async listStripeEvents({ limit = 50, cursor = null } = {}) {
@@ -655,6 +699,47 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
       return [...table(COLLECTIONS.recipes).values()].filter(head => head.digest === digest).map(clone);
     },
 
+    async listRecipeDigestsById(id) {
+      const digests = new Set();
+      for (const change of table(COLLECTIONS.recipeChanges).values()) {
+        if (change.id === id && typeof change.digest === 'string' && change.digest) digests.add(change.digest);
+      }
+      return [...digests];
+    },
+
+    /**
+     * Operator takedown: stamp every digest ever published under this recipe
+     * id (not only the current head) so superseded revisions are hidden too.
+     */
+    async takedownRecipe(id, { nowMs = now() } = {}) {
+      const marker = new Date(nowMs).toISOString();
+      const head = table(COLLECTIONS.recipes).get(id);
+      const digests = new Set([
+        ...(head?.digest ? [head.digest] : []),
+        ...(await this.listRecipeDigestsById(id)),
+      ]);
+      for (const [digest, record] of table(COLLECTIONS.recipeManifests)) {
+        if (record?.manifest?.id === id) digests.add(digest);
+      }
+      for (const digest of digests) {
+        const record = table(COLLECTIONS.recipeManifests).get(digest);
+        if (record) {
+          table(COLLECTIONS.recipeManifests).set(digest, {
+            ...record,
+            takedown: true,
+            takedownRecipeId: id,
+            takedownAt: marker,
+          });
+        }
+      }
+      table(COLLECTIONS.systemConfig).set(`recipeTakedown:${id}`, {
+        recipeId: id,
+        takedown: true,
+        takedownAt: marker,
+      });
+      return { digests: [...digests] };
+    },
+
     async withdrawRecipe(id, uid, { nowMs = now(), force = false } = {}) {
       const existing = table(COLLECTIONS.recipes).get(id);
       if (!existing) return { ok: false, code: 'not_found' };
@@ -693,8 +778,11 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
      * contract.js so the two backends can never drift: q is case-insensitive
      * substring; quant/format/task tokens match VERBATIM (Q4_K_M ≠ q4_k_m).
      */
-    async listRecipes({ q = '', kind = '', task = '', format = '', quant = '', publisher = '', publishers = null, limit = 25, cursor = null } = {}) {
+    async listRecipes({ q = '', kind = '', task = '', format = '', quant = '', publisher = '', publishers = null, limit = 25, cursor = null, cursorBind = '' } = {}) {
       const after = decodeRecipeCursor(cursor);
+      if (after && cursorBind && after.filter && after.filter !== cursorBind) {
+        throw badRequest('Cursor does not match these filters.', 'bad_cursor');
+      }
       // Mirror the Firestore scan window: newest RECIPE_SCAN_WINDOW heads by
       // publishedAt, then filter. Both backends see exactly the same rows.
       let rows = [...table(COLLECTIONS.recipes).values()]
@@ -722,7 +810,7 @@ export function createMemoryStore({ now = () => Date.now() } = {}) {
           (String(head.publishedAt) === after.publishedAt && String(head.id) > after.id));
       }
       const items = rows.slice(0, limit).map(clone);
-      const nextCursor = rows.length > limit && items.length ? encodeRecipeCursor(items[items.length - 1]) : null;
+      const nextCursor = rows.length > limit && items.length ? encodeRecipeCursor(items[items.length - 1], cursorBind) : null;
       return { items, nextCursor };
     },
 

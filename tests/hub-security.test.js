@@ -196,10 +196,34 @@ test('a Hub update feed is validated before it can nudge anyone', () => {
 });
 
 test('rendered update nudges come from the local inventory, not the feed', () => {
-  const feed = normalizeUpdateFeed({ version: 1, engines: [{ name: 'llama.cpp', version: 'b6000', severity: 'recommended' }] });
-  const result = compareAgainstFeed({ installed: { engines: [{ name: 'llama.cpp', version: 'b5000' }] }, feed });
+  const feed = normalizeUpdateFeed({
+    version: 1,
+    engines: [
+      { name: 'llama.cpp', version: 'b6000', severity: 'recommended', digest: 'b'.repeat(64), notes: 'perf' },
+      { name: 'feed-only-engine', version: 'v9', severity: 'security', digest: 'c'.repeat(64) },
+    ],
+  });
+  const result = compareAgainstFeed({
+    installed: { engines: [{ name: 'llama.cpp', version: 'b5000', digest: 'a'.repeat(64) }] },
+    feed,
+  });
   assert.equal(result.feedVersion, 1);
-  assert.ok(Array.isArray(result.nudges));
+  assert.equal(result.nudges.length, 1, 'only installed engines produce nudges');
+  const [nudge] = result.nudges;
+  assert.equal(nudge.kind, 'engine');
+  assert.equal(nudge.name, 'llama.cpp');
+  assert.equal(nudge.from, 'b5000', 'from version comes from the installed inventory');
+  assert.equal(nudge.to, 'b6000');
+  assert.equal(nudge.digest, 'b'.repeat(64));
+  assert.equal(nudge.severity, 'recommended');
+  // A feed-supplied engine that is not installed never fabricates a nudge.
+  assert.equal(result.nudges.some(item => item.name === 'feed-only-engine'), false);
+  // Matching digest at the same version produces no nudge.
+  const current = compareAgainstFeed({
+    installed: { engines: [{ name: 'llama.cpp', version: 'b6000', digest: 'b'.repeat(64) }] },
+    feed,
+  });
+  assert.equal(current.nudges.some(item => item.name === 'llama.cpp'), false);
 });
 
 test('normalizeSessionExpiry normalizes epoch-ms and ISO expiries alike', () => {

@@ -14,7 +14,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 
-import { harness, FIXED_NOW, userFixture } from './harness.js';
+import { harness, FIXED_NOW, userFixture, subscriptionFixture } from './harness.js';
 import { generateApiKey } from '../src/auth.js';
 import { validateRecipe, canonicalDigest, recipeSigningBytes } from '../src/recipe-manifest.js';
 import { FROSTNET_TERMS } from '../src/recipes.js';
@@ -369,6 +369,7 @@ test('feed: creator whose account was deleted projects key-only, never a ghost i
 test('feed: following=1 requires a session, refuses API keys, filters to the follow graph', async () => {
   const h = await harness({ tier: 'pro' });
   await h.store.setUser(OTHER_UID, userFixture({ uid: OTHER_UID, email: 'other@example.com' }));
+  await h.store.setSubscription(OTHER_UID, subscriptionFixture('pro'));
   const other = await secondAccountHarness(h);
 
   const mine = makePublisherIdentity();

@@ -61,7 +61,7 @@ async function loadHistory(id, { force = false } = {}) {
   // History keeps its own model label: the currently selected model may differ.
   for (const message of current.messages) appendMessage(message.role, message.content, message.role === 'assistant' ? (current.model || 'Assistant') : null);
   if (!current.messages.length) { messages.replaceChildren(); const empty = document.createElement('p'); empty.className = 'assistant-empty'; empty.textContent = 'Start a conversation with a model on one of your devices.'; messages.append(empty); }
-  renderHistory();
+  await renderHistory().catch(() => {});
 }
 async function renderHistory() {
   const list = byId('assistant-history'); const rows = await bridge.runtimeConversations(); list.replaceChildren();
@@ -99,10 +99,16 @@ async function discover(refresh = false) {
       }
       select.append(group);
     }
-    if (!total) { const option = document.createElement('option'); option.textContent = 'No chat models found'; option.disabled = true; select.append(option); }
+    if (!total) { const option = document.createElement('option'); option.value = ''; option.textContent = 'No chat models found'; option.disabled = true; select.append(option); }
     stateLabel.textContent = total ? `${total} model${total === 1 ? '' : 's'} · auto-discovered, no endpoints needed` : 'Add a model to your library, or start Ollama, LM Studio, llama.cpp, vLLM or SGLang, then refresh. Paired devices may need a companion update.';
     send.disabled = !total || generating;
-  } catch { showError('Model discovery is unavailable. You can retry without changing endpoint settings.'); }
+  } catch {
+    catalog = null;
+    select.replaceChildren();
+    const option = document.createElement('option'); option.value = ''; option.textContent = 'Model discovery unavailable'; select.append(option);
+    send.disabled = true;
+    showError('Model discovery is unavailable. You can retry without changing endpoint settings.');
+  }
   select.disabled = generating;
 }
 async function sendMessage() {
@@ -111,6 +117,7 @@ async function sendMessage() {
   const content = input.value.trim();
   if (!content) return;
   if (!select.value) { showError('Choose a model first.'); return; }
+  if (!catalog) { showError('Model discovery is unavailable. Refresh to try again.'); return; }
   if (!current) {
     const epoch = generation;
     setTransitioning(true);
@@ -168,7 +175,11 @@ export function initAssistant() {
   byId('assistant-new').addEventListener('click', () => createConversation().catch(() => showError('Could not create a conversation.')));
   byId('assistant-clear').addEventListener('click', async () => {
     if (generating || !window.confirm('Clear all local assistant conversations on this computer? This cannot be undone.')) return;
-    await bridge.runtimeClear(); current = null; messages.replaceChildren(); await createConversation({ force: true });
+    try {
+      await bridge.runtimeClear(); current = null; messages.replaceChildren(); await createConversation({ force: true });
+    } catch {
+      showError('Could not clear assistant conversations. They were not removed.');
+    }
   });
   send.addEventListener('click', () => sendMessage().catch(() => { setGenerating(false); showError('Could not send this message.'); }));
   stop.addEventListener('click', () => { if (current) bridge.chatCancel(current.id).catch(() => {}); });

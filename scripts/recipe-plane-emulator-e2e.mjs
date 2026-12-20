@@ -29,7 +29,7 @@
  *
  * Env:
  *   JAVA_HOME            — must point at a JDK 17+ (Homebrew openjdk@17 works)
- *   FIRESTORE_EMULATOR_PORT — default 8190 (platform/firebase.json)
+ *   FIRESTORE_EMULATOR_PORT — optional fixed port; otherwise a free local port is chosen
  *
  * Exit 0 = every gate verified. Non-zero = failure; the emulator is always
  * torn down. Writes a receipt to .receipts/p24-emulator-e2e.receipt.json
@@ -38,6 +38,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import net from 'node:net';
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -56,7 +57,18 @@ const { FROSTNET_TERMS } = await import('../src/shared/release-manifest.js');
 
 const PROJECT = 'demo-frostbyte-p24';
 const DATABASE = 'blackfrost-hub'; // the EXACT production database name
-const PORT = Number(process.env.FIRESTORE_EMULATOR_PORT || 8190);
+async function choosePort() {
+  if (process.env.FIRESTORE_EMULATOR_PORT) return Number(process.env.FIRESTORE_EMULATOR_PORT);
+  return new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+}
+const PORT = await choosePort();
 const HOST = `127.0.0.1:${PORT}`;
 const TENANT = 'frostbyte-p24-tenant';
 const UID_OWNER = 'p24-owner';
@@ -91,12 +103,17 @@ function findEmulatorJar() {
   return path.join(cache, jars[jars.length - 1]);
 }
 
-async function waitForEmulator(timeoutMs = 60000) {
+async function waitForEmulator(timeoutMs = 60000, exited = () => false) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (exited()) throw new Error('Firestore emulator exited before becoming ready (port in use or startup failure).');
     try {
       const res = await fetch(`http://${HOST}/`, { signal: AbortSignal.timeout(2000) });
-      if (res.status === 200 || res.status === 404) return; // emulator answers
+      const body = await res.text();
+      // The Firestore emulator root answers HTTP 200 with body "Ok"; require
+      // that shape so a stale/unrelated server on the port cannot be mistaken
+      // for our spawned emulator.
+      if (res.status === 200 && body.trim() === 'Ok') return;
     } catch { /* not up yet */ }
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -444,14 +461,18 @@ async function main() {
   const emulator = spawn(java, ['-jar', jar, '--host=127.0.0.1', `--port=${PORT}`], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env },
+    detached: process.platform !== 'win32',
   });
+  let emulatorExited = false;
+  const emulatorExit = new Promise((resolve) => emulator.once('exit', () => { emulatorExited = true; resolve(); }));
   let emulatorLog = '';
-  emulator.stdout.on('data', (d) => { emulatorLog += d.toString(); });
-  emulator.stderr.on('data', (d) => { emulatorLog += d.toString(); });
+  const appendLog = (d) => { emulatorLog = (emulatorLog + d.toString()).slice(-64 * 1024); };
+  emulator.stdout.on('data', appendLog);
+  emulator.stderr.on('data', appendLog);
   let exitCode = 1;
   let firestore; let adminApp; let server;
   try {
-    await waitForEmulator();
+    await waitForEmulator(60000, () => emulatorExited);
     console.log(`[p24] Firestore emulator up on ${HOST}`);
 
     process.env.FIRESTORE_EMULATOR_HOST = HOST;
@@ -534,9 +555,20 @@ async function main() {
     try { if (server) await new Promise((r) => server.close(r)); } catch { /* ignore */ }
     try { if (firestore) await firestore.terminate(); } catch { /* ignore */ }
     try { if (adminApp) await deleteApp(adminApp); } catch { /* ignore */ }
-    emulator.kill('SIGTERM');
-    await new Promise((r) => setTimeout(r, 500));
-    if (!emulator.killed) emulator.kill('SIGKILL');
+    if (!emulatorExited) {
+      const signalGroup = (signal) => {
+        try {
+          if (process.platform !== 'win32' && emulator.pid) process.kill(-emulator.pid, signal);
+          else emulator.kill(signal);
+        } catch { try { emulator.kill(signal); } catch { /* already gone */ } }
+      };
+      signalGroup('SIGTERM');
+      await Promise.race([emulatorExit, new Promise((r) => setTimeout(r, 2000))]);
+      if (!emulatorExited) {
+        signalGroup('SIGKILL');
+        await Promise.race([emulatorExit, new Promise((r) => setTimeout(r, 2000))]);
+      }
+    }
   }
   process.exit(exitCode);
 }

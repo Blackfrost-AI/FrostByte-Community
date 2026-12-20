@@ -14,6 +14,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { wireguardInterfaces } from './network-devices.js';
 import {
   decodeMeshInvite,
   encodeMeshInvite,
@@ -122,20 +123,42 @@ export async function detectMeshStatus({
   platform = process.platform,
   interfaces = os.networkInterfaces,
   detectTailscale = detectTailscalePeers,
+  detectWireguard = wireguardInterfaces,
+  wireguard = null,
+  wireguardInterfaces: wireguardOption = null,
 } = {}) {
   const tailscale = await detectTailscale({ platform });
-  const lanAddresses = [];
+  // Ask `wg show interfaces` (names only) so a macOS utun owned by Private
+  // Relay/corporate VPN is not mislabelled as WireGuard. Any failure degrades
+  // to name-based guesses rather than blocking invite creation.
+  let wgNames = new Set();
+  try {
+    const detector = typeof wireguard === 'function' ? wireguard
+      : typeof detectWireguard === 'function' ? detectWireguard
+        : typeof wireguardOption === 'function' ? wireguardOption : wireguardInterfaces;
+    const info = await detector({ platform });
+    if (Array.isArray(info?.names)) wgNames = new Set(info.names);
+  } catch { /* no wg tool / permission: fall back to interface names */ }
   const wgAddresses = [];
+  const tunnelAddresses = [];
+  const lanAddresses = [];
   const ifaces = interfaces();
   for (const [name, list] of Object.entries(ifaces || {})) {
     for (const entry of list || []) {
       if (entry.internal || entry.family !== 'IPv4') continue;
       if (isTailscaleIpv4(entry.address)) continue;
       if (!isPrivateIpv4(entry.address)) continue;
-      if (/^(wg|utun|tun)/i.test(name)) wgAddresses.push({ iface: name, address: entry.address });
+      const isConfirmedWg = wgNames.has(name) || /^wg/i.test(name);
+      const isTunnel = isConfirmedWg || /^(utun|tun|tap|ppp|ipsec)/i.test(name);
+      if (isConfirmedWg) wgAddresses.push({ iface: name, address: entry.address });
+      else if (isTunnel) tunnelAddresses.push({ iface: name, address: entry.address });
       else lanAddresses.push({ iface: name, address: entry.address });
     }
   }
+  const byName = (a, b) => a.iface.localeCompare(b.iface) || a.address.localeCompare(b.address);
+  const physical = /^(en\d+|eth\d+|wlan\d+|wl\w+)/i;
+  const sortLan = (a, b) => Number(physical.test(b.iface)) - Number(physical.test(a.iface)) || byName(a, b);
+  wgAddresses.sort(byName); tunnelAddresses.sort(byName); lanAddresses.sort(sortLan);
 
   let preferredHost = '';
   let preferredKind = 'lan';
@@ -151,11 +174,16 @@ export async function detectMeshStatus({
   } else if (lanAddresses.length) {
     preferredHost = lanAddresses[0].address;
     preferredKind = 'lan';
+  } else if (tunnelAddresses.length) {
+    // Only use an unconfirmed tunnel when no WireGuard or LAN endpoint exists.
+    preferredHost = tunnelAddresses[0].address;
+    preferredKind = 'lan';
   }
 
   return {
     tailscale,
     wgAddresses: wgAddresses.slice(0, 8),
+    tunnelAddresses: tunnelAddresses.slice(0, 8),
     lanAddresses: lanAddresses.slice(0, 8),
     preferredHost,
     preferredKind,

@@ -36,11 +36,17 @@ export function registerShareExport({ handle, state, store, inventory, dialog, r
     if (choice.canceled) return { cancelled: true };
     if (fs.statSync(choice.filePaths[0]).size > 16 * 1024 * 1024) throw new Error('This export is too large.');
     const bundle = readSavedLinks(JSON.parse(fs.readFileSync(choice.filePaths[0], 'utf8')));
+    if (!Array.isArray(bundle.links) || bundle.links.length > 10000) throw new Error('The saved-link export is too large.');
     const approval = await review({ type: 'question', buttons: ['Cancel', 'Import · keep hidden', 'Import · restore hidden links'], defaultId: 0, cancelId: 0,
       message: `Import ${bundle.links.length} saved links?`, summary: 'No files are downloaded. Existing hidden files stay hidden.', detail: 'Only the third option restores matching hidden saved catalog links. Rich file metadata is retained separately from the legacy catalog.' });
     if (!approval.response) return { cancelled: true };
     const hashes = new Set(bundle.links.map(row => row.infohash_v1));
-    const userCatalog = [...store.getUserCatalog().filter(row => !hashes.has(row.infohash)), ...bundle.links.map(row => normalizeCatalogEntry({ name: row.name || row.infohash_v1, infohash: row.infohash_v1, sizeBytes: row.size_bytes || 0, license: row.license, source: 'user' }))];
+    const catalogName = row => {
+      const name = typeof row.name === 'string' ? row.name.replace(/\0/g, '').trim().slice(0, 200) : '';
+      return name || row.infohash_v1;
+    };
+    const catalogLicense = row => (typeof row.license === 'string' ? row.license.replace(/\0/g, '').slice(0, 200) : '');
+    const userCatalog = [...store.getUserCatalog().filter(row => !hashes.has(row.infohash)), ...bundle.links.map(row => normalizeCatalogEntry({ name: catalogName(row), infohash: row.infohash_v1, sizeBytes: Number.isSafeInteger(row.size_bytes) ? row.size_bytes : 0, license: catalogLicense(row), source: 'user' }))];
     if (userCatalog.length > 10000) throw new Error('The saved-link catalog is full.');
     store._commitStateFields({ userCatalog, portableLinks: [...(store.state.portableLinks || []).filter(row => !hashes.has(row.infohash_v1)), ...bundle.links],
       hiddenCatalog: approval.response === 2 ? (store.state.hiddenCatalog || []).filter(hash => !hashes.has(hash)) : store.state.hiddenCatalog || [] });

@@ -21,9 +21,10 @@ function readConsent(file) {
     if (opened.size && fs.readSync(fd, body, 0, opened.size, 0) !== opened.size) return {};
     const value = JSON.parse(body.toString('utf8'));
     return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
-  } catch (error) {
-    if (error.code === 'ENOENT' || error instanceof SyntaxError || ['ELOOP', 'EMLINK'].includes(error.code)) return {};
-    throw error;
+  } catch {
+    // Fail closed for every unreadable/invalid consent file: a locked-down,
+    // non-regular, or unparseable privacy.json must not block startup.
+    return {};
   } finally {
     if (fd !== undefined) try { fs.closeSync(fd); } catch { /* already closed */ }
   }

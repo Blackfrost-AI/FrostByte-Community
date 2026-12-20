@@ -25,8 +25,9 @@ import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto
 
 import { requireIdentity } from './auth.js';
 import { requireAdmin, requireAuditReason } from './admin-auth.js';
-import { isPaidTier } from './entitlements.js';
+import { isPaidTier, capabilitiesFor } from './entitlements.js';
 import { consume } from './rate-limit.js';
+import { ipKey } from './client-ip.js';
 import { COLLECTIONS, decodeRecipeCursor, feedCreatorProjection, FOLLOW_CAP, PINNED_ANNOUNCEMENT_CAP } from './store/contract.js';
 import {
   HubError, badRequest, unauthorized, forbidden, notFound, conflict, unavailable,
@@ -68,17 +69,32 @@ function etagMatches(header, etag) {
   });
 }
 
-// Same rightmost-XFF-hop logic as desktop-auth.js clientIpKey: a spoofed
-// leading X-Forwarded-For entry must not evade the per-IP anonymous ceiling.
+// Shared strict-IP client key (rightmost proxy-appended XFF hop, validated;
+// x-appengine-user-ip only as a last resort so spoofed headers cannot evade
+// the per-IP anonymous ceiling).
 function anonIpKey(req) {
-  const appEngineIp = typeof req?.headers?.['x-appengine-user-ip'] === 'string'
-    ? req.headers['x-appengine-user-ip'].trim()
-    : '';
-  const xffParts = typeof req?.headers?.['x-forwarded-for'] === 'string'
-    ? req.headers['x-forwarded-for'].split(',').map((s) => s.trim()).filter(Boolean)
-    : [];
-  const rawIp = appEngineIp || xffParts[xffParts.length - 1] || req?.socket?.remoteAddress || 'unknown';
-  return `ip:${sha256Hex(rawIp).slice(0, 24)}`;
+  return ipKey(req);
+}
+
+/** Public recipe-head projection: explicit allowlist, never ownerUid/terms/signature. */
+function publicRecipeHead(head) {
+  return {
+    id: head.id,
+    digest: head.digest,
+    publisher: head.publisher,
+    title: head.title,
+    kind: head.kind,
+    description: head.description || '',
+    license: head.license,
+    currentVersion: head.currentVersion,
+    createdAt: head.createdAt,
+    publishedAt: head.publishedAt,
+    updatedAt: head.updatedAt,
+  };
+}
+
+function recipeCursorBind({ q = '', kind = '', task = '', format = '', quant = '', publisher = '', following = false } = {}) {
+  return JSON.stringify([q, kind, task, format, quant, publisher, following ? '1' : '0']);
 }
 
 function clampInt(value, fallback, min, max) {
@@ -224,6 +240,11 @@ export function registerRecipeRoutes(router, { store, now = () => Date.now(), en
    * plane is small at v1 (same ceiling as search).
    */
   async function digestIsTakenDown(digest) {
+    // Superseded revisions have no current head, so the takedown flag lives
+    // on the immutable manifest record (stamped by takedownRecipe for every
+    // digest ever published under the recipe id).
+    const record = await store.getRecipeManifest(digest);
+    if (record?.takedown === true) return true;
     const heads = await store.listRecipeHeadsByDigest(digest);
     return heads.some((head) => head.withdrawnAt && head.takedown === true);
   }
@@ -331,13 +352,17 @@ export function registerRecipeRoutes(router, { store, now = () => Date.now(), en
       throw badRequest('Invalid search cursor.', 'bad_cursor');
     }
 
-    const page = await store.listRecipes({ q, kind, task, format, quant, publisher, limit, cursor: cursor || null });
+    const cursorBind = recipeCursorBind({ q, kind, task, format, quant, publisher });
+    const page = await store.listRecipes({ q, kind, task, format, quant, publisher, limit, cursor: cursor || null, cursorBind });
     const rules = await moderationRules();
     const items = [];
     for (const head of page.items) {
       const record = await store.getRecipeManifest(head.digest);
-      if (recipeIsBlocked(head, record?.manifest, rules)) continue;
-      items.push(head);
+      // Missing manifest: skip (parity with the detail routes, which 404) so
+      // block rules cannot be bypassed by an unreadable manifest.
+      if (!record?.manifest) continue;
+      if (recipeIsBlocked(head, record.manifest, rules)) continue;
+      items.push(publicRecipeHead(head));
     }
     return { items, nextCursor: page.nextCursor };
   });
@@ -535,6 +560,9 @@ export function registerRecipeRoutes(router, { store, now = () => Date.now(), en
       if (identity.authType !== 'firebase') {
         throw forbidden('API keys cannot read the following feed; sign in with your account.', 'profile_required');
       }
+      if (!capabilitiesFor(identity.tier).follows) {
+        throw forbidden('Following requires a Plus or Pro plan.', 'upgrade_required');
+      }
       const follows = await store.listFollowsForUser(identity.uid);
       publishers = follows.map(follow => follow.pubKey);
     }
@@ -542,7 +570,8 @@ export function registerRecipeRoutes(router, { store, now = () => Date.now(), en
     // ONE store scan (following filter inside listRecipes — never a
     // per-follow fan-out). nextCursor is the RAW store page cursor, taken
     // BEFORE moderation filtering, so a fully-blocked page still paginates.
-    const page = await store.listRecipes({ publishers, limit, cursor: cursor || null });
+    const cursorBind = recipeCursorBind({ following: followingRequested });
+    const page = await store.listRecipes({ publishers, limit, cursor: cursor || null, cursorBind });
     const rules = await moderationRules();
     const manifests = new Map();
     const creators = new Map();
@@ -553,6 +582,7 @@ export function registerRecipeRoutes(router, { store, now = () => Date.now(), en
         manifests.set(head.digest, record?.manifest || null);
       }
       const manifest = manifests.get(head.digest);
+      if (!manifest) continue;
       if (recipeIsBlocked(head, manifest, rules)) continue;
       if (!creators.has(head.publisher)) {
         const binding = await store.getPublisherKey(head.publisher);
@@ -562,8 +592,8 @@ export function registerRecipeRoutes(router, { store, now = () => Date.now(), en
       // totalBytes is DERIVED from the pinned manifest file sizes (never a
       // publisher claim on the head) so the home page can render memory-fit
       // badges without a per-recipe detail fetch. 0 = manifest unavailable.
-      const totalBytes = (manifest?.files || []).reduce((sum, f) => sum + (Number(f.size) || 0), 0);
-      items.push({ ...head, totalBytes, creator: creators.get(head.publisher) });
+      const totalBytes = (manifest.files || []).reduce((sum, f) => sum + (Number(f.size) || 0), 0);
+      items.push({ ...publicRecipeHead(head), totalBytes, creator: creators.get(head.publisher) });
     }
 
     const announcementRows = await store.listAnnouncements({ limit: 13 });
@@ -656,6 +686,11 @@ export function registerRecipeRoutes(router, { store, now = () => Date.now(), en
     // force=true is the operator takedown bypass — audited, never owner-gated.
     const result = await store.withdrawRecipe(params.id, caller.uid, { nowMs: now(), force: true });
     if (!result.ok) throw conflict('Takedown conflict.', result.code);
+    // Hide every digest ever published under this id, not only the current
+    // head — superseded revisions must not stay reachable via /v1/manifests.
+    if (typeof store.takedownRecipe === 'function') {
+      await store.takedownRecipe(params.id, { nowMs: now() });
+    }
     await store.appendAudit({
       actorUid: caller.uid, actorEmail: caller.email || '', action: 'recipe.takedown',
       targetType: 'recipe', targetId: params.id, reason,

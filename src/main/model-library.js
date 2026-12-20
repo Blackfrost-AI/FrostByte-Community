@@ -197,6 +197,7 @@ export class ModelLibrary {
       return current.get(key);
       }).map(({ files, binding, ...row }) => ({
       ...structuredClone(row),
+      fileNames: files.map(file => file.relative),
       completeness: checkModelCompleteness(files),
       }));
   }

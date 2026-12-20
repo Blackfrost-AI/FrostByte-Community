@@ -17,7 +17,9 @@ export function registerLibraryBatch({ handle, resolve, context, review, stopSha
     const identity = createHash('sha256').update(JSON.stringify({
       id: row.id, device: row.device, deviceId: row.deviceId, path: row.path,
       source: row.source, name: row.name, directory: row.directory,
-      files: row.files || row.fileNames, infoHash: row.infoHash || row.infohash,
+      files: row.fileNames ?? row.files?.map(file => (typeof file === 'string' ? file : file?.relative)),
+      fileCount: row.fileCount, size: row.size, completeness: row.completeness,
+      infoHash: row.infoHash || row.infohash,
       context: context(row),
     })).digest('hex');
     return { row, identity };

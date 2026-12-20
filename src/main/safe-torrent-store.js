@@ -268,7 +268,11 @@ export function validateTorrentMetadataBytes(value) {
 }
 
 function prepareOptions(chunkLength, opts) {
-  let root;
+  let root = null;
+  let rootStat = null;
+  let files = null;
+  let initialFiles = null;
+  let allowExisting = false;
   try {
     const requestedRoot = validateLocalStorageRoot(opts.approvedRoot);
     fs.mkdirSync(requestedRoot, { recursive: true, mode: 0o700 });
@@ -277,10 +281,10 @@ function prepareOptions(chunkLength, opts) {
       throw boundaryError('The selected download folder cannot be a symbolic link.');
     }
     root = fs.realpathSync(requestedRoot);
-    const rootStat = fs.statSync(root);
+    rootStat = fs.statSync(root);
     if (!rootStat.isDirectory()) throw boundaryError('The selected download folder is unavailable.');
 
-    const files = validateTorrentFiles(opts.files);
+    files = validateTorrentFiles(opts.files);
     // A selection carried in from the picker is applied before the transfer
     // starts, so every layout check below sees only what will actually be
     // touched. Without a selection the whole torrent is in scope, which is the
@@ -293,24 +297,31 @@ function prepareOptions(chunkLength, opts) {
       throw boundaryError('Torrent piece layout exceeds the safe storage limit.');
     }
     validateTorrentPieceFanout(files, chunkLength, { selectedIds });
-    const allowExisting = opts.allowExisting === true;
-    const initialFiles = files.map(file => initialFileState(root, file.path, allowExisting, file.length));
+    allowExisting = opts.allowExisting === true;
+    initialFiles = [];
+    for (const file of files) {
+      // Preserve the states already verified if a later file fails adoption.
+      initialFiles.push(initialFileState(root, file.path, allowExisting, file.length));
+    }
     return { chunkLength, options: { ...opts, path: root, files }, root, rootStat, initialFiles, allowExisting, error: null };
   } catch (error) {
     // FSChunkStore's constructor performs no I/O, but WebTorrent calls it from
-    // an async event without awaiting the result.  Give it an inert in-bounds
-    // layout and report the validation failure through normal store callbacks
-    // instead of creating an unhandled rejection.
+    // an async event without awaiting the result. Keep the validated root and
+    // file list when available so destroy() can still remove verified existing
+    // files; otherwise fall back to an inert in-bounds layout and report the
+    // validation failure through normal store callbacks instead of creating an
+    // unhandled rejection.
+    const preserve = Boolean(root && files && rootStat && Array.isArray(initialFiles));
     const inertRoot = path.join(os.tmpdir(), 'frostbyte-invalid-torrent-store');
-    const files = [{ path: 'invalid/0', length: 0, offset: 0 }];
+    const fallbackFiles = [{ path: 'invalid/0', length: 0, offset: 0 }];
     return {
       chunkLength: Number.isSafeInteger(chunkLength) && chunkLength > 0 && chunkLength <= MAX_TORRENT_PIECE_BYTES
         ? chunkLength : MIN_TORRENT_PIECE_BYTES,
-      options: { ...opts, path: inertRoot, files, length: 0 },
-      root: inertRoot,
-      rootStat: null,
-      initialFiles: [null],
-      allowExisting: false,
+      options: preserve ? { ...opts, path: root, files } : { ...opts, path: inertRoot, files: fallbackFiles, length: 0 },
+      root: preserve ? root : inertRoot,
+      rootStat: preserve ? rootStat : null,
+      initialFiles: preserve ? initialFiles : [null],
+      allowExisting: preserve ? allowExisting : false,
       error: error?.code === 'FROSTBYTE_STORAGE_BOUNDARY' ? error : boundaryError(`The selected download folder is unsafe: ${error.message}`),
     };
   }
@@ -362,6 +373,8 @@ class SafeFile {
     this.readPermit = null;
     this.writePermit = null;
     this.opening = { read: null, write: null };
+    this.closed = false;
+    this.closeError = null;
   }
 
   open(callback) {
@@ -371,6 +384,7 @@ class SafeFile {
 
   _ensure(create, callback) {
     const kind = create ? 'write' : 'read';
+    if (this.closed) return asyncCallback(callback, this.closeError || new Error('Storage is closed'));
     const existing = create ? this.writeFd : (this.writeFd ?? this.readFd);
     if (existing !== null) return asyncCallback(callback, null, existing);
     if (this.opening[kind]) { this.opening[kind].push(callback); return; }
@@ -378,6 +392,13 @@ class SafeFile {
     const finish = (error, fd = null, permit = null) => {
       const waiting = this.opening[kind];
       this.opening[kind] = null;
+      if (!error && this.closed) {
+        try { fs.closeSync(fd); } catch { /* close already failed/closed */ }
+        permit?.release();
+        error = this.closeError || new Error('Storage is closed');
+        fd = null;
+        permit = null;
+      }
       if (!error) {
         if (create) { this.writeFd = fd; this.writePermit = permit; }
         else { this.readFd = fd; this.readPermit = permit; }
@@ -428,6 +449,7 @@ class SafeFile {
   read(offset, length, callback) {
     this._ensure(false, (error, fd) => {
       if (error) return callback(error);
+      if (this.closed) return callback(this.closeError || new Error('Storage is closed'));
       const output = Buffer.allocUnsafe(length);
       let read = 0;
       const next = () => fs.read(fd, output, read, length - read, offset + read, (error, count) => {
@@ -444,6 +466,7 @@ class SafeFile {
   write(offset, data, callback) {
     this._ensure(true, (error, fd) => {
       if (error) return callback(error);
+      if (this.closed) return callback(this.closeError || new Error('Storage is closed'));
       let written = 0;
       const next = () => fs.write(fd, data, written, data.length - written, offset + written, (error, count) => {
         if (error) return callback(error);
@@ -457,23 +480,35 @@ class SafeFile {
   }
 
   close(callback) {
+    if (this.closed) return asyncCallback(callback, this.closeError || null);
+    this.closed = true;
     const descriptors = [
       { fd: this.readFd, permit: this.readPermit },
       { fd: this.writeFd, permit: this.writePermit },
     ].filter(entry => entry.fd !== null);
-    this.readFd = null;
-    this.writeFd = null;
-    this.readPermit = null;
-    this.writePermit = null;
     if (!descriptors.length) return asyncCallback(callback, null);
     let remaining = descriptors.length;
     let firstError = null;
+    const finish = () => {
+      this.readFd = null;
+      this.writeFd = null;
+      this.readPermit = null;
+      this.writePermit = null;
+      if (firstError) {
+        this.closeError = firstError;
+        this.store._retainedPermits ??= [];
+        for (const { permit } of descriptors) {
+          if (permit) this.store._retainedPermits.push({ filename: this.filename, error: firstError.message });
+        }
+      }
+      callback?.(firstError);
+    };
     for (const { fd, permit } of descriptors) fs.close(fd, error => {
       // A failed close has platform-specific ownership semantics. Retain its
       // permit forever rather than risk opening past the real process limit.
       if (!error) permit?.release();
       firstError ||= error;
-      if (!--remaining) callback?.(firstError);
+      if (!--remaining) finish();
     });
   }
 }
@@ -488,6 +523,10 @@ export class SafeTorrentStore extends FSChunkStore {
     this.allowExisting = prepared.allowExisting;
     this.validationError = prepared.error;
     this.closed = false;
+    this.closeError = null;
+    this._closeSettled = false;
+    this._closeWaiters = [];
+    this._retainedPermits = [];
     this._safeFiles = [];
 
     if (!this.validationError) {
@@ -521,52 +560,75 @@ export class SafeTorrentStore extends FSChunkStore {
   }
 
   close(callback) {
-    if (this.closed) return asyncCallback(callback, null);
+    if (this.closed) {
+      if (this._closeSettled) return asyncCallback(callback, this.closeError || null);
+      this._closeWaiters.push(callback);
+      return;
+    }
     this.closed = true;
     let remaining = this._safeFiles.length;
     let firstError = null;
-    if (!remaining) return asyncCallback(callback, null);
+    const settle = () => {
+      if (firstError) this.closeError = firstError;
+      this._closeSettled = true;
+      callback?.(firstError);
+      const waiters = this._closeWaiters;
+      this._closeWaiters = [];
+      for (const waiter of waiters) asyncCallback(waiter, firstError);
+    };
+    if (!remaining) {
+      this._closeSettled = true;
+      const waiters = this._closeWaiters;
+      this._closeWaiters = [];
+      for (const waiter of waiters) asyncCallback(waiter, null);
+      return asyncCallback(callback, null);
+    }
     for (const file of this._safeFiles) file.close(error => {
       firstError ||= error;
-      if (!--remaining) callback?.(firstError);
+      if (!--remaining) settle();
     });
   }
 
   destroy(callback) {
     const finish = closeError => {
-      if (closeError || this.validationError) return asyncCallback(callback, closeError || this.validationError);
-      try {
-        // Never use recursive removal for torrent-controlled paths.  Recheck
-        // every parent, unlink regular files, then remove empty directories.
-        for (const file of this._safeFiles) {
-          if (!file.ownedStat) continue;
-          try {
-            verifyParents(this.root, this.rootStat, file.filename, false);
-            const stat = fs.lstatSync(file.filename);
-            if (stat.isDirectory()) throw boundaryError('Torrent data path was replaced by a directory.');
-            if (!sameObject(file.ownedStat, stat)) throw boundaryError('Torrent data was replaced before it could be removed.');
-            fs.unlinkSync(file.filename); // unlink removes a leaf symlink itself; it never follows it
-          } catch (error) {
-            if (error.code !== 'ENOENT') throw error;
+      if (closeError) return asyncCallback(callback, closeError);
+      const validationError = this.validationError;
+      let cleanupError = null;
+      if (this.rootStat) {
+        try {
+          // Never use recursive removal for torrent-controlled paths. Recheck
+          // every parent, unlink regular files, then remove empty directories.
+          for (const file of this._safeFiles) {
+            if (!file.ownedStat) continue;
+            try {
+              verifyParents(this.root, this.rootStat, file.filename, false);
+              const stat = fs.lstatSync(file.filename);
+              if (stat.isDirectory()) throw boundaryError('Torrent data path was replaced by a directory.');
+              if (!sameObject(file.ownedStat, stat)) throw boundaryError('Torrent data was replaced before it could be removed.');
+              fs.unlinkSync(file.filename); // unlink removes a leaf symlink itself; it never follows it
+            } catch (error) {
+              if (error.code !== 'ENOENT') throw error;
+            }
           }
-        }
-        const directories = [...new Set(this.files.flatMap(file => {
-          const result = [];
-          for (let current = path.dirname(file.path); current !== this.root && isBeneath(this.root, current); current = path.dirname(current)) result.push(current);
-          return result;
-        }))].sort((left, right) => right.length - left.length);
-        for (const directory of directories) {
-          try {
-            verifyParents(this.root, this.rootStat, directory, false);
-            const stat = fs.lstatSync(directory);
-            if (stat.isSymbolicLink()) throw boundaryError('Torrent data directory was replaced by a link.');
-            fs.rmdirSync(directory);
-          } catch (error) {
-            if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+          const directories = [...new Set(this.files.flatMap(file => {
+            const result = [];
+            for (let current = path.dirname(file.path); current !== this.root && isBeneath(this.root, current); current = path.dirname(current)) result.push(current);
+            return result;
+          }))].sort((left, right) => right.length - left.length);
+          for (const directory of directories) {
+            try {
+              verifyParents(this.root, this.rootStat, directory, false);
+              const stat = fs.lstatSync(directory);
+              if (stat.isSymbolicLink()) throw boundaryError('Torrent data directory was replaced by a link.');
+              fs.rmdirSync(directory);
+            } catch (error) {
+              if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error;
+            }
           }
-        }
-        callback?.(null);
-      } catch (error) { callback?.(error); }
+        } catch (error) { cleanupError = error; }
+      }
+      if (validationError) return asyncCallback(callback, validationError);
+      callback?.(cleanupError);
     };
     this.close(finish);
   }

@@ -182,8 +182,18 @@ function assertMacRelease() {
 }
 
 function authenticode(file) {
-  const script = "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $args[0]; [pscustomobject]@{Status=[string]$s.Status;SignatureType=[string]$s.SignatureType;Subject=[string]$s.SignerCertificate.Subject;Thumbprint=[string]$s.SignerCertificate.Thumbprint;TimestampSubject=[string]$s.TimeStamperCertificate.Subject;TimestampThumbprint=[string]$s.TimeStamperCertificate.Thumbprint}|ConvertTo-Json -Compress";
-  const output = commandOutput('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script, file]);
+  // Pass the path via the environment: `-Command <script> <path>` would join
+  // the path into PowerShell command text and never populate $args[0].
+  const script = "$ErrorActionPreference='Stop'; $s=Get-AuthenticodeSignature -LiteralPath $env:FROSTBYTE_SIGN_FILE; [pscustomobject]@{Status=[string]$s.Status;SignatureType=[string]$s.SignatureType;Subject=[string]$s.SignerCertificate.Subject;Thumbprint=[string]$s.SignerCertificate.Thumbprint;TimestampSubject=[string]$s.TimeStamperCertificate.Subject;TimestampThumbprint=[string]$s.TimeStamperCertificate.Thumbprint}|ConvertTo-Json -Compress";
+  const previous = process.env.FROSTBYTE_SIGN_FILE;
+  process.env.FROSTBYTE_SIGN_FILE = file;
+  let output;
+  try {
+    output = commandOutput('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script]);
+  } finally {
+    if (previous === undefined) delete process.env.FROSTBYTE_SIGN_FILE;
+    else process.env.FROSTBYTE_SIGN_FILE = previous;
+  }
   const json = output.split(/\r?\n/).find(line => line.trimStart().startsWith('{'));
   if (!json) throw new Error(`PowerShell returned no Authenticode result for ${file}.`);
   const value = JSON.parse(json);

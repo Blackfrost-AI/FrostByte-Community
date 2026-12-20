@@ -814,6 +814,13 @@ def interrupted(signum, frame):
     raise RuntimeError('Spark setup connection was interrupted; restoring the previous companion.')
 
 
+if globals().get('__name__') == '__main__' and 'payload' not in globals():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception as error:
+        print(json.dumps({'ok': False, 'error': 'Invalid setup payload on stdin: ' + str(error)}), flush=True)
+        raise SystemExit(1)
+
 if payload.get('action') != 'watchdog':
     signal.signal(signal.SIGHUP, interrupted)
     signal.signal(signal.SIGTERM, interrupted)

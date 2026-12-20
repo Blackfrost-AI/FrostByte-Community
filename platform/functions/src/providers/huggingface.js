@@ -41,6 +41,7 @@ export async function search({ query, limit, offset, sort, fetcher, timeoutMs } 
     throw new TypeError('Hugging Face returned an unexpected envelope.');
   }
 
+  const rawPageSize = payload.length;
   const items = payload
     .filter((entry) => entry && typeof entry.id === 'string' && entry.id)
     .map((entry) =>
@@ -71,7 +72,9 @@ export async function search({ query, limit, offset, sort, fetcher, timeoutMs } 
     items,
     // HF has no cursor. We hand back the next offset; the unified layer encodes
     // it into an opaque cursor so clients never depend on the provider's scheme.
-    nextOffset: items.length === clampLimit(limit) ? Math.floor(offset || 0) + items.length : null,
+    // Advance by the raw upstream page size, not the post-filter item count:
+    // a dropped malformed row must not truncate pagination or shift offsets.
+    nextOffset: rawPageSize === clampLimit(limit) ? Math.floor(offset || 0) + rawPageSize : null,
     total: null,
   };
 }

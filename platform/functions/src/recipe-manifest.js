@@ -26,6 +26,15 @@ const slug = (value, label) =>
 const hash = (value, length, label) =>
   new RegExp(`^[a-f0-9]{${length}}$`).test(value || '') ? value : fail(`Invalid ${label}.`);
 const size = value => Number.isSafeInteger(value) && value >= 0 ? value : fail('Invalid file size.');
+// Portable relative path: no backslashes, colons, absolute paths, or . / ..
+// segments. Used for files[].path and composeFile alike.
+const safeRelativePath = (name, label) => {
+  if (/[\\:\x00-\x1f\x7f]/.test(name) || name.startsWith('/')
+    || name.split('/').some(p => !p || p === '.' || p === '..')) {
+    fail(`Recipe ${label} must be a portable relative file name.`);
+  }
+  return name;
+};
 
 export function canonicalJson(value) {
   if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
@@ -59,8 +68,13 @@ function validateModelRef(raw) {
   if (raw == null) return null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) fail('Invalid modelRef.');
   const repoId = /^[\w.-]+\/[\w.-]+$/.test(raw.repoId || '') ? raw.repoId : fail('Invalid model repoId.');
+  const [repoOwner, repoName] = repoId.split('/');
+  for (const segment of [repoOwner, repoName]) {
+    if (!segment || segment === '.' || segment === '..') fail('Invalid model repoId.');
+  }
   const revision = raw.revision ? hash(raw.revision, 40, 'model revision') : '';
   const variant = raw.variant ? text(raw.variant, 64, 'model variant', true) : '';
+  if (variant && !/^[A-Za-z0-9._-]+$/.test(variant)) fail('Invalid model variant.');
   return { repoId, ...(revision ? { revision } : {}), ...(variant ? { variant } : {}) };
 }
 
@@ -78,10 +92,7 @@ export function validateRecipe(raw) {
   let total = 0;
   const seen = new Set();
   const normalizedFiles = files.map(file => {
-    const name = text(file.path, 1024, 'relative file path');
-    if (/[\\:\x00-\x1f]/.test(name) || name.startsWith('/') || name.split('/').some(p => !p || p === '.' || p === '..')) {
-      fail('Recipe paths must be portable relative file names.');
-    }
+    const name = safeRelativePath(text(file.path, 1024, 'relative file path'), 'path');
     const key = name.normalize('NFD').toLowerCase();
     if (seen.has(key)) fail('Duplicate recipe paths.');
     seen.add(key);
@@ -98,7 +109,9 @@ export function validateRecipe(raw) {
     argv = Array.isArray(raw.argv) ? raw.argv : fail('tmux argv must be a list.');
     if (!argv.length || argv.length > 64) fail('tmux argv must have 1–64 items.');
     argv = argv.map(item => {
-      if (typeof item !== 'string' || !item || item.includes('\n') || item.length > 4096) fail('Invalid tmux argv item.');
+      if (typeof item !== 'string' || !item || item.length > 4096 || /[\x00-\x1f\x7f]/.test(item)) {
+        fail('Invalid tmux argv item.');
+      }
       return item;
     });
   } else if (kind === 'docker' || kind === 'compose') {
@@ -107,7 +120,7 @@ export function validateRecipe(raw) {
     image = raw.image ? text(raw.image, 512, 'image', true) : '';
     imageDigest = raw.imageDigest ? hash(raw.imageDigest, 64, 'image digest') : '';
     if (kind === 'compose') {
-      composeFile = raw.composeFile ? text(raw.composeFile, 256, 'compose file', true) : '';
+      composeFile = raw.composeFile ? safeRelativePath(text(raw.composeFile, 256, 'compose file', true), 'compose file') : '';
     }
   } else if (kind === 'native') {
     // native: no extra required fields yet; reserved for systemd-like units

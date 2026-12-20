@@ -33,6 +33,7 @@ export function buildFeedBody(store, { version = 1 } = {}) {
   const containers = [];
   // Local hub publishes recipes; surface each head as a recipe update entry.
   for (const head of store.headsList ? store.headsList() : []) {
+    if (head.withdrawnAt) continue;
     recipes.push({
       id: head.id,
       version: Number(head.currentVersion) || 1,

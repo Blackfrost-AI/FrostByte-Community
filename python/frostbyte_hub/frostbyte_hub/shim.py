@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import platform
+import secrets
 import shutil
 import subprocess
 import sys
@@ -13,6 +16,8 @@ from typing import Any, Callable, Optional
 
 _ORIGINAL_DOWNLOAD: Optional[Callable[..., str]] = None
 _ENABLED = False
+_MUTABLE_REVISIONS = {"", "main"}
+_SHORT_SHA_MIN = 7
 
 
 def frostbyte_state_path(app_dir: Optional[str | os.PathLike[str]] = None) -> Path:
@@ -60,6 +65,103 @@ def _safe_child(root: Path, rel_path: str) -> Optional[Path]:
     return candidate
 
 
+def _sha256_file(path: Path) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _expected_sha256(row: dict[str, Any]) -> Optional[str]:
+    for key in ("sha256", "etag"):
+        value = row.get(key)
+        if isinstance(value, str):
+            cleaned = value.strip().lower()
+            if len(cleaned) == 64 and all(c in "0123456789abcdef" for c in cleaned):
+                return cleaned
+    return None
+
+
+def _revision_matches(requested: str, recorded: str) -> bool:
+    want = (requested or "").strip().lower()
+    got = (recorded or "").strip().lower()
+    if want in _MUTABLE_REVISIONS:
+        return True
+    if not got:
+        return False
+    if want == got:
+        return True
+    # A short commit SHA can match a recorded full 40-hex commit.
+    if (_SHORT_SHA_MIN <= len(want) < 40 and all(c in "0123456789abcdef" for c in want)
+            and len(got) == 40 and got.startswith(want)):
+        return True
+    return False
+
+
+def _recency_key(row: dict[str, Any], path: Path) -> tuple[float, int]:
+    stamp = 0.0
+    for key in ("completedAt", "updatedAt", "finishedAt", "startedAt"):
+        value = row.get(key)
+        if isinstance(value, (int, float)) and value == value:
+            stamp = max(stamp, float(value))
+        elif isinstance(value, str) and value.strip():
+            try:
+                from datetime import datetime
+                ts = value.strip().replace("Z", "+00:00")
+                stamp = max(stamp, datetime.fromisoformat(ts).timestamp())
+            except ValueError:
+                pass
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        mtime = 0
+    return (stamp, mtime)
+
+
+def _validated_file(
+    path: Path,
+    expected_size: Any = None,
+    expected_sha256: Optional[str] = None,
+) -> Optional[Path]:
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        if isinstance(expected_size, int) and expected_size > 0 and path.stat().st_size != expected_size:
+            return None
+    except OSError:
+        return None
+    if expected_sha256:
+        actual = _sha256_file(path)
+        if actual is None or not hmac.compare_digest(actual, expected_sha256):
+            return None
+    return path
+
+
+def _item_file_meta(item: dict[str, Any], rel_norm: str) -> tuple[Any, Optional[str]]:
+    """Per-file size/hash metadata from a downloadedItems entry, if recorded."""
+    files = item.get("files")
+    if isinstance(files, list):
+        for entry in files:
+            if not isinstance(entry, dict):
+                continue
+            entry_path = str(entry.get("path") or entry.get("relative") or entry.get("filePath") or "")
+            entry_path = entry_path.replace("\\", "/").lstrip("/")
+            if entry_path == rel_norm or entry_path.endswith("/" + rel_norm):
+                return entry.get("size"), _expected_sha256(entry)
+    return None, None
+
+
+def _newest_valid(candidates: list[tuple[tuple[float, int], Path]]) -> Optional[Path]:
+    if not candidates:
+        return None
+    candidates.sort(key=lambda entry: entry[0], reverse=True)
+    return candidates[0][1]
+
+
 def list_local_models(app_dir: Optional[str | os.PathLike[str]] = None) -> list[dict[str, Any]]:
     """Return completed local HF and shared models recorded in FrostByte."""
     state = _load_state(app_dir)
@@ -88,15 +190,23 @@ def resolve_local_file(
     subfolder: Optional[str] = None,
     app_dir: Optional[str | os.PathLike[str]] = None,
 ) -> Optional[Path]:
-    """Find a verified completed local copy of `(repo_id, filename)` inside FrostByte."""
+    """Find a completed local copy of `(repo_id, filename)` inside FrostByte.
+
+    The local copy is size-verified and SHA-256-verified whenever the state record
+    carries a SHA-256 (or a 64-hex HF LFS etag). Revision semantics:
+      - absent/"main" (mutable): the newest verified local revision for the file;
+      - full commit SHA / matching tag: exact record revision match;
+      - short commit SHA (>=7 hex chars): prefix match against a pinned 40-hex record.
+    Unmatched tags/short-SHAs miss so the caller falls back to the real downloader.
+    """
     if not repo_id or not filename:
         return None
     rel_target = f"{subfolder.strip('/')}/{filename.lstrip('/')}" if subfolder else filename.lstrip("/")
     rel_norm = rel_target.replace("\\", "/")
     want_rev = (revision or "").strip().lower()
-    is_pinned_sha = len(want_rev) == 40 and all(c in "0123456789abcdef" for c in want_rev)
 
     state = _load_state(app_dir)
+    candidates: list[tuple[tuple[float, int], Path]] = []
 
     # 1. Exact completed HF transfer records (carry exact dest + pinned commit SHA)
     for row in state.get("hfDownloads") or []:
@@ -106,14 +216,12 @@ def resolve_local_file(
             continue
         if str(row.get("filePath", "")).replace("\\", "/") != rel_norm:
             continue
-        if is_pinned_sha and str(row.get("revision", "")).lower() != want_rev:
+        if not _revision_matches(want_rev, str(row.get("revision", ""))):
             continue
         dest = Path(str(row.get("dest", "")))
-        if dest.is_file() and not dest.is_symlink():
-            expected_size = row.get("total")
-            if isinstance(expected_size, int) and expected_size > 0 and dest.stat().st_size != expected_size:
-                continue
-            return dest
+        hit = _validated_file(dest, row.get("total"), _expected_sha256(row))
+        if hit is not None:
+            candidates.append((_recency_key(row, hit), hit))
 
     # 2. Downloaded inventory collections
     for item in state.get("downloadedItems") or []:
@@ -121,44 +229,116 @@ def resolve_local_file(
             continue
         if not _same_repo(str(item.get("repoId", "")), repo_id):
             continue
-        if is_pinned_sha and str(item.get("revision", "")).lower() != want_rev:
+        if not _revision_matches(want_rev, str(item.get("revision", ""))):
             continue
         root = Path(str(item.get("path", "")))
         if root.is_file() and not root.is_symlink() and root.name == Path(rel_norm).name:
-            return root
+            hit = _validated_file(root, item.get("size"), _expected_sha256(item))
+            if hit is not None:
+                candidates.append((_recency_key(item, hit), hit))
         if root.is_dir():
             candidate = _safe_child(root, rel_norm)
-            if candidate and candidate.is_file() and not candidate.is_symlink():
-                return candidate
+            if candidate is not None:
+                expected_size, expected_sha = _item_file_meta(item, rel_norm)
+                hit = _validated_file(candidate, expected_size, expected_sha)
+                if hit is not None:
+                    candidates.append((_recency_key(item, hit), hit))
 
-    return None
+    return _newest_valid(candidates)
 
 
-def zero_copy_materialize(src: Path, dst: Path) -> Path:
-    """Link `src` to `dst` using zero extra disk bytes (hardlink -> APFS clonefile -> symlink)."""
-    src = src.resolve()
-    dst = dst.resolve()
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists() or dst.is_symlink():
+def _paths_match(src: Path, dst: Path) -> bool:
+    """True only for a regular (non-symlink) dst with identical bytes to src."""
+    try:
+        if dst.is_symlink() or not dst.is_file():
+            return False
+        if src.stat().st_size != dst.stat().st_size:
+            return False
         try:
-            if dst.is_file() and os.path.samefile(src, dst):
-                return dst
+            if os.path.samefile(src, dst):
+                return True
         except OSError:
             pass
-        return dst
+        left = _sha256_file(src)
+        right = _sha256_file(dst)
+        return bool(left and right and hmac.compare_digest(left, right))
+    except OSError:
+        return False
+
+
+def _materialize_tmp(src: Path, tmp: Path) -> None:
+    tmp.parent.mkdir(parents=True, exist_ok=True)
     try:
-        os.link(src, dst)
-        return dst
+        os.link(src, tmp)
+        return
+    except FileExistsError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        os.link(src, tmp)
+        return
     except OSError:
         pass
     if sys.platform == "darwin":
         try:
-            res = subprocess.run(["/bin/cp", "-c", str(src), str(dst)], check=False, timeout=15)
-            if res.returncode == 0 and dst.exists():
-                return dst
+            res = subprocess.run(["/bin/cp", "-c", str(src), str(tmp)], check=False, timeout=15)
+            if res.returncode == 0 and tmp.is_file() and not tmp.is_symlink():
+                return
         except OSError:
             pass
-    os.symlink(src, dst)
+        try:
+            if tmp.exists() or tmp.is_symlink():
+                tmp.unlink()
+        except OSError:
+            pass
+    # Final fallback writes real bytes (no dangling symlink to the cache path).
+    shutil.copyfile(src, tmp)
+
+
+def zero_copy_materialize(src: Path, dst: Path, *, root: Optional[Path] = None) -> Path:
+    """Materialize `src` at `dst` via hardlink -> APFS clone -> copy, atomically.
+
+    A pre-existing destination is verified by size + SHA-256 and replaced when it
+    differs. A symlink at `dst` is replaced (never followed), and the final path
+    must remain inside `root` when provided.
+    """
+    src = Path(src)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source file does not exist: {src}")
+    src = src.resolve()
+
+    dst_input = Path(dst)
+    # Check parent containment against the resolved root, but keep the caller's
+    # path spelling and never resolve the final component: a symlink at `dst`
+    # must be detected and replaced rather than silently followed.
+    dst_parent = dst_input.parent
+    if root is not None:
+        root_resolved = Path(root).resolve()
+        try:
+            dst_parent.resolve().relative_to(root_resolved)
+        except ValueError as exc:
+            raise ValueError(f"Destination escapes the local directory: {dst}") from exc
+    dst = dst_parent / dst_input.name
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    if dst.is_dir() and not dst.is_symlink():
+        raise IsADirectoryError(f"Destination is a directory: {dst}")
+    if _paths_match(src, dst):
+        return dst
+
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    try:
+        _materialize_tmp(src, tmp)
+        if not _paths_match(src, tmp):
+            raise OSError("Materialized file does not match the verified source.")
+        os.replace(tmp, dst)
+    finally:
+        try:
+            if tmp.exists() or tmp.is_symlink():
+                tmp.unlink()
+        except OSError:
+            pass
     return dst
 
 
@@ -202,9 +382,10 @@ def enable(app_dir: Optional[str | os.PathLike[str]] = None) -> bool:
             if hit is not None:
                 if local_dir:
                     rel = f"{subfolder.strip('/')}/{filename.lstrip('/')}" if subfolder else filename.lstrip("/")
-                    target = _safe_child(Path(local_dir), rel)
+                    local_root = Path(local_dir)
+                    target = _safe_child(local_root, rel)
                     if target is not None:
-                        return str(zero_copy_materialize(hit, target))
+                        return str(zero_copy_materialize(hit, target, root=local_root))
                 return str(hit)
         return orig(
             repo_id,

@@ -9,6 +9,12 @@
  *
  * Usage:
  *   FROSTBYTE_AUTH_TENANT_ID=<id> node scripts/stamp-firestore-rules.mjs [--dry-run] [--force]
+ *   FROSTBYTE_AUTH_TENANT_ID=<id> node scripts/stamp-firestore-rules.mjs --check
+ *
+ * --check is the deploy-time guard (firebase.json firestore.predeploy): it never
+ * writes, and exits non-zero when the committed tenant literal differs from the
+ * configured tenant. When FROSTBYTE_AUTH_TENANT_ID is absent it falls back to
+ * the non-secret .env.blackfrost-ai-prod value.
  */
 
 import fs from 'node:fs';
@@ -47,16 +53,42 @@ export function stampRules({ source, tenantId, force = false }) {
   };
 }
 
+function envFileTenant(here) {
+  try {
+    const envPath = path.resolve(here, '../.env.blackfrost-ai-prod');
+    const text = fs.readFileSync(envPath, 'utf8');
+    const match = text.match(/^FROSTBYTE_AUTH_TENANT_ID=([A-Za-z0-9_-]{4,64})\s*$/m);
+    return match ? match[1] : '';
+  } catch {
+    return '';
+  }
+}
+
 function main() {
   const argv = process.argv.slice(2);
   const dryRun = argv.includes('--dry-run');
   const force = argv.includes('--force');
-  const tenantId = (process.env.FROSTBYTE_AUTH_TENANT_ID || '').trim();
+  const check = argv.includes('--check');
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  let tenantId = (process.env.FROSTBYTE_AUTH_TENANT_ID || '').trim();
+  if (!tenantId) tenantId = envFileTenant(here);
   if (!tenantId) fail('FROSTBYTE_AUTH_TENANT_ID is required.');
 
-  const here = path.dirname(fileURLToPath(import.meta.url));
   const rulesPath = path.resolve(here, '../../firestore.rules');
   const source = fs.readFileSync(rulesPath, 'utf8');
+
+  if (check) {
+    // Deploy-time guard: fail closed when the committed rules tenant literal
+    // has drifted from the configured tenant (run the stamp script to update).
+    const match = source.match(/firebase\.get\('tenant', ''\) == '([^']+)'/);
+    const committed = match ? match[1] : null;
+    if (committed !== tenantId) {
+      fail(`firestore.rules tenant "${committed ?? 'unknown'}" does not match configured FROSTBYTE_AUTH_TENANT_ID "${tenantId}". Run stamp-firestore-rules.mjs and retry.`);
+      return;
+    }
+    console.log(JSON.stringify({ ok: true, check: true, tenantId, committed }));
+    return;
+  }
 
   let result;
   try {

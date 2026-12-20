@@ -206,6 +206,8 @@ export class DeviceRegistry {
     catch { return false; }
   }
   profile(id) { return this.unlock(clone(this.record(id).profile)); }
+  /** Unlocked profile accessor used by in-process callers (assistant, transport). */
+  get(id) { return this.profile(id); }
   cache(id) {
     const record = this.record(id);
     if (!this.caches.has(record.id)) {
@@ -377,9 +379,12 @@ export class DeviceRegistry {
       status = sanitizeSparkStatus(status);
       if (!status.hardware && record.snapshot?.hardware) status = { ...status, hardware: record.snapshot.hardware };
       const enriched = await this.cache(id).enrich(record.host, publicStatus(status), request => this.request(profile, request), { force });
-      if (!this.records.includes(record)) throw new Error('This device was forgotten while checking it.');
-      const next = { ...record, snapshot: publicStatus(enriched), lastSeen: Date.now() };
-      const records = this.records.map(item => item === record ? next : item);
+      // Re-locate by id after the await: a concurrent configure/select/save may
+      // have replaced the record object while the device was still present.
+      const latest = this.records.find(item => item.id === id);
+      if (!latest) throw new Error('This device was forgotten while checking it.');
+      const next = { ...latest, snapshot: publicStatus(enriched), lastSeen: Date.now() };
+      const records = this.records.map(item => item === latest ? next : item);
       this._commit({ devices: records,
         ...(id === this.selectedId ? { sparkConnection: clone(next.profile), sparkInventory: { host: next.host, ...clone(next.snapshot) } } : {}),
       });

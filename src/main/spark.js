@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import fs from 'node:fs';
 import path from 'node:path';
 import ssh2 from 'ssh2';
@@ -10,7 +11,18 @@ const { Client, utils } = ssh2;
 const MAX_OUTPUT = 8 * 1024 ** 2;
 const MAX_ERROR_OUTPUT = 1024 * 1024;
 const MAX_INPUT = 12 * 1024 ** 2;
+// Successful restrictions are cached by pairing identity AND a key digest so
+// re-pairing the same endpoint with a new key never inherits the old key's
+// unrestricted/restricted state. Entries are bounded and expire; failed probes
+// are never retained.
 const restrictedPairings = new Map();
+const RESTRICTED_TTL_MS = 10 * 60 * 1000;
+const RESTRICTED_MAX_ENTRIES = 64;
+function restrictedPairingKey(profile = {}) {
+  // pairingIdentity now includes a digest of the private key as well as the
+  // public endpoint fields, so a re-paired key cannot reuse a cached success.
+  return pairingIdentity(profile);
+}
 
 /** Reject malformed or mismatched generated keys before storing or enrolling them. */
 export function generateSparkKeyPair(comment = '', generate = utils.generateKeyPairSync) {
@@ -123,10 +135,17 @@ export function sparkExecute(profile, command, { input, signal, onOutput, timeou
   const sshExecutable = native ? resolveOpenSsh() : undefined;
   return new Promise((resolve, reject) => {
     let stdout = '', stderr = '', stdoutBytes = 0, stderrBytes = 0, settled = false, child, client;
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
     const finish = (error, code = 0) => {
       if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener('abort', abort);
       if (error) { child?.kill(); client?.destroy(); reject(error); }
-      else { client?.end(); resolve({ stdout, stderr, code }); }
+      else {
+        const tailOut = stdoutDecoder.end(), tailErr = stderrDecoder.end();
+        if (tailOut) { stdout += tailOut; onOutput?.(tailOut, 'stdout'); }
+        if (tailErr) { stderr = (stderr + tailErr).slice(-16000); onOutput?.(tailErr, 'stderr'); }
+        client?.end(); resolve({ stdout, stderr, code });
+      }
     };
     const abort = () => finish(abortError());
     const timer = setTimeout(() => finish(new Error('Device operation timed out. Check the connection and try again.')), timeout);
@@ -137,7 +156,7 @@ export function sparkExecute(profile, command, { input, signal, onOutput, timeou
         finish(new Error('The device response is too large.'));
         return;
       }
-      const text = data.toString();
+      const text = (isError ? stderrDecoder : stdoutDecoder).write(data);
       if (isError) stderr = (stderr + text).slice(-16000); else stdout += text;
       onOutput?.(text, isError ? 'stderr' : 'stdout');
     };
@@ -193,9 +212,14 @@ function encodeSparkRequest(request) {
 
 /** Upgrade beta.11-beta.15 app keys before using them for another operation. */
 async function ensureRestrictedPairing(profile, options = {}) {
-  const identity = pairingIdentity(profile);
-  if (!identity) return false;
-  if (!restrictedPairings.has(identity)) {
+  const key = restrictedPairingKey(profile);
+  if (!key) return false;
+  const cached = restrictedPairings.get(key);
+  if (cached && !(cached instanceof Promise)) {
+    if (Date.now() - cached.at < RESTRICTED_TTL_MS) return true;
+    restrictedPairings.delete(key);
+  }
+  if (!restrictedPairings.has(key)) {
     const task = (async () => {
       try {
         const ping = sanitizeSparkResponse('pairing:ping', await restrictedRpc(profile, { action: 'pairing:ping' }, { signal: options.signal, timeout: 20000 }));
@@ -210,10 +234,18 @@ async function ensureRestrictedPairing(profile, options = {}) {
       if (ping?.restricted !== true) throw new Error('The device did not confirm its restricted FrostByte key. Pair this device again.');
       return true;
     })();
-    restrictedPairings.set(identity, task);
-    task.catch(() => { if (restrictedPairings.get(identity) === task) restrictedPairings.delete(identity); });
+    if (restrictedPairings.size >= RESTRICTED_MAX_ENTRIES) {
+      for (const [entryKey, entry] of restrictedPairings) {
+        if (!(entry instanceof Promise)) { restrictedPairings.delete(entryKey); break; }
+      }
+    }
+    restrictedPairings.set(key, task);
+    task.then(
+      () => { if (restrictedPairings.get(key) === task) restrictedPairings.set(key, { at: Date.now() }); },
+      () => { if (restrictedPairings.get(key) === task) restrictedPairings.delete(key); },
+    );
   }
-  await restrictedPairings.get(identity);
+  await restrictedPairings.get(key);
   return true;
 }
 
@@ -228,15 +260,16 @@ export async function sparkRequest(profile, request, options = {}) {
   if (managed) {
     try {
       if (request.action === 'assistant:chat:start') {
-        // The pairing helper relays chat frames as they arrive; there is no single JSON reply to parse.
-        const started = await sparkExecute(profile, SPARK_RPC_COMMAND, { ...requestTimeout, ...options, input: encodeSparkRequest(request) });
-        if (started.code || started.stderr) throw new Error('The device could not start this chat. Update its companion.');
-        return started;
+        // Chat streaming emits one NDJSON frame per line on stdout; parsing the
+        // whole stream as a single JSON envelope would always fail.
+        const result = await sparkExecute(profile, SPARK_RPC_COMMAND, { ...requestTimeout, ...options, input: encodeSparkRequest(request) });
+        if (result.code) throw new Error(result.stderr.trim() || 'The device could not start this chat. Update its companion.');
+        return result;
       }
       const data = await restrictedRpc(profile, request, { ...requestTimeout, ...options });
       return sanitizeSparkResponse(request.action, data);
     }
-    finally { if (request.action === 'pairing:revoke') restrictedPairings.delete(pairingIdentity(profile)); }
+    finally { if (request.action === 'pairing:revoke') restrictedPairings.delete(restrictedPairingKey(profile)); }
   }
   const deviceManagement = ['device:telemetry', 'device:recipes', 'device:control'].includes(request.action) && profile?.runtime !== 'mac-native';
   const command = deviceManagement ? SPARK_HOSTD_COMMAND : (profile?.runtime === 'mac-native'

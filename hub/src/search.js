@@ -41,6 +41,7 @@ export function createSearch({ store }) {
     if (kind !== 'model') {
       // Real recipes from the content-addressed store.
       for (const head of store.headsList()) {
+        if (head.withdrawnAt) continue;
         items.push({
           id: head.id, title: head.title || head.id, kind: 'recipe',
           publisher: head.publisher, license: head.license, digest: head.digest,

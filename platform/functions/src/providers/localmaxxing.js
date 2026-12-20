@@ -32,6 +32,7 @@ export async function search({ query, limit, offset, fetcher, timeoutMs } = {}) 
     throw new TypeError('LocalMaxxing returned an unexpected envelope.');
   }
 
+  const rawPageSize = payload.length;
   const items = payload
     .filter((entry) => entry && typeof entry === 'object' && (entry.hfId || entry.id))
     .map((entry) => {
@@ -68,7 +69,8 @@ export async function search({ query, limit, offset, fetcher, timeoutMs } = {}) 
   return {
     provider: name,
     items,
-    nextOffset: items.length === clampLimit(limit) ? Math.floor(offset || 0) + items.length : null,
+    // Advance by the raw upstream page size, not the post-filter item count.
+    nextOffset: rawPageSize === clampLimit(limit) ? Math.floor(offset || 0) + rawPageSize : null,
     total: null,
   };
 }

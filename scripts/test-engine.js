@@ -51,7 +51,7 @@ leecher.setDownloadPath(leechDir);
 try {
   log('\n1. seeding a model file from the always-on box');
   const seeded = await seeder.seed(MODEL_PATH, { name: MODEL_NAME });
-  check('seeder reports the file', seeded.name === MODEL_NAME || !!seeded.infoHash, seeded.name);
+  check('seeder reports the file', seeded.name === MODEL_NAME, seeded.name);
   check('has an infohash', /^[a-f0-9]{40}$/i.test(seeded.infoHash), seeded.infoHash);
   check('magnet link generated', seeded.magnetURI?.startsWith('magnet:'), seeded.magnetURI?.slice(0, 60) + '…');
   check('length matches source', seeded.length === payload.length, `${seeded.length} bytes`);

@@ -11,7 +11,8 @@
     {
       "database": "blackfrost-hub",
       "rules": "firestore.rules",
-      "indexes": "firestore.indexes.json"
+      "indexes": "firestore.indexes.json",
+      "predeploy": ["node functions/scripts/stamp-firestore-rules.mjs --check"]
     }
   ],
   "emulators": {

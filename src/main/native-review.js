@@ -1,14 +1,21 @@
 import path from 'node:path';
 
-function exact(value, max, label) {
+const FORMAT_CHAR_RE = /[\u202a-\u202e\u2066-\u2069\u007f-\u009f]/g;
+function escapeReviewText(value) {
+  return JSON.stringify(value).replace(
+    FORMAT_CHAR_RE,
+    char => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  );
+}
+
+function exact(value, max, label, { escape = true } = {}) {
   if (typeof value !== 'string' || !value || value.length > max || value.includes('\0')) throw new Error(`Invalid ${label}.`);
-  return JSON.stringify(value);
+  return escape ? escapeReviewText(value) : JSON.stringify(value);
 }
 
 // Keep summaries readable. The unabridged, escaped values remain in Details.
 export function reviewLabel(value, max = 160) {
-  const text = JSON.stringify(String(value ?? '')).slice(1, -1)
-    .replace(/[\u202a-\u202e\u2066-\u2069]/g, char => `\\u${char.charCodeAt(0).toString(16)}`);
+  const text = escapeReviewText(String(value ?? '')).slice(1, -1);
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
@@ -33,7 +40,7 @@ export function exactReviewText(value, fallback, max = 4096) {
   if (typeof reviewed !== 'string' || !reviewed || reviewed.length > max || reviewed.includes('\0')) {
     throw new Error('The action contains an invalid review value.');
   }
-  return JSON.stringify(reviewed);
+  return escapeReviewText(reviewed);
 }
 
 /** Native prompt for a renderer-selected public network destination. */
@@ -109,7 +116,9 @@ export function clipboardWriteReview(value) {
     defaultId: 0,
     cancelId: 0,
     message: 'Copy to clipboard?',
-    detail: exact(value, 8192, 'clipboard text'),
+    // Clipboard content is user-supplied text the user is copying verbatim,
+    // not a security decision target — keep its exact JSON rendering.
+    detail: exact(value, 8192, 'clipboard text', { escape: false }),
   };
 }
 

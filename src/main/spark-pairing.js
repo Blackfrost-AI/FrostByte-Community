@@ -320,5 +320,9 @@ finally:
 
 export function pairingIdentity(profile = {}) {
   if (typeof profile.publicKey !== 'string' || typeof profile.privateKey !== 'string') return '';
-  return createHash('sha256').update([profile.host, profile.username, profile.port || 22, profile.hostKey, profile.publicKey].join('\0')).digest('hex');
+  // Bind the identity to a digest of the private key as well: re-pairing the
+  // same endpoint with a new key must not inherit cached pairing state. The key
+  // digest is not secret material and the raw key never enters the identity.
+  const keyDigest = createHash('sha256').update(profile.privateKey).digest('hex');
+  return createHash('sha256').update([profile.host, profile.username, profile.port || 22, profile.hostKey, profile.publicKey, keyDigest].join('\0')).digest('hex');
 }

@@ -285,16 +285,20 @@ test('stop during an in-flight start leaves no process or key file behind', asyn
   });
   const pending = runtime.ensureLoaded('Qwen Test');
   const rejected = assert.rejects(pending);
-  // Let the start reach the readiness loop, then shut down mid-start.
-  await new Promise(resolve => setTimeout(resolve, 400));
+  // Wait for the deterministic spawn signal (the fake spawn recorded the child),
+  // then shut down mid-start so the readiness loop is interrupted.
+  const deadline = Date.now() + 5000;
+  while (calls.length === 0) {
+    if (Date.now() >= deadline) throw new Error('Fixture spawn was never reached.');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   await runtime.stop();
   await rejected;
   assert.equal(runtime.status().running, false);
-  if (calls.length) {
-    const keyFile = calls[0].args[calls[0].args.indexOf('--api-key-file') + 1];
-    await assert.rejects(fs.stat(keyFile));
-    assert.ok(calls[0].child.killed.includes('SIGTERM'));
-  }
+  assert.equal(calls.length, 1, 'exactly one child was started before stop');
+  const keyFile = calls[0].args[calls[0].args.indexOf('--api-key-file') + 1];
+  await assert.rejects(fs.stat(keyFile));
+  assert.ok(calls[0].child.killed.includes('SIGTERM'));
 });
 
 test('llamaManifestRoot prefers a packaged Resources manifest and falls back to the repo', async t => {

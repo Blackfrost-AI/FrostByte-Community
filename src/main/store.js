@@ -414,18 +414,19 @@ export function writeJson(file, data, { maxBytes = Infinity } = {}) {
   const temporary = `${file}.tmp-${process.pid}-${randomUUID()}`;
   const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
   const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow;
-  const fd = fs.openSync(temporary, flags, 0o600);
+  let fd = fs.openSync(temporary, flags, 0o600);
   try {
     fs.writeFileSync(fd, body);
     fs.fsyncSync(fd);
     fs.closeSync(fd);
+    fd = undefined;
     fs.renameSync(temporary, file);
     try {
       const directoryFd = fs.openSync(directory, fs.constants.O_RDONLY);
       try { fs.fsyncSync(directoryFd); } finally { fs.closeSync(directoryFd); }
     } catch { /* directory fsync is unavailable on Windows and some filesystems */ }
   } catch (error) {
-    try { fs.closeSync(fd); } catch { /* already closed */ }
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* already closed */ }
     try { fs.rmSync(temporary, { force: true }); } catch { /* best-effort cleanup */ }
     throw error;
   }
@@ -460,6 +461,9 @@ export class Store {
       } catch { /* malformed saved paths never reach filesystem operations */ }
     }
     this.state.library = library;
+    // Persisted Hub entitlement values can be legacy/corrupt; sanitize once at
+    // load so downstream normalizers never throw on e.g. a numeric period end.
+    this.state.hubEntitlement = this.getHubEntitlement();
     this.state.itemKinds = normalizeItemKinds(this.state.itemKinds);
     this.state.hiddenCatalog = this.state.hiddenCatalog.filter(value => typeof value === 'string' && /^[a-f0-9]{40}$/i.test(value));
     fs.mkdirSync(this.settings.downloadDir, { recursive: true });
@@ -477,14 +481,26 @@ export class Store {
   getHubEntitlement() {
     const raw = this.state.hubEntitlement || { tier: 'free' };
     const tier = typeof raw.tier === 'string' ? raw.tier : 'free';
-    return { tier: ['free', 'plus', 'pro', 'offline'].includes(tier) ? tier : 'free', status: typeof raw.status === 'string' ? raw.status : 'inactive', fetchedAt: Number.isFinite(raw.fetchedAt) ? raw.fetchedAt : 0, currentPeriodEnd: raw.currentPeriodEnd ?? null, entitlements: raw.entitlements ?? {}, source: raw.source ?? 'local' };
+    const periodEnd = raw.currentPeriodEnd;
+    const currentPeriodEnd = typeof periodEnd === 'string' && periodEnd.length > 0 && periodEnd.length <= 40 && Number.isFinite(Date.parse(periodEnd))
+      ? periodEnd
+      : typeof periodEnd === 'number' && Number.isFinite(periodEnd)
+        ? new Date(periodEnd).toISOString()
+        : null;
+    return { tier: ['free', 'plus', 'pro', 'offline'].includes(tier) ? tier : 'free', status: typeof raw.status === 'string' ? raw.status.slice(0, 32) : 'inactive', fetchedAt: Number.isFinite(raw.fetchedAt) ? raw.fetchedAt : 0, currentPeriodEnd, entitlements: raw.entitlements && typeof raw.entitlements === 'object' && !Array.isArray(raw.entitlements) ? raw.entitlements : {}, source: typeof raw.source === 'string' ? raw.source.slice(0, 16) : 'local' };
   }
 
   setHubEntitlement(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Entitlement state is invalid.');
-    const normalized = { tier: String(value.tier || 'free'), status: String(value.status || 'inactive').slice(0, 32), fetchedAt: Number.isFinite(value.fetchedAt) ? value.fetchedAt : Date.now(), currentPeriodEnd: value.currentPeriodEnd ?? null, entitlements: value.entitlements && typeof value.entitlements === 'object' ? value.entitlements : {}, source: String(value.source || 'local').slice(0, 16) };
+    const normalized = { tier: String(value.tier || 'free'), status: String(value.status || 'inactive').slice(0, 32), fetchedAt: Number.isFinite(value.fetchedAt) ? value.fetchedAt : Date.now(), currentPeriodEnd: value.currentPeriodEnd ?? null, entitlements: value.entitlements && typeof value.entitlements === 'object' && !Array.isArray(value.entitlements) ? value.entitlements : {}, source: String(value.source || 'local').slice(0, 16) };
     if (!['free', 'plus', 'pro', 'offline'].includes(normalized.tier)) throw new Error('Unknown entitlement tier.');
-    this._commitStateFields({ hubEntitlement: normalized });
+    const sanitized = { ...normalized, currentPeriodEnd: (() => {
+      const p = normalized.currentPeriodEnd;
+      if (typeof p === 'string' && p.length > 0 && p.length <= 40 && Number.isFinite(Date.parse(p))) return p;
+      if (typeof p === 'number' && Number.isFinite(p)) return new Date(p).toISOString();
+      return null;
+    })() };
+    this._commitStateFields({ hubEntitlement: sanitized });
     return this.getHubEntitlement();
   }
 

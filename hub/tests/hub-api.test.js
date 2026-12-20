@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { createHubApp } from '../src/app.js';
+import { createAuth } from '../src/auth.js';
 import { generateKeypair, signRecipePublish, verifyFeedBody, manifestDigest } from '../src/crypto.js';
 import { validateRecipe } from '../../src/shared/recipe-manifest.js';
 import { FROSTNET_TERMS } from '../../src/shared/release-manifest.js';
@@ -196,16 +201,16 @@ test('Hub bundle latest is content-addressed and digest-bound', async () => {
   } finally { await app.close(); }
 });
 
-test('Hub rejects oversized bodies with 413 and stays alive', async () => {
+test('Hub rejects publish bodies over 1 MiB with 413 and stays alive', async () => {
   const { app } = await startApp();
   const port = app.server.address().port;
   try {
     const result = await new Promise(resolve => {
       const req = http.request({ port, path: '/v1/recipes', method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + app.auth.devToken } }, res => {
-        let d = ''; res.on('data', c => d += c); res.on('end', () => resolve({ status: res.statusCode, body: d }));
+        res.resume(); res.on('end', () => resolve({ status: res.statusCode }));
       });
       req.on('error', e => resolve({ error: e.code }));
-      req.write('x'.repeat(70000));
+      req.write('x'.repeat(1024 * 1024 + 100));
       req.end();
     });
     assert.equal(result.status, 413);
@@ -240,4 +245,222 @@ test('Hub creator lookup returns published recipes', async () => {
     assert.equal(creator.body.creator.pubkey, kp.publicKeyHex);
     assert.ok(creator.body.recipes.some(r => r.id === 'test-recipe'));
   } finally { await app.close(); }
+});
+
+function postJson(tok, body) {
+  return {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(tok ? { Authorization: 'Bearer ' + tok } : {}) },
+    body: typeof body === 'string' ? body : JSON.stringify(body),
+  };
+}
+
+test('S15-01 logout revocation covers base64url variants and persists across restart', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-revocation-'));
+  try {
+    const secret = 's'.repeat(64);
+    const auth1 = createAuth({ devMode: true, secret, dataDir: dir, devPassword: 'correct-horse-battery' });
+    const session = auth1.login({ email: 'dev@blackfrostai.com', password: 'correct-horse-battery' }, 1000);
+    assert.equal(auth1.resolve('Bearer ' + session.token, 1001)?.uid, 'dev');
+    // Non-canonical suffixes are rejected by strict base64url validation.
+    assert.equal(auth1.resolve('Bearer ' + session.token + '=', 1001), null);
+    assert.equal(auth1.resolve('Bearer ' + session.token + '!', 1001), null);
+    assert.equal(auth1.revoke('Bearer ' + session.token, 1001), true);
+    for (const suffix of ['', '=', '==', '!']) {
+      assert.equal(auth1.resolve('Bearer ' + session.token + suffix, 1001), null, 'variant rejected: ' + JSON.stringify(suffix));
+    }
+    // Revocation survives creating a new auth instance over the same data dir.
+    const auth2 = createAuth({ devMode: true, secret, dataDir: dir, devPassword: 'correct-horse-battery' });
+    assert.equal(auth2.resolve('Bearer ' + session.token, 1002), null);
+    const fresh = auth2.login({ email: 'dev@blackfrostai.com', password: 'correct-horse-battery' }, 1002);
+    assert.equal(auth2.resolve('Bearer ' + fresh.token, 1003)?.uid, 'dev');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('S15-02 a second publisher cannot hijack an existing recipe id', async () => {
+  const { app, j } = await startApp();
+  const tok = app.auth.devToken;
+  const a = generateKeypair(), b = generateKeypair();
+  const manifestA = makeManifest(a.publicKeyHex, { id: 'owned-recipe', title: 'Owner A' });
+  const manifestB = makeManifest(b.publicKeyHex, { id: 'owned-recipe', title: 'Hijacker B' });
+  try {
+    const first = await j('/v1/recipes', postJson(tok, { manifest: manifestA, terms: FROSTNET_TERMS, signature: signRecipePublish(manifestA, a.privateKeyHex) }));
+    assert.equal(first.status, 201);
+    const hijack = await j('/v1/recipes', postJson(tok, { manifest: manifestB, terms: FROSTNET_TERMS, signature: signRecipePublish(manifestB, b.privateKeyHex) }));
+    assert.equal(hijack.status, 409);
+    assert.equal(hijack.body.error.code, 'id_owned_by_other_publisher');
+    const head = await j('/v1/recipes/owned-recipe');
+    assert.equal(head.body.manifest.publisher, a.publicKeyHex);
+    const creatorB = await j('/v1/creators/' + b.publicKeyHex);
+    assert.equal(creatorB.body.recipes.length, 0);
+    // Same publisher may advance its own id.
+    const nextA = makeManifest(a.publicKeyHex, { id: 'owned-recipe', title: 'Owner A v2' });
+    const advanced = await j('/v1/recipes', postJson(tok, { manifest: nextA, terms: FROSTNET_TERMS, signature: signRecipePublish(nextA, a.privateKeyHex) }));
+    assert.equal(advanced.status, 201);
+    const head2 = await j('/v1/recipes/owned-recipe');
+    assert.equal(head2.body.head.currentVersion, 2);
+  } finally { await app.close(); }
+});
+
+test('S15-06 catalog model digest is the digest of the returned manifest', async () => {
+  const { app, j } = await startApp();
+  try {
+    const detail = await j('/v1/recipes/' + encodeURIComponent('Qwen/Qwen2.5-7B-Instruct'));
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.status, 'catalog');
+    assert.equal(manifestDigest(detail.body.manifest), detail.body.digest);
+    const byDigest = await j('/v1/manifests/' + detail.body.digest);
+    assert.equal(byDigest.status, 200);
+    assert.equal(manifestDigest(byDigest.body.manifest), detail.body.digest);
+  } finally { await app.close(); }
+});
+
+test('S15-10 fractional changes limit is rejected and integer pages paginate correctly', async () => {
+  const { app, j } = await startApp();
+  const tok = app.auth.devToken;
+  const kp = generateKeypair();
+  try {
+    for (let i = 0; i < 4; i += 1) {
+      const manifest = makeManifest(kp.publicKeyHex, { id: 'page-recipe-' + i });
+      const r = await j('/v1/recipes', postJson(tok, { manifest, terms: FROSTNET_TERMS, signature: signRecipePublish(manifest, kp.privateKeyHex) }));
+      assert.equal(r.status, 201);
+    }
+    const frac = await j('/v1/changes?limit=2.5');
+    assert.equal(frac.status, 400);
+    assert.equal(frac.body.error.code, 'bad_limit');
+    const page1 = await j('/v1/changes?limit=2');
+    assert.equal(page1.status, 200);
+    assert.equal(page1.body.changes.length, 2);
+    assert.ok(page1.body.nextCursor);
+    const page2 = await j('/v1/changes?limit=2&cursor=' + page1.body.nextCursor);
+    assert.equal(page2.status, 200);
+    assert.equal(page2.body.changes.length, 2);
+  } finally { await app.close(); }
+});
+
+test('S15-11/S15-12 large valid recipes publish and JSON null is a 400', async () => {
+  const { app, j } = await startApp();
+  const tok = app.auth.devToken;
+  const kp = generateKeypair();
+  try {
+    const files = Array.from({ length: 1200 }, (_, i) => ({ path: `payload-${i}.bin`, size: 10 + i, sha256: 'a'.repeat(64) }));
+    const manifest = makeManifest(kp.publicKeyHex, { id: 'large-recipe', files });
+    const pub = await j('/v1/recipes', postJson(tok, { manifest, terms: FROSTNET_TERMS, signature: signRecipePublish(manifest, kp.privateKeyHex) }));
+    assert.equal(pub.status, 201, JSON.stringify(pub.body));
+    const nullBody = await j('/v1/recipes', postJson(tok, 'null'));
+    assert.equal(nullBody.status, 400);
+    assert.equal(nullBody.body.error.code, 'bad_request');
+  } finally { await app.close(); }
+});
+
+test('S15-13 default dev accounts use a generated password instead of a fixed default', () => {
+  const auth = createAuth({});
+  assert.equal(auth.devAccountsEnabled, true);
+  assert.ok(typeof auth.devPassword === 'string' && auth.devPassword.length >= 16);
+  assert.throws(() => auth.login({ email: 'dev@blackfrostai.com', password: 'frostbyte-dev' }), err => err.status === 401);
+  const session = auth.login({ email: 'dev@blackfrostai.com', password: auth.devPassword });
+  assert.equal(session.user.uid, 'dev');
+  assert.equal(session.entitlement.tier, 'pro');
+});
+
+test('S15-14 follows are capped at 256, listed, removable, and rate limited', async () => {
+  const { app, j } = await startApp({ tokens: { 'pro-token': { uid: 'pro', tier: 'pro' }, 'free-token': { uid: 'free', tier: 'free' } } });
+  const key = i => i.toString(16).padStart(64, '0');
+  try {
+    for (let i = 1; i <= 256; i += 1) {
+      const r = await j('/v1/follows/' + key(i), { method: 'POST', headers: { Authorization: 'Bearer pro-token' } });
+      assert.equal(r.status, 200, 'follow ' + i);
+    }
+    const cap = await j('/v1/follows/' + key(257), { method: 'POST', headers: { Authorization: 'Bearer pro-token' } });
+    assert.equal(cap.status, 409);
+    assert.equal(cap.body.error.code, 'follow_cap');
+    const list = await j('/v1/me/follows', { headers: { Authorization: 'Bearer pro-token' } });
+    assert.equal(list.status, 200);
+    assert.equal(list.body.limit, 256);
+    assert.equal(list.body.follows.length, 256);
+    const remove = await j('/v1/follows/' + key(1), { method: 'DELETE', headers: { Authorization: 'Bearer pro-token' } });
+    assert.equal(remove.body.removed, true);
+    const again = await j('/v1/follows/' + key(1), { method: 'DELETE', headers: { Authorization: 'Bearer pro-token' } });
+    assert.equal(again.body.removed, false);
+    // Free tier write bucket is 10/min; the 11th follow write is rate limited.
+    for (let i = 300; i < 310; i += 1) {
+      const r = await j('/v1/follows/' + key(i), { method: 'POST', headers: { Authorization: 'Bearer free-token' } });
+      assert.equal(r.status, 200);
+    }
+    const limited = await j('/v1/follows/' + key(310), { method: 'POST', headers: { Authorization: 'Bearer free-token' } });
+    assert.equal(limited.status, 429);
+  } finally { await app.close(); }
+});
+
+test('S15-15 feed, announcements, withdraw tombstone and publisher-key binding routes exist', async () => {
+  const { app, j } = await startApp();
+  const tok = app.auth.devToken;
+  const kp = generateKeypair();
+  const manifest = makeManifest(kp.publicKeyHex, { id: 'withdraw-me' });
+  const authHeaders = { Authorization: 'Bearer ' + tok };
+  try {
+    const pub = await j('/v1/recipes', postJson(tok, { manifest, terms: FROSTNET_TERMS, signature: signRecipePublish(manifest, kp.privateKeyHex) }));
+    assert.equal(pub.status, 201);
+    const feed = await j('/v1/feed?limit=5');
+    assert.equal(feed.status, 200);
+    assert.ok(Array.isArray(feed.body.recipes));
+    assert.ok(feed.body.recipes.some(r => r.id === 'withdraw-me'));
+    const ann = await j('/v1/announcements');
+    assert.equal(ann.status, 200);
+    assert.deepEqual(ann.body.items, []);
+    const del = await j('/v1/recipes/withdraw-me', { method: 'DELETE', headers: authHeaders });
+    assert.equal(del.status, 200);
+    assert.equal(del.body.status, 'withdrawn');
+    assert.equal(del.body.already, false);
+    const gone = await j('/v1/recipes/withdraw-me');
+    assert.equal(gone.status, 410);
+    assert.equal(gone.body.error.code, 'withdrawn');
+    const del2 = await j('/v1/recipes/withdraw-me', { method: 'DELETE', headers: authHeaders });
+    assert.equal(del2.status, 200);
+    assert.equal(del2.body.already, true);
+    const manifestResp = await j('/v1/manifests/' + pub.body.digest);
+    assert.equal(manifestResp.status, 200);
+    const feed2 = await j('/v1/feed');
+    assert.equal(feed2.body.recipes.some(r => r.id === 'withdraw-me'), false);
+
+    // Publisher-key bind + list + unbind (real Ed25519 challenge signature).
+    const key = generateKeypair();
+    const challenge = await j('/v1/me/publisher-key/challenge', postJson(tok, { pubKey: key.publicKeyHex }));
+    assert.equal(challenge.status, 200);
+    const message = `frostbyte-bind/1\n${key.publicKeyHex}\n${challenge.body.nonce}`;
+    const priv = crypto.createPrivateKey({
+      key: Buffer.from('302e020100300506032b657004220420' + key.privateKeyHex, 'hex'),
+      format: 'der', type: 'pkcs8',
+    });
+    const signature = crypto.sign(null, Buffer.from(message, 'utf8'), priv).toString('hex');
+    const bind = await j('/v1/me/publisher-key', postJson(tok, { pubKey: key.publicKeyHex, challengeId: challenge.body.challengeId, signature }));
+    assert.equal(bind.status, 200);
+    const replay = await j('/v1/me/publisher-key', postJson(tok, { pubKey: key.publicKeyHex, challengeId: challenge.body.challengeId, signature }));
+    assert.equal(replay.status, 400);
+    const keys = await j('/v1/me/publisher-keys', { headers: authHeaders });
+    assert.equal(keys.status, 200);
+    assert.ok(keys.body.keys.some(k => k.pubKey === key.publicKeyHex && !k.unboundAt));
+    const unbind = await j('/v1/me/publisher-key/' + key.publicKeyHex, { method: 'DELETE', headers: authHeaders });
+    assert.equal(unbind.status, 200);
+    assert.ok(unbind.body.unboundAt);
+    const notOwner = await j('/v1/me/publisher-key/' + key.publicKeyHex, { method: 'DELETE', headers: authHeaders });
+    assert.equal(notOwner.status, 403);
+  } finally { await app.close(); }
+});
+
+test('S15-17 corrupt hub store is preserved before a new empty store can overwrite it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-corrupt-'));
+  try {
+    const storeFile = path.join(dir, 'hub-store.json');
+    fs.writeFileSync(storeFile, '{not-json');
+    const app = createHubApp({ port: 0, seed: false, dataDir: dir });
+    const backups = fs.readdirSync(dir).filter(name => name.startsWith('hub-store.json.corrupt-'));
+    assert.equal(backups.length, 1);
+    assert.equal(fs.readFileSync(path.join(dir, backups[0]), 'utf8'), '{not-json');
+    await app.close();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

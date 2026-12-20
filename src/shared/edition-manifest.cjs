@@ -99,8 +99,8 @@ const CHECKED_OUT_EDITION_ID = checkedOutEditionId;
 function manifestFor(id) {
   if (id === undefined || id === null || id === '') return EDITIONS[DEFAULT_EDITION_ID];
   const normalized = String(id).trim().toLowerCase();
-  const entry = EDITIONS[normalized];
-  if (!entry) {
+  const entry = Object.hasOwn(EDITIONS, normalized) ? EDITIONS[normalized] : null;
+  if (!entry || entry.id !== normalized) {
     throw new Error(`Unknown FrostByte edition "${id}". Expected one of: ${EDITION_IDS.join(', ')}.`);
   }
   return entry;

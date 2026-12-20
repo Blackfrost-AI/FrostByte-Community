@@ -176,6 +176,7 @@ async function checkGguf(reader) {
     await skip(width);
   };
   const templateFindings = [];
+  const templateUnknown = [];
   const readKey = async () => {
     const keyLen = await len();
     if (keyLen <= 256) {
@@ -197,6 +198,8 @@ async function checkGguf(reader) {
         if (n <= MAX_CHAT_TEMPLATE_INSPECT) {
           const tpl = (await reader.at(pos, n)).toString('utf8');
           templateFindings.push(...inspectJinjaChatTemplate(tpl));
+        } else {
+          templateUnknown.push(finding('template', `GGUF chat template is ${n} bytes, exceeding the ${MAX_CHAT_TEMPLATE_INSPECT}-byte inspection bound; content was not inspected.`));
         }
         pos += n;
       } else {
@@ -207,6 +210,7 @@ async function checkGguf(reader) {
     return result('unknown', 'gguf', [finding('structure', `GGUF metadata walk failed: ${error.message}.`)]);
   }
   if (templateFindings.length) return result('risky-format', 'gguf', templateFindings);
+  if (templateUnknown.length) return result('unknown', 'gguf', templateUnknown);
   return result('safe-format', 'gguf');
 }
 
@@ -374,11 +378,16 @@ function inspectNpy(bytes) {
   // duplicate keys (LAST wins). Matching raw text would let those forms hide
   // an object dtype behind a numeric-looking header. Refuse anything outside
   // the strict canonical single-literal form instead of guessing.
-  const descrMatches = [...header.matchAll(/'descr'\s*:\s*'([^']*)'/g)];
+  const descrMatches = [...header.matchAll(/['"]descr['"]\s*:/g)];
   if (!descrMatches.length) return { finding: '.npy header has no dtype descriptor.' };
   if (descrMatches.length > 1) return { finding: '.npy header repeats the descr key; refusing to guess which one numpy keeps.' };
-  const descr = descrMatches[0][1];
-  if (descr.includes('\\')) return { finding: '.npy dtype descriptor uses string escapes; refusing to guess the decoded dtype.' };
+  const valueStart = descrMatches[0].index + descrMatches[0][0].length;
+  const valueRest = header.slice(valueStart);
+  // Value must be one unescaped single- or double-quoted literal (reject
+  // escapes, adjacent literals, and non-string forms instead of guessing).
+  const valueMatch = /^\s*(?:'([^'\\]*)'|"([^"\\]*)")/.exec(valueRest);
+  if (!valueMatch) return { finding: '.npy dtype descriptor is not a single canonical literal; refusing to guess.' };
+  const descr = valueMatch[1] ?? valueMatch[2];
   // Object dtype (plain 'O' or '|O', possibly a structured field) → the data
   // section is a pickle stream. Anything with an O field is object-bearing.
   if (/(?:^|[|<>='(\[, ])O(?:$|[')\], ])/.test(descr) || descr === 'O' || descr === '|O') {
@@ -386,7 +395,7 @@ function inspectNpy(bytes) {
   }
   // Adjacent string literals ('|' 'O') merge under literal_eval — anything
   // but a single quoted value followed by ',' or '}' is non-canonical.
-  const after = header.slice(descrMatches[0].index + descrMatches[0][0].length).trimStart();
+  const after = valueRest.slice(valueMatch[0].length).trimStart();
   if (after[0] !== ',' && after[0] !== '}') return { finding: '.npy dtype descriptor is not a single canonical literal; refusing to guess.' };
   return {}; // numeric dtype: data-only payload
 }

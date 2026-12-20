@@ -69,9 +69,21 @@ export async function releaseProfile(root) {
   return profileForPackage(await readJson(path.join(root, 'package.json')));
 }
 const artifactFilename = (profile, version, suffix) => `${profile.artifactPrefix}-${version}-${suffix}`;
+// Signed macOS builds use dedicated subdirectories of the edition output
+// directory (see build/signing-macos.cjs: <output>/signed-macos and
+// build/signing-macos-local.cjs: <output>/signed-local). Accept the base
+// output directory or those signed directories so the documented signed
+// workflow can stage/assemble/sign in place without mixing ad-hoc artifacts.
+const NATIVE_DIRECTORY_SUBDIRECTORIES = Object.freeze(['', 'signed-macos', 'signed-local']);
 const assertNativeDirectory = (root, directory, profile) => {
-  if (path.resolve(directory) !== path.resolve(root, profile.outputDirectory)) {
-    throw new Error(`${profile.notesTitle} native releases must use ${profile.outputDirectory}.`);
+  const base = path.resolve(root, profile.outputDirectory);
+  const relative = path.relative(base, path.resolve(directory));
+  const normalized = relative.split(path.sep).join('/');
+  if (path.isAbsolute(relative) || relative.startsWith('..') || !NATIVE_DIRECTORY_SUBDIRECTORIES.includes(normalized)) {
+    const allowed = NATIVE_DIRECTORY_SUBDIRECTORIES
+      .filter(Boolean).map(suffix => `${profile.outputDirectory}/${suffix}`)
+      .join(', ');
+    throw new Error(`${profile.notesTitle} native releases must use ${profile.outputDirectory} or a signed directory (${allowed}).`);
   }
 };
 export async function releaseConfig(root) {
@@ -116,7 +128,10 @@ export async function generatedChanges(root, input) {
   // notices and optional dependency notices can legitimately differ by platform.
   const generated = new Set(['LICENSES.third-party.txt', 'THIRD_PARTY_NOTICES.md', 'licenses/npm-inventory.json',
     'licenses/electron/LICENSE', 'licenses/electron/LICENSES.chromium.html', 'build/icon.icns', 'build/icon.ico', 'assets/brand/app-icon.png']);
-  const status = execFileSync('git', ['status', '--porcelain=v1', '-z', '--untracked-files=all'], { cwd: root, encoding: 'utf8' });
+  // --no-renames keeps `git status -z` to one NUL-separated `XY <path>` field
+  // per entry; renames otherwise emit a second bare `<from-path>` field that
+  // the parser would mistake for a changed file.
+  const status = execFileSync('git', ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'], { cwd: root, encoding: 'utf8' });
   const changes = [];
   for (const entry of status.split('\0').filter(Boolean)) {
     const filename = entry.slice(3);
@@ -146,6 +161,32 @@ export async function stage(root, directory, platform) {
     signing: 'not assessed by staging; see native verification record', generated, artifacts };
   await writeImmutable(path.join(directory, `build-info-${platform}.json`), JSON.stringify(receipt, null, 2) + '\n');
   return receipt;
+}
+/**
+ * Write a native build provenance receipt for artifacts already produced by a
+ * packaging lane (CI), without requiring a prior `begin` build-input record.
+ * The source revision is read from the checked-out commit; assembly still
+ * cross-checks every platform against the same commit/tree, edition, and
+ * version, and re-fingerprints every artifact.
+ */
+export async function receipt(root, directory, platform, { sourceCommit, sourceTree } = {}) {
+  if (!Object.hasOwn(targets, platform)) throw new Error(`Unknown release platform: ${platform}.`);
+  const config = await releaseConfig(root);
+  const profile = await releaseProfile(root);
+  assertNativeDirectory(root, directory, profile);
+  sourceCommit ??= git(root, 'rev-parse', 'HEAD');
+  sourceTree ??= git(root, 'rev-parse', 'HEAD^{tree}');
+  if (!/^[a-f0-9]{40}$/.test(sourceCommit) || !/^[a-f0-9]{40}$/.test(sourceTree)) throw new Error('Invalid source revision for build receipt.');
+  if (git(root, 'rev-parse', `${sourceCommit}^{tree}`) !== sourceTree) throw new Error('Source provenance does not match this repository.');
+  const artifacts = [];
+  for (const [format, suffix] of targets[platform]) {
+    const filename = artifactFilename(profile, config.version, suffix);
+    artifacts.push({ format, filename, ...await fingerprint(path.join(directory, filename)) });
+  }
+  const record = { schemaVersion: 1, edition: config.edition, version: config.version, platform, sourceCommit, sourceTree,
+    signing: 'not assessed by receipt; see native verification record', generated: [], artifacts };
+  await writeImmutable(path.join(directory, `build-info-${platform}.json`), JSON.stringify(record, null, 2) + '\n');
+  return record;
 }
 export async function assemble(root, directory) {
   const config = await releaseConfig(root);
@@ -202,6 +243,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   else if (command === 'begin' && args.length === 1) console.log(JSON.stringify(await begin(root, path.resolve(args[0])), null, 2));
   else if (command === 'stage' && args.length === 2) console.log(JSON.stringify(await stage(root, path.resolve(args[1]), args[0]), null, 2));
+  else if (command === 'receipt' && args.length === 2) console.log(JSON.stringify(await receipt(root, path.resolve(args[1]), args[0]), null, 2));
   else if (command === 'assemble' && args.length === 1) console.log(JSON.stringify(await assemble(root, path.resolve(args[0])), null, 2));
-  else throw new Error('Usage: release.mjs profile | check | begin DIRECTORY | stage PLATFORM DIRECTORY | assemble DIRECTORY');
+  else throw new Error('Usage: release.mjs profile | check | begin DIRECTORY | stage PLATFORM DIRECTORY | receipt PLATFORM DIRECTORY | assemble DIRECTORY');
 }

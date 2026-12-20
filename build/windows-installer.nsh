@@ -4,7 +4,8 @@
 !define FROSTBYTE_TORRENT_PROGID "FrostByte.Torrent"
 !define FROSTBYTE_MAGNET_PROGID "FrostByte.Magnet"
 !define FROSTBYTE_PROTOCOL_PROGID "FrostByte.Protocol"
-!define FROSTBYTE_APPLICATIONS_KEY "Software\Classes\Applications\FrostByte.exe"
+!define FROSTBYTE_IPFS_PROGID "FrostByte.IPFS"
+!define FROSTBYTE_APPLICATIONS_KEY "Software\Classes\Applications\${FROSTBYTE_EXECUTABLE_FILENAME}"
 !define FROSTBYTE_CAPABILITIES_ROOT "Software\FrostByte"
 !define FROSTBYTE_REGISTERED_NAME "FrostByte"
 !define FROSTBYTE_FRIENDLY_NAME "FrostByte"
@@ -27,6 +28,10 @@
   WriteRegStr HKCU "Software\Classes\frostbyte" "URL Protocol" ""
   WriteRegStr HKCU "Software\Classes\frostbyte\DefaultIcon" "" '$\"$INSTDIR\${FROSTBYTE_EXECUTABLE_FILENAME}$\",0'
   WriteRegStr HKCU "Software\Classes\frostbyte\shell\open\command" "" '$\"$INSTDIR\${FROSTBYTE_EXECUTABLE_FILENAME}$\" $\"%1$\"'
+  WriteRegStr HKCU "Software\Classes\ipfs" "" "URL:${FROSTBYTE_FRIENDLY_NAME} IPFS"
+  WriteRegStr HKCU "Software\Classes\ipfs" "URL Protocol" ""
+  WriteRegStr HKCU "Software\Classes\ipfs\DefaultIcon" "" '$\"$INSTDIR\${FROSTBYTE_EXECUTABLE_FILENAME}$\",0'
+  WriteRegStr HKCU "Software\Classes\ipfs\shell\open\command" "" '$\"$INSTDIR\${FROSTBYTE_EXECUTABLE_FILENAME}$\" $\"%1$\"'
   WriteRegStr HKCU "${FROSTBYTE_APPLICATIONS_KEY}" "FriendlyAppName" "${FROSTBYTE_FRIENDLY_NAME}"
   WriteRegStr HKCU "${FROSTBYTE_APPLICATIONS_KEY}\SupportedTypes" ".torrent" ""
   WriteRegStr HKCU "${FROSTBYTE_APPLICATIONS_KEY}\shell\open\command" "" '$\"$INSTDIR\${FROSTBYTE_EXECUTABLE_FILENAME}$\" $\"%1$\"'
@@ -37,6 +42,7 @@
   WriteRegStr HKCU "${FROSTBYTE_CAPABILITIES_ROOT}\Capabilities\FileAssociations" ".torrent" "${FROSTBYTE_TORRENT_PROGID}"
   WriteRegStr HKCU "${FROSTBYTE_CAPABILITIES_ROOT}\Capabilities\URLAssociations" "magnet" "${FROSTBYTE_MAGNET_PROGID}"
   WriteRegStr HKCU "${FROSTBYTE_CAPABILITIES_ROOT}\Capabilities\URLAssociations" "frostbyte" "${FROSTBYTE_PROTOCOL_PROGID}"
+  WriteRegStr HKCU "${FROSTBYTE_CAPABILITIES_ROOT}\Capabilities\URLAssociations" "ipfs" "${FROSTBYTE_IPFS_PROGID}"
   WriteRegStr HKCU "Software\RegisteredApplications" "${FROSTBYTE_REGISTERED_NAME}" "${FROSTBYTE_CAPABILITIES_ROOT}\Capabilities"
 
   ; Supply a fallback only when neither the merged registry nor Windows' chosen
@@ -84,6 +90,12 @@
   ${If} $0 == '$\"$INSTDIR\${FROSTBYTE_EXECUTABLE_FILENAME}$\" $\"%1$\"'
   ${AndIf} $1 == "URL:${FROSTBYTE_FRIENDLY_NAME} Sign-In"
     DeleteRegKey HKCU "Software\Classes\frostbyte"
+  ${EndIf}
+  ReadRegStr $0 HKCU "Software\Classes\ipfs\shell\open\command" ""
+  ReadRegStr $1 HKCU "Software\Classes\ipfs" ""
+  ${If} $0 == '$\"$INSTDIR\${FROSTBYTE_EXECUTABLE_FILENAME}$\" $\"%1$\"'
+  ${AndIf} $1 == "URL:${FROSTBYTE_FRIENDLY_NAME} IPFS"
+    DeleteRegKey HKCU "Software\Classes\ipfs"
   ${EndIf}
   ReadRegStr $0 HKCU "Software\Classes\magnet\shell\open\command" ""
   ReadRegStr $1 HKCU "Software\Classes\magnet" ""

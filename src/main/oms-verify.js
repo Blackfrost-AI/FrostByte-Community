@@ -10,9 +10,10 @@
  * - Zero external dependencies; uses Node `node:crypto` (`X509Certificate`, `verify`).
  * - Strictly bounded bundle reads (<= 2 MiB) and streaming SHA-256 hashing of model files.
  * - Verifies exact DSSE PAE (`DSSEv1 <len> <type> <len> <payload>`).
- * - Never overclaims: distinguishes `verified-key` (pinned key or trusted root CA)
- *   from `verified-bundle` (cryptographically valid self-contained Fulcio/X.509 bundle
- *   whose signer identity is shown transparently without an online trust-root fetch).
+ * - Never overclaims: `verified-key` only when signed by a pinned public key or a
+ *   certificate that chains to a supplied trust root CA. An unanchored embedded
+ *   certificate is reported as `self-signed-bundle` / `untrusted-bundle`, never
+ *   promoted to a verified signature.
  */
 import { createHash, createPublicKey, verify as cryptoVerify, X509Certificate } from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -118,7 +119,7 @@ export async function findOmsBundle(modelRoot) {
  * Returns:
  *   {
  *     present: boolean,
- *     verdict: 'verified-key' | 'verified-bundle' | 'mismatch' | 'invalid-signature' | 'malformed' | 'unsigned',
+ *     verdict: 'verified-key' | 'verified-bundle' | 'self-signed-bundle' | 'untrusted-bundle' | 'mismatch' | 'invalid-signature' | 'malformed' | 'unsigned',
  *     bundleFile: string,
  *     signer: string,
  *     issuer: string,
@@ -211,12 +212,17 @@ export async function verifyOmsBundle(modelRoot, {
   let publicKey = null;
   let certMeta = { identity: '', issuer: '', fingerprint256: '' };
   let trustMatched = false;
+  let certSelfSigned = false;
+  let certAnchored = false;
+  let trustNote = '';
+  const rootsSupplied = Array.isArray(trustedRootCertPems) && trustedRootCertPems.length > 0;
 
   if (trustedPublicKeyPem) {
     try {
       publicKey = createPublicKey(trustedPublicKeyPem);
       certMeta.identity = vm.publicKey?.hint ? `key:${String(vm.publicKey.hint).slice(0, 120)}` : 'pinned-public-key';
       trustMatched = true;
+      certAnchored = true;
     } catch {
       return { ...base, present: true, bundleFile: bundleRel, predicateType, verdict: 'malformed', detail: 'Supplied trusted public key is invalid.' };
     }
@@ -226,13 +232,37 @@ export async function verifyOmsBundle(modelRoot, {
       const x509 = new X509Certificate(der);
       publicKey = x509.publicKey;
       certMeta = extractCertMetadata(x509);
-      if (Array.isArray(trustedRootCertPems) && trustedRootCertPems.length) {
+      // Reject certificates outside their validity window before trusting them.
+      const now = Date.now();
+      const validFrom = x509.validFromDate instanceof Date ? x509.validFromDate.getTime() : Date.parse(x509.validFrom);
+      const validTo = x509.validToDate instanceof Date ? x509.validToDate.getTime() : Date.parse(x509.validTo);
+      if (Number.isFinite(validFrom) && now < validFrom) {
+        return { ...base, present: true, bundleFile: bundleRel, predicateType, signer: certMeta.identity, verdict: 'malformed', detail: 'Embedded X.509 certificate is not valid yet.' };
+      }
+      if (Number.isFinite(validTo) && now > validTo) {
+        return { ...base, present: true, bundleFile: bundleRel, predicateType, signer: certMeta.identity, verdict: 'malformed', detail: 'Embedded X.509 certificate has expired.' };
+      }
+      // Self-signed means issuer == subject AND the certificate verifies under
+      // its own key — not merely a matching subject/issuer string.
+      try {
+        certSelfSigned = x509.subject === x509.issuer && Boolean(x509.verify(x509.publicKey));
+      } catch { certSelfSigned = false; }
+      if (rootsSupplied) {
         for (const rootPem of trustedRootCertPems) {
           try {
             const rootCert = new X509Certificate(rootPem);
-            if (x509.verify(rootCert.publicKey)) { trustMatched = true; break; }
+            if (rootCert.ca !== true) continue;
+            const rootTo = rootCert.validToDate instanceof Date ? rootCert.validToDate.getTime() : Date.parse(rootCert.validTo);
+            if (Number.isFinite(rootTo) && now > rootTo) continue;
+            if (!x509.checkIssued(rootCert)) continue;
+            if (x509.verify(rootCert.publicKey)) { trustMatched = true; certAnchored = true; break; }
           } catch { /* skip bad root */ }
         }
+        if (!trustMatched) trustNote = 'certificate does not chain to any supplied trust root CA';
+      } else if (certSelfSigned) {
+        trustNote = 'self-signed certificate (no trust root supplied)';
+      } else {
+        trustNote = 'issuer certificate is not present (no trust root supplied)';
       }
     } catch {
       return { ...base, present: true, bundleFile: bundleRel, predicateType, verdict: 'malformed', detail: 'Embedded X.509 certificate could not be parsed.' };
@@ -329,7 +359,24 @@ export async function verifyOmsBundle(modelRoot, {
     };
   }
 
-  const verdict = trustMatched ? 'verified-key' : 'verified-bundle';
+  let verdict = 'verified-key';
+  let detail = '';
+  if (trustMatched) {
+    verdict = 'verified-key';
+    detail = `Verified OpenSSF OMS signature (${certMeta.identity}) · ${checkedFiles} file${checkedFiles === 1 ? '' : 's'} matched.`;
+  } else if (certAnchored) {
+    verdict = 'verified-bundle';
+    detail = `Valid OMS signature bundle (${certMeta.identity}) · ${checkedFiles} file${checkedFiles === 1 ? '' : 's'} matched.`;
+  } else if (rootsSupplied) {
+    verdict = 'untrusted-bundle';
+    detail = `Cryptographically valid OMS bundle (${certMeta.identity}) · ${checkedFiles} file${checkedFiles === 1 ? '' : 's'} matched, but ${trustNote || 'signer is not anchored to a supplied trust root'}.`;
+  } else if (certSelfSigned) {
+    verdict = 'self-signed-bundle';
+    detail = `Cryptographically valid OMS bundle signed with a self-signed certificate (${certMeta.identity}) · ${checkedFiles} file${checkedFiles === 1 ? '' : 's'} matched, but signer is NOT anchored to a trust root.`;
+  } else {
+    verdict = 'untrusted-bundle';
+    detail = `Cryptographically valid OMS bundle (${certMeta.identity}) · ${checkedFiles} file${checkedFiles === 1 ? '' : 's'} matched, but ${trustNote || 'signer is not anchored to a trust root'}.`;
+  }
   return {
     ...base,
     present: true,
@@ -343,9 +390,9 @@ export async function verifyOmsBundle(modelRoot, {
     missingFiles: [],
     mismatchedFiles: [],
     verdict,
-    detail: trustMatched
-      ? `Verified OpenSSF OMS signature (${certMeta.identity}) · ${checkedFiles} file${checkedFiles === 1 ? '' : 's'} matched.`
-      : `Valid OMS signature bundle (${certMeta.identity}) · ${checkedFiles} file${checkedFiles === 1 ? '' : 's'} matched (signer cert inspected locally).`,
+    detail,
+    trustAnchored: trustMatched,
+    selfSigned: certSelfSigned,
   };
 }
 

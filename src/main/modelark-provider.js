@@ -201,13 +201,14 @@ export class ModelArkHoldTracker {
     for (const hold of holds) {
       if (
         !hold || typeof hold !== 'object'
-        || typeof hold.id !== 'string' || !hold.id.trim()
         || typeof hold.root !== 'string' || !path.isAbsolute(hold.root) || hold.root.includes('\0')
       ) continue;
-      const existing = this._holds.get(hold.id);
+      let id;
+      try { id = validateModelarkId(hold.id, 'hold id'); } catch { continue; }
+      const existing = this._holds.get(id);
       if (existing) continue;
-      this._holds.set(hold.id, {
-        id: hold.id,
+      this._holds.set(id, {
+        id,
         root: hold.root,
         artifactId: typeof hold.artifactId === 'string' ? hold.artifactId : '',
         manifestDigest: typeof hold.manifestDigest === 'string' ? hold.manifestDigest : '',
@@ -215,7 +216,7 @@ export class ModelArkHoldTracker {
         fileCount: typeof hold.fileCount === 'number' ? hold.fileCount : 0,
         socketPath: typeof socketPath === 'string' ? socketPath : '',
       });
-      this._latestId = hold.id;
+      this._latestId = id;
     }
     return this.list();
   }
@@ -230,21 +231,24 @@ export class ModelArkHoldTracker {
     const hold = data?.envelope?.hold;
     if (
       hold && typeof hold === 'object'
-      && typeof hold.id === 'string' && hold.id
       && typeof hold.root === 'string' && path.isAbsolute(hold.root) && !hold.root.includes('\0')
     ) {
-      const record = {
-        id: hold.id,
-        root: hold.root,
-        artifactId: typeof data.envelope.artifactId === 'string' ? data.envelope.artifactId : '',
-        manifestDigest: typeof data.envelope.manifestDigest === 'string' ? data.envelope.manifestDigest : '',
-        managed: hold.managed !== false,
-        fileCount: Array.isArray(data.envelope.files) ? data.envelope.files.length : 0,
-        socketPath: typeof socketPath === 'string' ? socketPath : '',
-      };
-      this._holds.delete(hold.id);
-      this._holds.set(hold.id, record);
-      this._latestId = hold.id;
+      let id = '';
+      try { id = validateModelarkId(hold.id, 'hold id'); } catch { id = ''; }
+      if (id) {
+        const record = {
+          id,
+          root: hold.root,
+          artifactId: typeof data.envelope.artifactId === 'string' ? data.envelope.artifactId : '',
+          manifestDigest: typeof data.envelope.manifestDigest === 'string' ? data.envelope.manifestDigest : '',
+          managed: hold.managed !== false,
+          fileCount: Array.isArray(data.envelope.files) ? data.envelope.files.length : 0,
+          socketPath: typeof socketPath === 'string' ? socketPath : '',
+        };
+        this._holds.delete(id);
+        this._holds.set(id, record);
+        this._latestId = id;
+      }
     }
     return data;
   }
@@ -262,14 +266,16 @@ export class ModelArkHoldTracker {
   }
 
   endShare(id) {
-    if (typeof id !== 'string' || !id) return;
-    const count = (this._activeShares.get(id) || 0) - 1;
-    if (count <= 0) this._activeShares.delete(id);
-    else this._activeShares.set(id, count);
+    if (typeof id !== 'string' || !id.trim()) return;
+    const clean = id.trim();
+    const count = (this._activeShares.get(clean) || 0) - 1;
+    if (count <= 0) this._activeShares.delete(clean);
+    else this._activeShares.set(clean, count);
   }
 
   isSharePending(id) {
-    return (this._activeShares.get(id) || 0) > 0;
+    if (typeof id !== 'string' || !id.trim()) return false;
+    return (this._activeShares.get(id.trim()) || 0) > 0;
   }
 
   assertCanRelease(hold, { liveTorrents = [], persistedTransfers = [], library = [] } = {}) {
@@ -297,9 +303,10 @@ export class ModelArkHoldTracker {
   }
 
   delete(id) {
-    if (typeof id !== 'string' || !id) return false;
-    const removed = this._holds.delete(id);
-    if (this._latestId === id) {
+    if (typeof id !== 'string' || !id.trim()) return false;
+    const clean = id.trim();
+    const removed = this._holds.delete(clean);
+    if (this._latestId === clean) {
       const keys = [...this._holds.keys()];
       this._latestId = keys.length ? keys[keys.length - 1] : null;
     }

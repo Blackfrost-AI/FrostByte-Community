@@ -5,6 +5,10 @@ All notable changes to FrostByte Community. Releases are published on
 OpenPGP-signed SHA256SUMS. Historical releases (1.2.0, 1.0.0) predate this
 changelog; their notes live in the release archive.
 
+## 3.3.4 — 2026-12-19
+
+FrostByte 3.3.4 is a comprehensive hardening release addressing a full review of the desktop app, companion services, Hub API, cloud backend, website, and release tooling. It fixes persistence and missing-method failures, tightens integrity/attestation checks, closes hostd and Hub security gaps, hardens download redirects, and repairs release/CI gates and test coverage.
+
 ## 3.3.3 — 2026-12-05
 
 FrostByte 3.3.3 introduces the geometry-aware Hardware-Fit engine, measured local `llama-bench` throughput, zero-copy Ollama/LM Studio bridges, allowlisted HF WebSeeds with canonical cross-machine swarms, the 5-pillar Model Safety Passport with OpenSSF Model Signing (OMS v1.0) & streaming Zip64/Jinja2 format checks, Extinction Risk & Preservation Autopilot, hash-pinned Ed25519 quant verification, Personal Mesh QR/Tailscale pairing, and open-core Team Governance & Lab Seedbox Kits.

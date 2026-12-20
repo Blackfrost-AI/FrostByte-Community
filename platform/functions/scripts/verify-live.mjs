@@ -14,6 +14,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 const PROJECT = 'blackfrost-ai-prod';
 const DATABASE = 'blackfrost-hub';
@@ -103,12 +104,45 @@ async function readDoc(collection, id) {
   return result.status === 200 ? result.json : null;
 }
 
+/** Delete every document in `collection` whose `field` equals the string `value`. */
+async function deleteDocsWhere(collection, field, value) {
+  const result = await gcp(
+    `https://firestore.googleapis.com/v1/projects/${PROJECT}/databases/${DATABASE}/documents:runQuery`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: collection }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: field },
+              op: 'EQUAL',
+              value: { stringValue: value },
+            },
+          },
+          limit: 200,
+        },
+      }),
+    },
+  );
+  const rows = Array.isArray(result.json) ? result.json : [];
+  let removed = 0;
+  for (const row of rows) {
+    const name = row?.document?.name;
+    if (!name) continue;
+    const response = await gcp(`https://firestore.googleapis.com/v1/${name}`, { method: 'DELETE' });
+    if (response.status === 200 || response.status === 404) removed += 1;
+  }
+  return removed;
+}
+
 async function main() {
   if (!API_KEY) throw new Error('FIREBASE_WEB_API_KEY is required.');
   if (!TENANT_ID) throw new Error('FROSTBYTE_AUTH_TENANT_ID is required — verify against the tenant, never the root pool.');
   TOKEN = accessToken();
 
   let uid = '';
+  let rawKey = '';
   const created = [];
 
   try {
@@ -294,6 +328,7 @@ async function main() {
     const keyCreate = await call('/v1/api-keys', { token: idToken, method: 'POST', body: { label: 'verify' } });
     record('pro tier api-key create is 200', 200, keyCreate.status);
     const plaintext = keyCreate.json?.key || '';
+    rawKey = plaintext;
     record('api key has the bfk_ shape', true, /^bfk_[a-z0-9]{8}_[A-Za-z0-9_-]{32,}$/.test(plaintext));
 
     const keyAuth = await call('/v1/me', { token: plaintext });
@@ -334,12 +369,25 @@ async function main() {
   } finally {
     // --- Cleanup ----------------------------------------------------------
     if (uid) {
+      // Delete the API-key doc (hash of the throwaway plaintext), usage
+      // counters, audit entries, and any other uid-keyed records the run left.
       for (const [collection, id] of [['users', uid], ['subscriptions', uid], ...created]) {
         try {
           await deleteDoc(collection, id);
         } catch {
           /* already gone */
         }
+      }
+      const keyHash = rawKey ? createHash('sha256').update(rawKey, 'utf8').digest('hex') : '';
+      if (keyHash) {
+        try { await deleteDoc('apiKeys', keyHash); } catch { /* already gone */ }
+      }
+      for (const [collection, field] of [
+        ['apiKeys', 'uid'], ['usage', 'uid'], ['auditLog', 'uid'],
+        ['entitlementOverrides', 'uid'], ['follows', 'uid'],
+        ['hardwareProfiles', 'uid'], ['savedModels', 'uid'],
+      ]) {
+        try { await deleteDocsWhere(collection, field, uid); } catch { /* best effort */ }
       }
       try {
         await gcp(`${AUTH_ROOT}/accounts:delete`, {

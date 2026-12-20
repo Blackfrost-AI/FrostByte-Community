@@ -5,7 +5,7 @@
 // binary with --remote-debugging-port=0, read the DevTools endpoint off stdout,
 // then attach over CDP.
 //
-// Usage:  node scripts/verify-installed.mjs [--app <path>] [--tier free]
+// Usage:  node scripts/verify-installed.mjs [--app <path>] [--tier free|plus|pro|offline]
 // Exit 0 only when every assertion passes.
 //
 // Consent note: accepting the real terms raises a native modal (showReview),
@@ -30,6 +30,12 @@ const argOf = (flag, fallback) => {
   return i !== -1 && args[i + 1] ? args[i + 1] : fallback;
 };
 const APP = argOf('--app', '/Applications/FrostByte.app');
+const TIER = argOf('--tier', 'free');
+const TIERS = ['free', 'plus', 'pro', 'offline'];
+if (!TIERS.includes(TIER)) {
+  console.error(`FAIL unknown --tier: ${TIER} (expected one of ${TIERS.join(', ')})`);
+  process.exit(1);
+}
 const BINARY = path.join(APP, 'Contents', 'MacOS', 'FrostByte');
 
 if (!fs.existsSync(BINARY)) {
@@ -90,6 +96,11 @@ child.on('exit', (code, sig) => {
 
 try {
   const endpoint = await endpointPromise;
+  // Mirror test-packaged.js: never attach CDP to a non-loopback endpoint.
+  const endpointUrl = new URL(endpoint);
+  if (endpointUrl.protocol !== 'ws:' || !['127.0.0.1', '[::1]'].includes(endpointUrl.hostname)) {
+    throw new Error(`Unexpected DevTools endpoint: ${endpoint}`);
+  }
   const browser = await chromium.connectOverCDP(endpoint, { timeout: 15000 });
   const deadline = Date.now() + 20000;
   let page;
@@ -196,8 +207,10 @@ try {
   // An unsubscribed install must resolve to the free/offline tier. Plus/Pro is
   // only ever server-granted, so a fresh profile can never claim more.
   check('entitlement resolves without error', !ent?.threw, ent?.threw);
-  check('unsubscribed install is free tier', ent?.tier === 'free', ent?.tier);
-  check('unsubscribed install has no grants', Object.keys(ent?.entitlements ?? {}).length === 0);
+  check(`unsubscribed install is ${TIER} tier`, ent?.tier === TIER, ent?.tier);
+  if (TIER === 'free' || TIER === 'offline') {
+    check('unsubscribed install has no grants', Object.keys(ent?.entitlements ?? {}).length === 0);
+  }
 
   // Read the version from the renderer's own bundle rather than app:state.
   // currentState() builds the full catalog, devices, studio and IPFS

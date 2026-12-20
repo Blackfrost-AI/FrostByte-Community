@@ -46,58 +46,97 @@ function dayKey(nowMs) {
  * @param {'discovery'|'writes'|'admin'|'desktopExchange'|'anonReads'} options.bucket
  * @param {() => number} [options.now]
  */
+/**
+ * Fixed-window check+increment. Prefers the store's atomic transactional
+ * implementation (`consumeFixedWindow`) so concurrent bursts cannot overshoot;
+ * falls back to read-then-increment only for partial test fakes.
+ */
+async function consumeFixedWindow({ store, uid, windowId, bucket, limit, message, retryAfterSeconds }) {
+  if (typeof store.consumeFixedWindow === 'function') {
+    const result = await store.consumeFixedWindow(uid, windowId, bucket, limit);
+    if (!result.allowed) throw rateLimited(message, retryAfterSeconds);
+    return result.used;
+  }
+  const usage = (await store.getUsage(uid, windowId)) || {};
+  if ((Number(usage[bucket]) || 0) >= limit) throw rateLimited(message, retryAfterSeconds);
+  await store.incrementUsage(uid, windowId, bucket);
+  return Number(usage[bucket]) + 1;
+}
+
 export async function consume({ store, uid, tier, bucket, now = () => Date.now() }) {
   const nowMs = now();
   const limits = limitsFor(tier);
+  const mKey = `m${minuteKey(nowMs)}`;
 
   // The admin console gets its own fixed 60 req/min budget per uid, independent
   // of plan tier and with no daily cap (operators triage in bursts).
   if (bucket === 'admin') {
-    const minuteUsage = (await store.getUsage(uid, `m${minuteKey(nowMs)}`)) || {};
-    if ((Number(minuteUsage.admin) || 0) >= limits.adminPerMinute) {
-      throw rateLimited('Admin rate limit reached. Try again in a minute.', 60);
-    }
-    await store.incrementUsage(uid, `m${minuteKey(nowMs)}`, 'admin');
+    await consumeFixedWindow({
+      store, uid, windowId: mKey, bucket: 'admin', limit: limits.adminPerMinute,
+      message: 'Admin rate limit reached. Try again in a minute.', retryAfterSeconds: 60,
+    });
     return;
   }
 
   // Unauthenticated desktop code exchange gets a strict per-IP minute ceiling.
   if (bucket === 'desktopExchange') {
-    const minuteUsage = (await store.getUsage(uid, `m${minuteKey(nowMs)}`)) || {};
-    if ((Number(minuteUsage.desktopExchange) || 0) >= 20) {
-      throw rateLimited('Too many desktop sign-in attempts. Wait a minute and try again.', 60);
-    }
-    await store.incrementUsage(uid, `m${minuteKey(nowMs)}`, 'desktopExchange');
+    await consumeFixedWindow({
+      store, uid, windowId: mKey, bucket: 'desktopExchange', limit: 20,
+      message: 'Too many desktop sign-in attempts. Wait a minute and try again.', retryAfterSeconds: 60,
+    });
     return;
   }
 
   // Anonymous recipe-plane reads (search/recipes/manifests/changes) get a
   // per-IP minute ceiling matching the documented anon 60/min contract. The
-  // uid here is the `ip:<hash>` key from recipes.js — never a real account.
+  // uid here is the `ip:<hash>` key from client-ip.js — never a real account.
   if (bucket === 'anonReads') {
-    const minuteUsage = (await store.getUsage(uid, `m${minuteKey(nowMs)}`)) || {};
-    if ((Number(minuteUsage.anonReads) || 0) >= 60) {
-      throw rateLimited('Anonymous read limit reached. Sign in for a higher quota, or wait a minute.', 60);
-    }
-    await store.incrementUsage(uid, `m${minuteKey(nowMs)}`, 'anonReads');
+    await consumeFixedWindow({
+      store, uid, windowId: mKey, bucket: 'anonReads', limit: 60,
+      message: 'Anonymous read limit reached. Sign in for a higher quota, or wait a minute.', retryAfterSeconds: 60,
+    });
     return;
   }
 
   const perMinute = bucket === 'discovery' ? limits.discoveryPerMinute : limits.writesPerMinute;
   const perDay = bucket === 'discovery' ? limits.discoveryPerDay : limits.writesPerDay;
+  const dKey = dayKey(nowMs);
 
-  const minuteUsage = (await store.getUsage(uid, `m${minuteKey(nowMs)}`)) || {};
+  if (typeof store.consumeRateLimit === 'function') {
+    const result = await store.consumeRateLimit({
+      uid,
+      minuteWindow: mKey,
+      dayWindow: dKey,
+      bucket,
+      perMinute,
+      perDay,
+    });
+    if (!result.allowedMinute) {
+      throw rateLimited(`Rate limit reached (${perMinute}/minute on ${tier}).`, 60);
+    }
+    if (!result.allowedDay) {
+      throw rateLimited(`Daily limit reached (${perDay}/day on ${tier}).`, 3600);
+    }
+    return {
+      perMinute,
+      perDay,
+      usedMinute: result.usedMinute,
+      usedDay: result.usedDay,
+    };
+  }
+
+  const minuteUsage = (await store.getUsage(uid, mKey)) || {};
   if ((Number(minuteUsage[bucket]) || 0) >= perMinute) {
     throw rateLimited(`Rate limit reached (${perMinute}/minute on ${tier}).`, 60);
   }
 
-  const dayUsage = (await store.getUsage(uid, dayKey(nowMs))) || {};
+  const dayUsage = (await store.getUsage(uid, dKey)) || {};
   if ((Number(dayUsage[bucket]) || 0) >= perDay) {
     throw rateLimited(`Daily limit reached (${perDay}/day on ${tier}).`, 3600);
   }
 
-  const usedMinute = await store.incrementUsage(uid, `m${minuteKey(nowMs)}`, bucket);
-  const usedDay = await store.incrementUsage(uid, dayKey(nowMs), bucket);
+  const usedMinute = await store.incrementUsage(uid, mKey, bucket);
+  const usedDay = await store.incrementUsage(uid, dKey, bucket);
 
   return {
     perMinute,

@@ -55,11 +55,21 @@ export function persistCatalogImport({ catalog, store, entries, catalogUrl }) {
 }
 
 async function publicAddresses(hostname, resolve, timeoutMs) {
+  // WHATWG URL keeps IPv6 literals bracketed (`[2606:...]`); DNS and sockets
+  // need the bare address, and a literal needs no resolver round-trip.
+  const bare = String(hostname || '').startsWith('[') && String(hostname || '').endsWith(']')
+    ? String(hostname).slice(1, -1)
+    : String(hostname || '');
+  const literalFamily = net.isIP(bare);
+  if (literalFamily) {
+    if (!isPublicCatalogAddress(bare)) throw new Error('Catalog URLs cannot access this network address.');
+    return [{ address: bare.split('%')[0], family: literalFamily }];
+  }
   let records;
   let timer;
   try {
     records = await Promise.race([
-      resolve(hostname, { all: true, verbatim: true }),
+      resolve(bare, { all: true, verbatim: true }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Catalog request timed out.')), Math.max(1, timeoutMs)); timer.unref?.(); }),
     ]);
   }

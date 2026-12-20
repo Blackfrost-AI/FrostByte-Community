@@ -1,15 +1,24 @@
 import path from 'node:path';
 import { app, ipcMain } from 'electron';
 import { AssistantService } from './assistant-service.js';
-import { runtimeModels, RUNTIME_NAMES, MANAGED_PROVIDER, runtimeModel } from './assistant-runtimes.js';
+import { runtimeModels, RUNTIME_NAMES, MANAGED_PROVIDER, modelId, runtimeModel } from './assistant-runtimes.js';
 import { ManagedLlamaRuntime, llamaManifestRoot, verifyLlamaRuntime } from './llama-runtime.js';
 import { sparkRequest } from './spark.js';
-import { RemoteChatStream, remoteDeviceModels } from './assistant-remote.js';
+import { sanitizeSparkResponse } from './spark-schema.js';
+import { RemoteChatStream } from './assistant-remote.js';
 import { streamChatCompletion } from './assistant-chat.js';
 
 export function registerAssistant({ handle, devices, modelLibrary }) {
   const remoteStreams = new Map();
-  let currentSender = null;
+  // Route runtime events to the renderer that started each conversation so
+  // concurrent chats (or a reloaded window) never receive another chat's events.
+  const senders = new Map();
+  const lastSender = () => [...senders.values()].at(-1) || null;
+  const deviceProfile = id => {
+    if (typeof devices.profile === 'function') return devices.profile(id);
+    if (typeof devices.get === 'function') return devices.get(id);
+    return devices.record(id);
+  };
   const manifestRoot = llamaManifestRoot(process.resourcesPath);
   const managed = new ManagedLlamaRuntime({
     modelLibrary,
@@ -41,8 +50,14 @@ export function registerAssistant({ handle, devices, modelLibrary }) {
       rows.push({ provider: MANAGED_PROVIDER, status: managedStatus.available ? (managedModels.length ? 'ready' : 'empty') : 'offline', models: managedModels });
       return { models: rows.flatMap(row => row.models), runtimes: rows.map(row => ({ provider: row.provider, status: row.status })) };
     },
-    listDevices: async () => devices.list().map(device => ({ id: device.id, name: device.hostLabel || device.host || 'Paired device' })),
-    remote: id => remoteDeviceModels(devices, sparkRequest, id),
+    listDevices: async () => devices.list().map(device => ({ id: device.id, name: device.name || device.host || 'Paired device' })),
+    remote: async id => {
+      const device = deviceProfile(id);
+      const status = sanitizeSparkResponse('status', await sparkRequest(device, { action: 'status' }, { timeout: 12000 }));
+      if (status.capabilities?.assistant !== 1) throw new Error('Update this device to use the assistant.');
+      const response = sanitizeSparkResponse('assistant:models', await sparkRequest(device, { action: 'assistant:models' }, { timeout: 15000 }));
+      return { ...response, models: response.models.map(model => ({ ...model, deviceId: id, id: modelId(id, model.provider, model.name) })) };
+    },
     chat: async (request, options) => {
       if (request.model.deviceId === 'local') {
         if (request.model.provider === MANAGED_PROVIDER) {
@@ -54,20 +69,12 @@ export function registerAssistant({ handle, devices, modelLibrary }) {
       }
       const deviceId = request.model.deviceId;
       const approval = devices.approvalSnapshot(deviceId);
-      const device = devices.profile(deviceId);
-      const stream = new RemoteChatStream({ stream: options.stream, send: async payload => sparkRequest(device, payload, { timeout: 15000 }) });
-      remoteStreams.set(options.stream, stream);
+      const device = deviceProfile(deviceId);
       // Stop must tear down the SSH channel so the companion sees the socket
       // close and aborts generation; the explicit cancel action also travels
       // the restricted RPC allowlist as a second, belt-and-braces path.
       const transportAbort = new AbortController();
       const abortTransport = () => transportAbort.abort();
-      options.signal?.addEventListener('abort', abortTransport, { once: true });
-      // Revoke or replace the pairing mid-stream and the generation dies with it.
-      const approvalWatch = setInterval(() => {
-        if (!devices.isApprovalCurrent(approval)) { options.onEvent?.({ type: 'cancelled' }); abortTransport(); }
-      }, 1000);
-      approvalWatch.unref?.();
       let streamBroken = false;
       const failStream = () => {
         if (streamBroken) return;
@@ -75,21 +82,45 @@ export function registerAssistant({ handle, devices, modelLibrary }) {
         try { options.onEvent?.({ type: 'error', message: 'The device sent an invalid chat stream.' }); } catch { /* renderer may be gone */ }
         abortTransport();
       };
+      const stream = new RemoteChatStream({
+        stream: options.stream,
+        send: async payload => sparkRequest(device, payload, { timeout: 15000 }),
+        onTimeout: message => {
+          if (streamBroken) return;
+          try { options.onEvent?.({ type: 'error', message }); } catch { /* renderer may be gone */ }
+          abortTransport();
+        },
+      });
+      remoteStreams.set(options.stream, stream);
+      options.signal?.addEventListener('abort', abortTransport, { once: true });
+      // Revoke or replace the pairing mid-stream and the generation dies with it.
+      const approvalWatch = setInterval(() => {
+        if (!devices.isApprovalCurrent(approval)) { options.onEvent?.({ type: 'cancelled' }); abortTransport(); }
+      }, 1000);
+      approvalWatch.unref?.();
       try {
-        await sparkRequest(device, { action: 'assistant:chat:start', stream: options.stream, model: request.model, messages: request.messages }, {
-          signal: transportAbort.signal,
-          onOutput: (value, source) => {
-            // This callback runs inside the SSH data listener: a throw here
-            // would escape as an uncaughtException and kill the app. Every
-            // failure path must degrade to a chat error, never a throw.
-            try {
-              if (streamBroken || source === 'stderr') return;
-              if (!devices.isApprovalCurrent(approval)) { abortTransport(); return; }
-              stream.push(Buffer.from(value), options.onEvent);
-            } catch { failStream(); }
-          },
-        });
+        try {
+          await sparkRequest(device, { action: 'assistant:chat:start', stream: options.stream, model: request.model, messages: request.messages }, {
+            signal: transportAbort.signal,
+            onOutput: (value, source) => {
+              // This callback runs inside the SSH data listener: a throw here
+              // would escape as an uncaughtException and kill the app. Every
+              // failure path must degrade to a chat error, never a throw.
+              try {
+                if (streamBroken || source === 'stderr') return;
+                if (!devices.isApprovalCurrent(approval)) { abortTransport(); return; }
+                stream.push(Buffer.from(value), options.onEvent);
+              } catch { failStream(); }
+            },
+          });
+        } catch (error) {
+          if (stream.timedOut) throw new Error('The model stopped responding.');
+          if (options.signal?.aborted) throw new Error('cancelled');
+          if (streamBroken) throw new Error('The device sent an invalid chat stream.');
+          throw error;
+        }
         if (streamBroken) throw new Error('The device sent an invalid chat stream.');
+        if (stream.timedOut) throw new Error('The model stopped responding.');
         if (!devices.isApprovalCurrent(approval)) throw new Error('The saved device connection changed during this chat.');
         if (options.signal?.aborted) throw new Error('cancelled');
         if (!stream.terminal) throw new Error('The device ended the chat unexpectedly.');
@@ -100,7 +131,10 @@ export function registerAssistant({ handle, devices, modelLibrary }) {
         remoteStreams.delete(options.stream);
       }
     },
-    onEvent: event => { if (currentSender && !currentSender.isDestroyed()) currentSender.send('runtime:event', event); },
+    onEvent: event => {
+      const sender = (event?.conversationId && senders.get(event.conversationId)) || lastSender();
+      if (sender && !sender.isDestroyed?.()) sender.send('runtime:event', event);
+    },
   });
   handle('runtime:models', refresh => assistant.catalog({ refresh: refresh === true }));
   handle('runtime:conversations', () => assistant.conversations());
@@ -109,10 +143,19 @@ export function registerAssistant({ handle, devices, modelLibrary }) {
   handle('runtime:clear', () => assistant.clear());
   handle('chat:cancel', id => assistant.cancel(id));
   handle('chat:stream', (input, event) => {
-    currentSender = event.sender;
     if (assistant.active.size >= 4) throw new Error('Too many chats are running. Stop one before starting another.');
-    return assistant.send(input);
+    const key = typeof input?.conversationId === 'string' ? input.conversationId : '';
+    const sender = event?.sender || null;
+    if (key && sender) senders.set(key, sender);
+    let pending;
+    try { pending = assistant.send(input); }
+    catch (error) { if (key && senders.get(key) === sender) senders.delete(key); throw error; }
+    return Promise.resolve(pending).finally(() => { if (key && senders.get(key) === sender) senders.delete(key); });
   }, { withEvent: true });
+  assistant.cancelRemote = session => {
+    const stream = remoteStreams.get(session?.stream);
+    if (stream) return stream.cancel().catch(() => {});
+  };
   assistant.stopManagedRuntime = () => managed.stop();
   return assistant;
 }

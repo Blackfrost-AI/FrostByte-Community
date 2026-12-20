@@ -6,8 +6,55 @@ import { ENTITLEMENT_TIERS, TIER_RANK, PAID_TIERS } from '../shared/hub-protocol
 
 const GRACE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days offline grace
 const TTL_MS = 5 * 60 * 1000; // 5 min server-truth TTL
+const MAX_DATE_MS = 8.64e15;
 
-function nowMs(now) { return typeof now === 'function' ? now() : Date.now(); }
+function nowMs(now) { return typeof now === 'function' ? now() : (Number.isFinite(now) ? now : Date.now()); }
+
+function periodEndMs(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && Math.abs(value) <= MAX_DATE_MS ? value : null;
+  if (typeof value !== 'string') return null;
+  const text = value.trim().slice(0, 64);
+  if (!text) return null;
+  if (/^\d+$/.test(text)) {
+    const n = Number(text);
+    return Number.isFinite(n) && Math.abs(n) <= MAX_DATE_MS ? n : null;
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function tierOf(value) {
+  return typeof value === 'string' && ENTITLEMENT_TIERS.includes(value) ? value : 'free';
+}
+
+/**
+ * Grace/expiry policy (S09-02). Paid tiers stay valid through
+ * currentPeriodEnd + 7-day grace. A malformed/unparseable period end fails
+ * CLOSED (treated as expired) instead of granting a paid tier forever.
+ */
+export function isEntitlementExpired(snapshot, { now = Date.now(), graceMs = GRACE_MS } = {}) {
+  const tier = tierOf(snapshot?.tier);
+  if (tier === 'free' || tier === 'offline') return false;
+  const rawEnd = snapshot?.currentPeriodEnd;
+  if (rawEnd == null || rawEnd === '') return false; // no period end is server-managed
+  const end = periodEndMs(rawEnd);
+  if (end === null) return true;
+  return nowMs(now) > end + graceMs;
+}
+
+/** Effective tier for persisted/gate use: expired paid tiers degrade to free. */
+export function resolveEffectiveTier(snapshot, { now = Date.now() } = {}) {
+  const tier = tierOf(snapshot?.tier);
+  if (tier === 'free' || tier === 'offline') return tier;
+  return isEntitlementExpired({ ...snapshot, tier }, { now }) ? 'free' : tier;
+}
+
+function rankAtLeast(actual, required) {
+  // Unknown or misspelled required tiers fail CLOSED (S09-06).
+  if (typeof required !== 'string' || !Object.hasOwn(TIER_RANK, required)) return false;
+  const have = Object.hasOwn(TIER_RANK, actual) ? TIER_RANK[actual] : 0;
+  return have >= TIER_RANK[required];
+}
 
 export function createEntitlementCache({ now = Date.now } = {}) {
   let snapshot = {
@@ -22,7 +69,7 @@ export function createEntitlementCache({ now = Date.now } = {}) {
     get() { return { ...snapshot }; },
     set(next) {
       if (!next || typeof next !== 'object') throw new Error('Invalid entitlement snapshot.');
-      const tier = ENTITLEMENT_TIERS.includes(next.tier) ? next.tier : 'free';
+      const tier = tierOf(next.tier);
       snapshot = {
         tier,
         status: typeof next.status === 'string' ? next.status.slice(0, 32) : 'inactive',
@@ -33,23 +80,14 @@ export function createEntitlementCache({ now = Date.now } = {}) {
       };
       return this.get();
     },
-    tier() { return snapshot.tier; },
-    isPaid() { return PAID_TIERS.includes(snapshot.tier); },
-    allows(requiredTier) {
-      const want = TIER_RANK[requiredTier] ?? 0;
-      const have = TIER_RANK[snapshot.tier] ?? 0;
-      return have >= want;
-    },
+    tier() { return resolveEffectiveTier(snapshot, { now }); },
+    isPaid() { return PAID_TIERS.includes(this.tier()); },
+    allows(requiredTier) { return rankAtLeast(this.tier(), requiredTier); },
     isStale() {
       if (!snapshot.fetchedAt) return true;
       return (nowMs(now) - snapshot.fetchedAt) > TTL_MS;
     },
-    isExpired() {
-      if (!snapshot.currentPeriodEnd) return snapshot.tier !== 'free' && snapshot.tier !== 'offline';
-      const end = Date.parse(snapshot.currentPeriodEnd);
-      if (!Number.isFinite(end)) return false;
-      return nowMs(now) > end + GRACE_MS;
-    },
+    isExpired() { return isEntitlementExpired(snapshot, { now }); },
     offlineTier() {
       // If hub-unreachable but snapshot still within grace, keep paid tier; otherwise free.
       if (this.isExpired()) return 'free';
@@ -62,7 +100,5 @@ export const ENTITLEMENT_GRACE_MS = GRACE_MS;
 export const ENTITLEMENT_TTL_MS = TTL_MS;
 
 export function gate({ tier, required }) {
-  const have = TIER_RANK[tier] ?? 0;
-  const need = TIER_RANK[required] ?? 0;
-  return have >= need;
+  return rankAtLeast(tierOf(tier), required);
 }

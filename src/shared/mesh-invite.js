@@ -1,6 +1,6 @@
 /**
  * Zero-Config Personal Mesh Pairing Invite codec (`frostbyte-pair://v1/...`)
- * + pure zero-dependency ISO/IEC 18004 QR Code SVG generator (Versions 1–14, ECC L).
+ * + pure zero-dependency ISO/IEC 18004 QR Code SVG generator (Versions 1–40, ECC L).
  *
  * Security invariants:
  * - Only accepts private/mesh hosts: RFC1918 IPv4, Tailscale CGNAT (100.64.0.0/10),
@@ -123,6 +123,16 @@ export function decodeMeshInvite(uri, { nowSec = Math.floor(Date.now() / 1000) }
     throw new Error('Unsupported Personal Mesh invite version.');
   }
   const payload = normalizeMeshInvitePayload(parsed);
+  // Measure the TTL against verification time, not only the issuer-supplied
+  // `iat`: an invite dated far in the future (or with more than 24 hours
+  // left) must not remain valid indefinitely.
+  const CLOCK_SKEW_SEC = 60;
+  if (payload.iat > nowSec + CLOCK_SKEW_SEC) {
+    throw new Error('Personal Mesh invite was issued in the future.');
+  }
+  if (payload.exp - nowSec > 86_400 + CLOCK_SKEW_SEC) {
+    throw new Error('Personal Mesh invite expiration must be within 24 hours of verification.');
+  }
   const expired = nowSec > payload.exp;
   return {
     uri: text,
@@ -141,26 +151,51 @@ export function decodeMeshInvite(uri, { nowSec = Math.floor(Date.now() / 1000) }
 }
 
 /* ============================================================================
- * Pure ISO/IEC 18004 QR Code Generator (Byte mode, ECC Level L, Versions 1–14)
+ * Pure ISO/IEC 18004 QR Code Generator (Byte mode, ECC Level L, Versions 1–40)
  * ============================================================================ */
 
+// ISO/IEC 18004 tables for ECC Level L, indexed by version (0 unused).
+const QR_TOTAL_CODEWORDS = [
+  0, 26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581,
+  655, 733, 815, 901, 991, 1085, 1156, 1258, 1364, 1474, 1588, 1706, 1828,
+  1921, 2051, 2185, 2323, 2465, 2611, 2761, 2876, 3034, 3196, 3362, 3532, 3706,
+];
+const QR_EC_PER_BLOCK_L = [
+  0, 7, 10, 15, 20, 26, 18, 20, 24, 30, 18, 20, 24, 26, 30,
+  22, 24, 28, 30, 28, 28, 28, 28, 30, 30, 26, 28, 30, 30, 30, 30, 30,
+  30, 30, 30, 30, 30, 30, 30, 30, 30,
+];
+const QR_BLOCKS_L = [
+  0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4,
+  6, 6, 6, 6, 7, 8, 8, 9, 9, 10, 12, 12, 12, 13, 14, 15, 16,
+  17, 18, 19, 19, 20, 21, 22, 24, 25,
+];
+
+function qrAlignmentCoords(version) {
+  if (version === 1) return [];
+  const size = 17 + version * 4;
+  const count = Math.floor(version / 7) + 2;
+  // Version 32 is the sole spacing exception in ISO/IEC 18004.
+  const step = version === 32 ? 26 : Math.ceil((size - 13) / (count - 1) / 2) * 2;
+  const coords = [6];
+  for (let i = 1; i < count; i++) coords.push(size - 7 - (count - 1 - i) * step);
+  return coords;
+}
+
 // [version]: [totalCodewords, ecCodewordsPerBlock, group1Blocks, group1DataCW, group2Blocks, group2DataCW, alignmentCoords]
-const QR_VERSIONS_L = {
-  1:  [26,   7, 1, 19,  0, 0,   []],
-  2:  [44,  10, 1, 34,  0, 0,   [6, 18]],
-  3:  [70,  15, 1, 55,  0, 0,   [6, 22]],
-  4:  [100, 20, 1, 80,  0, 0,   [6, 26]],
-  5:  [134, 26, 1, 108, 0, 0,   [6, 30]],
-  6:  [172, 18, 2, 68,  0, 0,   [6, 34]],
-  7:  [196, 20, 2, 78,  0, 0,   [6, 22, 38]],
-  8:  [242, 24, 2, 97,  0, 0,   [6, 24, 42]],
-  9:  [292, 30, 2, 116, 0, 0,   [6, 26, 46]],
-  10: [346, 18, 2, 68,  2, 69,  [6, 28, 50]],
-  11: [404, 20, 4, 81,  0, 0,   [6, 30, 54]],
-  12: [466, 24, 2, 92,  2, 93,  [6, 32, 58]],
-  13: [532, 26, 4, 107, 0, 0,   [6, 34, 62]],
-  14: [581, 30, 3, 115, 1, 116, [6, 26, 46, 66]],
-};
+const QR_VERSIONS_L = {};
+for (let version = 1; version <= 40; version++) {
+  const total = QR_TOTAL_CODEWORDS[version];
+  const ecPerBlock = QR_EC_PER_BLOCK_L[version];
+  const blocks = QR_BLOCKS_L[version];
+  const totalData = total - ecPerBlock * blocks;
+  const shortData = Math.floor(totalData / blocks);
+  const longBlocks = totalData % blocks;
+  QR_VERSIONS_L[version] = [
+    total, ecPerBlock, blocks - longBlocks, shortData,
+    longBlocks, longBlocks ? shortData + 1 : 0, qrAlignmentCoords(version),
+  ];
+}
 
 // GF(256) with primitive polynomial 0x11d
 const GF_EXP = new Uint8Array(512);
@@ -209,13 +244,13 @@ function rsComputeEcc(data, ecCount) {
 }
 
 function chooseQrVersion(byteLen) {
-  for (let v = 1; v <= 14; v++) {
+  for (let v = 1; v <= 40; v++) {
     const [, , g1b, g1d, g2b, g2d] = QR_VERSIONS_L[v];
     const dataCap = g1b * g1d + g2b * g2d;
     const headerBits = 4 + (v <= 9 ? 8 : 16);
     if (Math.ceil((headerBits + byteLen * 8) / 8) <= dataCap) return v;
   }
-  throw new Error('Payload exceeds QR v14 capacity.');
+  throw new Error('Payload exceeds QR v40 capacity.');
 }
 
 function buildCodewords(bytes, version) {

@@ -12,6 +12,24 @@
  *   5. Community Quant Attestation (hash-pinned Ed25519 micro-benchmark & smoke check)
  */
 
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+function modelHashes(integrity) {
+  const out = new Set();
+  const add = value => {
+    const hash = String(value || '').trim().toLowerCase();
+    if (SHA256_RE.test(hash)) out.add(hash);
+  };
+  if (Array.isArray(integrity?.hashes)) integrity.hashes.forEach(add);
+  if (Array.isArray(integrity?.files)) {
+    for (const f of integrity.files) {
+      if (typeof f === 'string') add(f);
+      else { add(f?.sha256); add(f?.hash); }
+    }
+  }
+  return out;
+}
+
 export function buildSafetyPassport({
   integrity = null,
   oms = null,
@@ -19,6 +37,7 @@ export function buildSafetyPassport({
   attestation = null,
   pythonFiles = [],
   license = '',
+  expectedSha256 = '',
 } = {}) {
   const checks = [];
 
@@ -94,40 +113,71 @@ export function buildSafetyPassport({
   }
 
   // 5. Quant Verification & Signed Attestation
-  if (!attestation) {
+  let attWarn = false;
+  const att = attestation && typeof attestation === 'object' ? attestation : null;
+  if (!att) {
     checks.push({ id: 'attestation', label: 'Quant smoke verification', status: 'unverified', tone: 'neutral', detail: 'Run "Verify & Benchmark" to test chat template, coherence, and tok/s.' });
-  } else if (attestation.smokeEvalPass === false || attestation.templateOk === false) {
-    checks.push({
-      id: 'attestation',
-      label: 'Quant smoke verification',
-      status: 'failed',
-      tone: 'warn',
-      detail: attestation.summary || 'Smoke check flagged a broken template or degenerate output.',
-    });
   } else {
-    const sigPart = attestation.signed ? `signed by ${String(attestation.publisherPubKey || '').slice(0, 10)}…` : 'local receipt';
-    const speedPart = attestation.genTokPerSec != null ? ` · ${attestation.genTokPerSec} tok/s` : '';
-    checks.push({
-      id: 'attestation',
-      label: 'Quant smoke verification',
-      status: 'passed',
-      tone: 'ok',
-      detail: `Template & coherence OK${speedPart} (${sigPart}).`,
-    });
+    const attSha = String(att.sha256 || '').trim().toLowerCase();
+    const expected = String(expectedSha256 || '').trim().toLowerCase();
+    const hashes = modelHashes(integrity);
+    let bound = true;
+    if (expected) bound = Boolean(attSha) && attSha === expected;
+    else if (hashes.size) bound = Boolean(attSha) && hashes.has(attSha);
+    if (att.smokeEvalPass === false || att.templateOk === false) {
+      attWarn = true;
+      checks.push({
+        id: 'attestation',
+        label: 'Quant smoke verification',
+        status: 'failed',
+        tone: 'warn',
+        detail: att.summary || 'Smoke check flagged a broken template or degenerate output.',
+      });
+    } else if (!bound) {
+      attWarn = true;
+      checks.push({
+        id: 'attestation',
+        label: 'Quant smoke verification',
+        status: 'mismatched',
+        tone: 'warn',
+        detail: `Attestation SHA-256 does not match the expected model hash${attSha ? ` (${attSha.slice(0, 12)}…)` : ''}.`,
+      });
+    } else if (att.smokeEvalPass === true && att.templateOk === true) {
+      const sigPart = att.signed ? `signed by ${String(att.publisherPubKey || '').slice(0, 10)}…` : 'local receipt';
+      const speedPart = att.genTokPerSec != null ? ` · ${att.genTokPerSec} tok/s` : '';
+      checks.push({
+        id: 'attestation',
+        label: 'Quant smoke verification',
+        status: 'passed',
+        tone: 'ok',
+        detail: `Template & coherence OK${speedPart} (${sigPart}).`,
+      });
+    } else {
+      checks.push({
+        id: 'attestation',
+        label: 'Quant smoke verification',
+        status: 'unknown',
+        tone: 'neutral',
+        detail: 'Quant smoke verification is incomplete (template or smoke evaluation not run).',
+      });
+    }
   }
 
-  // Aggregate headline badge (strict fail-closed priority: danger > warn > ok > neutral)
+  // Aggregate headline badge (strict fail-closed priority: danger > ok-verified > warn > neutral)
   let grade = 'unverified';
   let tone = 'neutral';
   let badge = 'Unscanned';
-  if (checks.some(c => c.tone === 'danger')) {
+  const dangerCheck = checks.find(c => c.tone === 'danger');
+  if (dangerCheck) {
     grade = 'blocked';
     tone = 'danger';
-    badge = integrity?.format === 'risky-format'
+    badge = dangerCheck.id === 'format'
       ? 'Risky · Sharing Blocked'
-      : (oms?.verdict === 'invalid-signature' || oms?.verdict === 'mismatch')
+      : dangerCheck.id === 'oms'
         ? 'OMS Signature Failed'
-        : 'Upstream Hash Mismatch';
+        : dangerCheck.id === 'upstream'
+          ? 'Upstream Hash Mismatch'
+          : 'Safety Check Failed';
   } else if (oms?.verdict === 'verified-key' && integrity?.format === 'safe-format') {
     grade = 'verified';
     tone = 'ok';
@@ -144,15 +194,21 @@ export function buildSafetyPassport({
     grade = 'safe-format';
     tone = pyList.length ? 'warn' : 'ok';
     badge = pyList.length ? 'Safe Weights · Includes .py' : 'Safe Format';
+    if (attWarn) badge = 'Quant Verification Issue';
   } else if (pyList.length) {
     grade = 'caution';
     tone = 'warn';
     badge = 'Includes .py (trust_remote_code)';
+  } else if (checks.some(c => c.tone === 'warn')) {
+    grade = 'caution';
+    tone = 'warn';
+    badge = attWarn ? 'Quant Verification Issue' : 'Review Warnings';
   } else if (origin?.tone === 'ok') {
     grade = 'signed-origin';
     tone = 'ok';
     badge = origin.label || 'Verified Origin';
   }
+  if (attWarn && tone === 'ok') tone = 'warn';
 
   return {
     grade,

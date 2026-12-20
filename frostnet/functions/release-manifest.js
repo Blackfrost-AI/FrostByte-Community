@@ -5,10 +5,33 @@ const text = (value, max, label, optional = false) => typeof value === 'string' 
 const slug = (value, label) => /^[a-z0-9][a-z0-9._-]{0,95}$/.test(value || '') ? value : fail(`Choose a lowercase ${label} using letters, numbers, dots or hyphens.`);
 const hash = (value, length, label) => new RegExp(`^[a-f0-9]{${length}}$`).test(value || '') ? value : fail(`Invalid ${label}.`);
 const size = value => Number.isSafeInteger(value) && value >= 0 ? value : fail('Invalid file size.');
+function isPrivateHostname(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    const parts = host.split('.').map(Number);
+    if (parts.some(n => n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1') return true;
+    if (/^fe[89ab][0-9a-f]:/.test(host) || /^f[cd][0-9a-f]{0,2}:/.test(host)) return true;
+    if (host.startsWith('::ffff:')) return isPrivateHostname(host.slice(7));
+    return false;
+  }
+  return !host.includes('.') || host.startsWith('.') || host.endsWith('.');
+}
 function publicUrl(value) {
   if (!value) return '';
   const url = new URL(text(value, 2048, 'evidence URL'));
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) fail('Evidence URLs must be public HTTPS URLs without credentials or query parameters.');
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || isPrivateHostname(url.hostname)) fail('Evidence URLs must be public HTTPS URLs without credentials or query parameters.');
   return url.href;
 }
 export function canonicalJson(value) {
@@ -28,8 +51,11 @@ export function validateRelease(raw) {
     return { path: name, size: file.size, sha256: hash(file.sha256, 64, 'file SHA-256') };
   });
   for (const name of seen) { const parts = name.split('/'); parts.pop(); while (parts.length) { if (seen.has(parts.join('/'))) fail('File and directory paths overlap.'); parts.pop(); } }
+  const repoPart = /^(?!\.{1,2}$)[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/;
+  const upstreamRepo = typeof raw.upstream?.repo === 'string' ? raw.upstream.repo : '';
+  const upstreamRepoParts = upstreamRepo.split('/');
   const upstream = raw.upstream === null || raw.upstream === undefined ? null : {
-    repo: /^[\w.-]+\/[\w.-]+$/.test(raw.upstream.repo || '') ? raw.upstream.repo : fail('Invalid upstream repository.'),
+    repo: upstreamRepoParts.length === 2 && upstreamRepoParts.every(part => repoPart.test(part)) ? upstreamRepo : fail('Invalid upstream repository.'),
     revision: hash(raw.upstream.revision, 40, 'pinned upstream revision'),
   };
   if (!['original', 'derived'].includes(raw.origin) || raw.origin === 'derived' && !upstream) fail('Derived releases need a pinned upstream source.');

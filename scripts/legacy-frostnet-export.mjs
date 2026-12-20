@@ -17,18 +17,21 @@
  * the shape is kept for forward-compatibility and explicit operator input.
  */
 import path from 'node:path';
-import { getJson, writeArtifactWithReceipt, DEFAULT_SOURCE } from './lib/legacy-frostnet.mjs';
+import { getJson, writeArtifactWithReceipt, DEFAULT_SOURCE, redactUrl, validateBaseUrl } from './lib/legacy-frostnet.mjs';
 
 function parseArgs(argv) {
-  const args = { base: '', out: '', source: DEFAULT_SOURCE, limit: 100 };
+  const args = { base: '', out: '', source: DEFAULT_SOURCE, limit: 100, allowHttp: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--base') args.base = argv[++i];
     else if (argv[i] === '--out') args.out = argv[++i];
     else if (argv[i] === '--source') args.source = argv[++i];
     else if (argv[i] === '--limit') args.limit = Number(argv[++i]);
+    else if (argv[i] === '--allow-http') args.allowHttp = true;
     else throw new Error(`Unknown argument: ${argv[i]}`);
   }
-  if (!args.base || !/^https?:\/\//.test(args.base)) throw new Error('--base <legacy hub URL> is required.');
+  if (!args.base || !validateBaseUrl(args.base, args.allowHttp)) {
+    throw new Error('--base <legacy hub URL> must be https:// (or loopback http; pass --allow-http to permit other plaintext http).');
+  }
   if (!args.out) throw new Error('--out <export.json> is required.');
   if (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > 500) throw new Error('--limit must be 1..500.');
   args.base = args.base.replace(/\/+$/, '');
@@ -38,6 +41,7 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const startedAt = new Date().toISOString();
+  const displayBase = redactUrl(args.base);
 
   // 1. Health probe first — fail fast on an unreachable/misconfigured target.
   const health = await getJson(`${args.base}/v1/health`);
@@ -74,7 +78,10 @@ async function main() {
     if (!id) continue;
     try {
       const found = await getJson(`${args.base}/v1/recipes/${encodeURIComponent(id)}`);
-      if (found?.status === 'catalog') continue; // HF catalog pointers are not recipes
+      if (!found || typeof found !== 'object' || Array.isArray(found)) {
+        throw new Error(`Recipe ${id} returned an invalid body (expected a JSON object).`);
+      }
+      if (found.status === 'catalog') continue; // HF catalog pointers are not recipes
       if (entry.digest && found.digest !== entry.digest) {
         // The head moved between bundle and fetch — record the drift honestly.
         missing.push({ id, reason: 'head_drift', bundleDigest: entry.digest, fetchedDigest: found.digest });
@@ -97,7 +104,7 @@ async function main() {
   const bundle = {
     exportedAt: startedAt,
     source: args.source,
-    base: args.base,
+    base: displayBase,
     health,
     bundleDigest: bundleLatest?.digest || null,
     events,
@@ -108,7 +115,7 @@ async function main() {
   const receipt = writeArtifactWithReceipt(path.resolve(args.out), bundle, {
     stage: 'enumerate',
     extra: {
-      base: args.base,
+      base: displayBase,
       counts: { events: events.length, recipes: recipes.length, withdrawn: withdrawn.length, missing: missing.length },
       startedAt,
       finishedAt: new Date().toISOString(),

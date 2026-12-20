@@ -40,7 +40,8 @@ test('evaluateModelAgainstPolicy enforces OMS, pickle ban, .py ban, attestation,
     modelName: 'Qwen3-8B',
     integrity: { format: 'safe-format', pythonFiles: [] },
     oms: { verdict: 'verified-key' },
-    attestation: { templateOk: true, smokeEvalPass: true },
+    attestation: { templateOk: true, smokeEvalPass: true, sha256: 'a'.repeat(64) },
+    expectedSha256: 'a'.repeat(64),
     license: 'Apache-2.0',
     policy: strict,
   });
@@ -62,16 +63,42 @@ test('evaluateModelAgainstPolicy enforces OMS, pickle ban, .py ban, attestation,
   assert.ok(rules.includes('requireOmsSignature'));
   assert.ok(rules.includes('requireAttestation'));
   assert.ok(rules.includes('allowedLicenses'));
+
+  // Fail-closed attestation: only an explicit templateOk === true AND
+  // smokeEvalPass === true satisfies requireAttestation. Empty, partial, or
+  // null-flag objects must not pass.
+  const baseAttestationInput = { modelName: 'Qwen3-8B', integrity: { format: 'safe-format', pythonFiles: [] },
+    oms: { verdict: 'verified-key' }, license: 'Apache-2.0', policy: strict };
+  for (const attestation of [{}, { signed: true }, { templateOk: true, smokeEvalPass: null },
+    { templateOk: null, smokeEvalPass: true }, { templateOk: false, smokeEvalPass: true }, { templateOk: true, smokeEvalPass: false }]) {
+    const result = evaluateModelAgainstPolicy({ ...baseAttestationInput, attestation });
+    assert.equal(result.allowed, false, JSON.stringify(attestation));
+    assert.ok(result.violations.some(v => v.rule === 'requireAttestation'), JSON.stringify(attestation));
+  }
 });
 
 test('GovernanceService maintains tamper-evident hash-chained compliance audit log and exports JSONL/CSV', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fb-gov-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
 
-  const fakeStore = { state: {}, appDir: dir, saveState() {} };
+  // Mirror production Store._commitStateFields (store.js) and deliberately omit
+  // the dead saveState() fallback so a regression to it fails persistence.
+  const fakeStore = {
+    state: {}, appDir: dir, commits: [], flushes: 0,
+    _commitStateFields(patch) { this.commits.push(Object.keys(patch).sort()); Object.assign(this.state, patch); this._flush(); },
+    _flush() { this.flushes += 1; },
+  };
   const gov = new GovernanceService(fakeStore, { auditDir: dir });
 
   gov.setPolicy({ enabled: true, orgName: 'Blackfrost Lab', allowedLicenses: ['apache-2.0'] });
+  assert.deepEqual(fakeStore.commits, [['governance']]);
+  assert.equal(fakeStore.flushes, 1);
+  // A fresh service loaded from the same persisted state sees the saved policy.
+  const reloaded = new GovernanceService({ state: fakeStore.state, appDir: dir }, { auditDir: dir });
+  assert.equal(reloaded.getPolicy().enabled, true);
+  assert.equal(reloaded.getPolicy().orgName, 'Blackfrost Lab');
+  assert.deepEqual(reloaded.getPolicy().allowedLicenses, ['apache-2.0']);
+  assert.equal(fakeStore.state.governance.policy.orgName, 'Blackfrost Lab');
   gov.evaluate({ modelName: 'SafeModel', integrity: { format: 'safe-format' }, license: 'apache-2.0' });
   gov.evaluate({ modelName: 'BadLicense', integrity: { format: 'safe-format' }, license: 'proprietary' });
 

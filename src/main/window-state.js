@@ -3,6 +3,7 @@
  * validates geometry and preserves a usable on-screen window. */
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const MIN_WIDTH = 980;
 const MIN_HEIGHT = 600;
@@ -50,12 +51,20 @@ export function readWindowState(file, options) {
 
 export function saveWindowState(file, value, options) {
   const state = normalizeWindowState(value, options);
-  const temporary = `${file}.tmp`;
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  let fd;
   try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(temporary, JSON.stringify(state), { mode: 0o600 });
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
+    const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow;
+    fd = fs.openSync(temporary, flags, 0o600);
+    fs.writeFileSync(fd, JSON.stringify(state));
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
     fs.renameSync(temporary, file);
   } catch {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
     try { fs.rmSync(temporary, { force: true }); } catch { /* best effort */ }
   }
   return state;

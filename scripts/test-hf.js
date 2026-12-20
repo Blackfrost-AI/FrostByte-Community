@@ -9,16 +9,59 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { hfSearch, hfModelInfo, hfWhoami, hfDownloadFile, hfStatFile, sha256File, HfAuthError } from '../src/main/hf.js';
+import { hfSearch, hfModelInfo, hfWhoami, hfDownloadFile, hfStatFile, sha256File, HfAuthError,
+  planHfRetry, validateHfRepoId, validateHfFilePath, hfDestinationPath, validateHfDownloadSelection } from '../src/main/hf.js';
 import crypto from 'node:crypto';
 
 const cryptoHash = (u8) => crypto.createHash('sha256').update(u8).digest('hex');
+// Live Hub tests are opt-in so the default `npm test` suite stays hermetic and
+// does not depend on network availability or HuggingFace rate limits.
+const LIVE = process.env.HF_LIVE === '1';
+const TEST_TIMEOUT_MS = 60000;
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-hf-'));
 let passed = 0, failed = 0;
 async function test(name, fn) {
-  try { await fn(); passed++; console.log(`[  ok  ] ${name}`); }
-  catch (e) { failed++; console.log(`[ FAIL ] ${name}\n        ${e.message}`); }
+  let timer;
+  try {
+    await Promise.race([
+      fn(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out after ${TEST_TIMEOUT_MS}ms`)), TEST_TIMEOUT_MS); }),
+    ]);
+    passed++; console.log(`[  ok  ] ${name}`);
+  } catch (e) {
+    failed++; console.log(`[ FAIL ] ${name}\n        ${e.message}`);
+  } finally { clearTimeout(timer); }
+}
+
+if (!LIVE) {
+  console.log('--- HuggingFace offline checks (set HF_LIVE=1 for live Hub tests) ---');
+  await test('accepts org/name repo ids and rejects unsafe ids', async () => {
+    assert.equal(validateHfRepoId('Qwen/Qwen3-0.6B'), 'Qwen/Qwen3-0.6B');
+    for (const bad of ['bad id', '../escape', 'a/b/c', '', '/abs']) assert.throws(() => validateHfRepoId(bad));
+  });
+  await test('accepts relative file paths and rejects traversal or absolute paths', async () => {
+    assert.equal(validateHfFilePath('config.json'), 'config.json');
+    assert.equal(validateHfFilePath('weights/model.bin'), 'weights/model.bin');
+    for (const bad of ['../escape', 'a/../b', '/abs', 'a\\b', '']) assert.throws(() => validateHfFilePath(bad));
+  });
+  await test('resolves destinations inside the approved root', async () => {
+    assert.equal(hfDestinationPath(tmp, 'Qwen/Qwen3-0.6B', 'config.json'), path.join(tmp, 'Qwen/Qwen3-0.6B/config.json'));
+    assert.deepEqual(validateHfDownloadSelection('Qwen/Qwen3-0.6B', ['config.json']), ['config.json']);
+    assert.throws(() => validateHfDownloadSelection('Qwen/Qwen3-0.6B', []), /No HuggingFace files/);
+  });
+  await test('retry policy is bounded and skips auth/path/local errors', async () => {
+    assert.deepEqual(planHfRetry(new Error('HTTP 500'), 0), { attempt: 1, delayMs: 5000 });
+    assert.equal(planHfRetry(new Error('HTTP 500'), 3), null);
+    assert.equal(planHfRetry(new HfAuthError('auth', 401), 0), null);
+    const abort = new Error('cancelled'); abort.name = 'AbortError';
+    assert.equal(planHfRetry(abort, 0), null);
+    const disk = new Error('no space'); disk.code = 'ENOSPC';
+    assert.equal(planHfRetry(disk, 0), null);
+  });
+  console.log(`\n${failed === 0 ? 'ALL HF OFFLINE TESTS PASSED' : `${failed} FAILED, ${passed} passed`}\n`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+  process.exit(failed === 0 ? 0 : 1);
 }
 
 console.log('--- HuggingFace API (live, public) ---');

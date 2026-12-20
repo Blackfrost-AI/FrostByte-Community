@@ -12,21 +12,49 @@ export function assistantDeviceId() {
   }
   return assistantDeviceId.value;
 }
-export async function assistantModels(deviceId = assistantDeviceId()) {
+const CATALOG_TIMEOUT_MS = 2500;
+async function boundedRuntimeModels(provider, deviceId, parentSignal) {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (parentSignal?.aborted) controller.abort();
+  else parentSignal?.addEventListener('abort', onAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(), CATALOG_TIMEOUT_MS);
+  try {
+    return await runtimeModels(provider, { deviceId, signal: controller.signal });
+  } catch (error) {
+    // A hung local runtime must degrade to offline instead of stalling the
+    // remote request until its socket timeout.
+    if (error?.name === 'AbortError') return { provider, status: 'offline', models: [], error: 'Runtime is unavailable.' };
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    parentSignal?.removeEventListener('abort', onAbort);
+  }
+}
+export async function assistantModels(deviceId = assistantDeviceId(), { signal } = {}) {
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(deviceId || '')) throw new Error('Invalid device ID.');
-  const catalogs = await Promise.all(RUNTIME_NAMES.map(provider => runtimeModels(provider, { deviceId })));
+  const catalogs = await Promise.all(RUNTIME_NAMES.map(provider => boundedRuntimeModels(provider, deviceId, signal)));
   return { models: catalogs.flatMap(item => item.models).slice(0, 1024), runtimes: catalogs.map(item => ({ provider: item.provider, status: item.status })) };
 }
 export async function assistantChatStart(request, client) {
   const stream = request.stream;
   if (!/^[A-Za-z0-9_-]{8,80}$/.test(stream || '') || ids.has(stream) || chats.size >= 16) throw new Error('Invalid assistant stream.');
   if (!client || typeof client.write !== 'function') throw new Error('Assistant chat requires a streaming connection.');
-  const catalog = await assistantModels(request.model?.deviceId);
-  const model = catalog.models.find(item => item.provider === request.model?.provider && item.name === request.model?.name);
-  if (!model || model.state === 'offline' || model.state === 'incompatible') throw new Error('This model is no longer available.');
+  // Reserve the stream id and abort controller before the async catalog fetch
+  // so concurrent same-id starts cannot race past the uniqueness check.
   ids.add(stream);
   const abort = new AbortController();
   chats.set(stream, abort);
+  let model;
+  try {
+    const catalog = await assistantModels(request.model?.deviceId, { signal: abort.signal });
+    model = catalog.models.find(item => item.provider === request.model?.provider && item.name === request.model?.name);
+    if (!model || model.state === 'offline' || model.state === 'incompatible') throw new Error('This model is no longer available.');
+    if (abort.signal.aborted) throw new Error('Assistant stream was cancelled.');
+  } catch (error) {
+    chats.delete(stream); ids.delete(stream);
+    throw error;
+  }
   let seq = 1;
   let closed = false;
   const emit = event => {

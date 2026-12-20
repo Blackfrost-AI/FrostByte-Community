@@ -120,11 +120,15 @@ export class LlamaBenchService {
     spawnProcess = spawn,
     timeoutMs = DEFAULT_TIMEOUT_MS,
     deviceName = '',
+    killEscalationMs = 5000,
+    closeDeadlineMs = 2000,
   } = {}) {
     this.verify = verify;
     this.spawnProcess = spawnProcess;
     this.timeoutMs = timeoutMs;
     this.deviceName = deviceName;
+    this.killEscalationMs = killEscalationMs;
+    this.closeDeadlineMs = closeDeadlineMs;
     this.active = null;
     this._availabilityCache = null;
   }
@@ -196,11 +200,29 @@ export class LlamaBenchService {
     });
     this.active = { child, controller, ggufPath };
 
-    const onAbort = () => { try { child.kill('SIGTERM'); } catch {} };
+    let forceReject = null;
+    let escalationTimer = null, deadlineTimer = null;
+    const abortFailure = () => new Error('Benchmark cancelled or timed out.');
+    const onAbort = () => {
+      try { child.kill('SIGTERM'); } catch {}
+      if (escalationTimer || deadlineTimer) return;
+      // A child that ignores SIGTERM must not block every later benchmark:
+      // escalate to SIGKILL, then settle on a bounded deadline even if the
+      // process never emits 'close'.
+      escalationTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        deadlineTimer = setTimeout(() => { try { forceReject?.(abortFailure()); } catch {} }, this.closeDeadlineMs);
+      }, this.killEscalationMs);
+      child.once('exit', () => { if (controller.signal.aborted) { try { forceReject?.(abortFailure()); } catch {} } });
+    };
     controller.signal.addEventListener('abort', onAbort, { once: true });
+    if (controller.signal.aborted) onAbort();
 
     try {
       const { stdout, stderr, code } = await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (error, value) => { if (settled) return; settled = true; error ? reject(error) : resolve(value); };
+        forceReject = error => finish(error);
         const out = [];
         const err = [];
         let outBytes = 0;
@@ -213,8 +235,8 @@ export class LlamaBenchService {
           errBytes += chunk.length;
           if (errBytes <= MAX_OUTPUT_BYTES) err.push(Buffer.from(chunk));
         });
-        child.once('error', reject);
-        child.once('close', exitCode => resolve({
+        child.once('error', error => finish(error));
+        child.once('close', exitCode => finish(null, {
           stdout: Buffer.concat(out).toString('utf8'),
           stderr: Buffer.concat(err).toString('utf8'),
           code: exitCode,
@@ -243,6 +265,8 @@ export class LlamaBenchService {
       };
     } finally {
       clearTimeout(timer);
+      clearTimeout(escalationTimer);
+      clearTimeout(deadlineTimer);
       controller.signal.removeEventListener('abort', onAbort);
       if (this.active?.child === child) this.active = null;
     }

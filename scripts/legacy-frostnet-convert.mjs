@@ -39,7 +39,8 @@ function main() {
   const bundle = JSON.parse(inputText);
   if (!Array.isArray(bundle?.recipes)) throw new Error('Input does not look like an export bundle (no recipes array).');
 
-  const { converted, refused, tombstones } = convertBundle(bundle);
+  const { converted, refused, tombstones, deduped } = convertBundle(bundle);
+  const ok = refused.length === 0;
   const payload = {
     convertedAt: startedAt,
     source: bundle.source || args.source,
@@ -47,21 +48,25 @@ function main() {
     converted,
     refused,
     tombstones,
+    deduped,
   };
   const receipt = writeArtifactWithReceipt(path.resolve(args.out), payload, {
     stage: 'convert',
     extra: {
       input: path.resolve(args.in),
       inputSha256: sha256Hex(inputText),
-      counts: { input: bundle.recipes.length, converted: converted.length, refused: refused.length, tombstones: tombstones.length },
+      counts: {
+        input: bundle.recipes.length, converted: converted.length, refused: refused.length,
+        deduped: deduped.length, tombstones: tombstones.length,
+      },
       startedAt,
       finishedAt: new Date().toISOString(),
     },
   });
-  console.log(JSON.stringify({ ok: true, out: path.resolve(args.out), ...receipt }, null, 2));
-  // Refusals are evidence, not failure — but a bundle where EVERYTHING was
-  // refused must not look like a success.
-  if (bundle.recipes.length > 0 && converted.length === 0) process.exitCode = 2;
+  console.log(JSON.stringify({ ok, out: path.resolve(args.out), ...receipt }, null, 2));
+  // Refusals are evidence, not failure — but any refusal means the converted
+  // bundle is incomplete and needs operator review, so exit non-zero.
+  if (refused.length > 0) process.exitCode = 2;
 }
 
 try { main(); } catch (error) {

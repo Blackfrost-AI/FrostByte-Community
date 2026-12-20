@@ -4,6 +4,7 @@
  */
 import { ENTITLEMENT_TIERS } from '../shared/hub-protocol.js';
 import { HUB_API_BASE, validateHubBaseUrl } from './hub-security.js';
+import { resolveEffectiveTier } from './hub-entitlements.js';
 
 const MAX_PUBKEY = 64;
 
@@ -20,19 +21,49 @@ export const EMPTY_HUB_ACCOUNT = Object.freeze({
   tenantId: '',
   desktopSessionId: '',
   isAdmin: false,
+  publisherKeys: Object.freeze([]),
 });
+
+function emptyHubAccount() {
+  return { ...EMPTY_HUB_ACCOUNT, publisherKeys: [] };
+}
 
 function cleanText(value, max) {
   if (typeof value !== 'string') return '';
   return value.replace(/[\0\r\n]/g, '').trim().slice(0, max);
 }
 
+function normalizeTimestamp(value) {
+  if (typeof value === 'string') {
+    const text = value.trim().slice(0, 40);
+    if (text && Number.isFinite(Date.parse(text))) return text;
+  }
+  if (typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 8.64e15) return new Date(value).toISOString();
+  return null;
+}
+
+/** S11-01: preserve bound publisher keys so the renderer publish gate works. */
+function normalizePublisherKeys(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  const keys = [];
+  const seen = new Set();
+  for (const item of list) {
+    if (keys.length >= 64) break;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const pubKey = typeof item.pubKey === 'string' && /^[a-f0-9]{64}$/i.test(item.pubKey) ? item.pubKey.toLowerCase() : '';
+    if (!pubKey || seen.has(pubKey)) continue;
+    seen.add(pubKey);
+    keys.push({ pubKey, boundAt: normalizeTimestamp(item.boundAt), unboundAt: normalizeTimestamp(item.unboundAt) });
+  }
+  return keys;
+}
+
 export function normalizeHubAccount(raw, fallbackOrigin = '') {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ...EMPTY_HUB_ACCOUNT };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyHubAccount();
   const src = raw.user && typeof raw.user === 'object' && !Array.isArray(raw.user) ? raw.user : raw;
-  if (src.signedIn === false) return { ...EMPTY_HUB_ACCOUNT };
+  if (src.signedIn === false) return emptyHubAccount();
   const uid = cleanText(src.uid || src.sub, 128);
-  if (!uid) return { ...EMPTY_HUB_ACCOUNT };
+  if (!uid) return emptyHubAccount();
   const email = cleanText(src.email, 254);
   const displayName = cleanText(src.displayName || src.name, 120) || (email ? email.split('@')[0].slice(0, 80) : uid);
   const rawPhoto = cleanText(src.photoUrl || src.picture, 200);
@@ -56,6 +87,7 @@ export function normalizeHubAccount(raw, fallbackOrigin = '') {
   const tenantId = /^[A-Za-z0-9_-]{4,64}$/.test(rawTenant) ? rawTenant : '';
   const rawSessionId = cleanText(raw.desktopSessionId ?? src.desktopSessionId, 128);
   const desktopSessionId = /^[A-Za-z0-9_-]{8,128}$/.test(rawSessionId) ? rawSessionId : '';
+  const publisherKeys = normalizePublisherKeys(src.publisherKeys ?? raw.publisherKeys);
   return {
     signedIn: true,
     uid,
@@ -69,6 +101,7 @@ export function normalizeHubAccount(raw, fallbackOrigin = '') {
     tenantId,
     desktopSessionId,
     isAdmin: Boolean(raw.isAdmin ?? src.isAdmin),
+    publisherKeys,
   };
 }
 
@@ -78,20 +111,38 @@ function tier(value) {
   return ENTITLEMENT_TIERS.includes(normalized) ? normalized : 'free';
 }
 
+function normalizePeriodEnd(value) {
+  // S09-08: tolerant of malformed/legacy values (drop to null) and accepts
+  // ISO strings or finite epoch-ms numbers/strings.
+  if (value == null || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || Math.abs(value) > 8.64e15) return null;
+    return new Date(value).toISOString();
+  }
+  if (typeof value !== 'string') return null;
+  const text = value.trim().slice(0, 64);
+  if (!text) return null;
+  if (/^\d+$/.test(text)) {
+    const ms = Number(text);
+    if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return null;
+    return new Date(ms).toISOString();
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
 export function normalizeHubEntitlement(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid entitlement state.');
-  const result = {
+  return {
     tier: tier(raw.tier),
     status: typeof raw.status === 'string' ? raw.status.slice(0, 32) : 'inactive',
     source: typeof raw.source === 'string' ? raw.source.slice(0, 16) : 'local',
     fetchedAt: Number.isFinite(raw.fetchedAt) ? raw.fetchedAt : 0,
-    currentPeriodEnd: raw.currentPeriodEnd != null ? String(raw.currentPeriodEnd).slice(0, 40) : null,
+    currentPeriodEnd: normalizePeriodEnd(raw.currentPeriodEnd),
     entitlements: raw.entitlements && typeof raw.entitlements === 'object' && !Array.isArray(raw.entitlements)
       ? Object.fromEntries(Object.entries(raw.entitlements).slice(0, 32).map(([k, v]) => [String(k).slice(0, 64), v]))
       : {},
   };
-  if (result.currentPeriodEnd && !Number.isFinite(Date.parse(result.currentPeriodEnd))) throw new Error('Invalid entitlement period end.');
-  return result;
 }
 
 export function normalizeHubConfig(raw) {
@@ -154,7 +205,7 @@ export function applyHubConfig(store, patch) {
       hubRefreshOrigin: undefined,
       hubTokenExpiresAt: undefined,
       hubTokenExpiryOrigin: undefined,
-      hubAccount: { ...EMPTY_HUB_ACCOUNT },
+      hubAccount: emptyHubAccount(),
       hubEntitlement: normalizeHubEntitlement({ tier: 'free', status: 'inactive', source: 'local', fetchedAt: 0 }),
     }
     : { hubConfig: next });
@@ -168,7 +219,7 @@ export function applyHubAccount(store, raw, origin = '') {
 }
 
 export function clearHubAccount(store) {
-  const cleared = { ...EMPTY_HUB_ACCOUNT };
+  const cleared = emptyHubAccount();
   const freeEnt = normalizeHubEntitlement({ tier: 'free', status: 'inactive', source: 'local', fetchedAt: 0 });
   store._commitStateFields({
     hubTokenEnc: undefined,
@@ -203,16 +254,25 @@ export function getHubAccount(store) {
   const hasToken = Boolean(store.state.hubTokenEnc)
     && store.state.hubTokenOrigin === HUB_API_BASE
     && (!cfgUrl || cfgUrl === HUB_API_BASE);
-  if (!hasToken) return { ...EMPTY_HUB_ACCOUNT };
+  if (!hasToken) return emptyHubAccount();
   const normalized = normalizeHubAccount(store.state.hubAccount, HUB_API_BASE);
   if (!normalized.signedIn || (normalized.origin && normalized.origin !== HUB_API_BASE)) {
-    return { ...EMPTY_HUB_ACCOUNT };
+    return emptyHubAccount();
   }
   return normalized;
 }
 
-export function getHubEntitlement(store) {
-  return normalizeHubEntitlement(store.state.hubEntitlement || { tier: 'free' });
+export function getHubEntitlement(store, { now } = {}) {
+  // S09-02: consult the expiry/grace policy so paid tiers degrade to free
+  // after currentPeriodEnd + grace; tolerant of malformed persisted state.
+  let normalized;
+  try {
+    normalized = normalizeHubEntitlement(store.state.hubEntitlement || { tier: 'free' });
+  } catch {
+    normalized = normalizeHubEntitlement({ tier: 'free', status: 'inactive', source: 'local', fetchedAt: 0 });
+  }
+  const effective = resolveEffectiveTier(normalized, now === undefined ? undefined : { now });
+  return effective === normalized.tier ? normalized : { ...normalized, tier: effective };
 }
 
 export function getHubConfig(store) {

@@ -23,6 +23,8 @@ const MAX_HYBRID_COUNTER_BYTES = MAX_HF_FILE_BYTES * 4;
 const MAX_PEERS = 8;
 const NOFOLLOW = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
 const CLOEXEC = fs.constants.O_CLOEXEC || 0;
+const NO_HARDLINK_CODES = new Set(['EPERM', 'ENOTSUP', 'ENOSYS', 'EOPNOTSUPP', 'EXDEV']);
+const MANIFEST_TEMP = /^\.manifest-\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
 const IDENTITY_FIELDS = new Set(['repoId', 'revision', 'filePath', 'size', 'sha256']);
 const PLAN_FIELDS = new Set(['identity', 'metadata', 'peers']);
 const SAVED_FIELDS = new Set(['schemaVersion', 'key', 'infoHash', 'metadata', 'hfBytes', 'peerBytes']);
@@ -105,16 +107,17 @@ function sameFileSnapshot(left, right) {
 }
 
 function validateRegularFile(stat, label, { links = 1 } = {}) {
-  if (!stat?.isFile() || stat.isSymbolicLink?.() || stat.nlink !== links) throw boundaryError(`${label} must be a regular, single-link file.`);
+  const allowed = Array.isArray(links) ? links : [links];
+  if (!stat?.isFile() || stat.isSymbolicLink?.() || !allowed.includes(stat.nlink)) throw boundaryError(`${label} must be a regular, single-link file.`);
   return stat;
 }
 
-async function openRegularFile(file, label) {
-  const before = validateRegularFile(await fs.promises.lstat(file), label);
+async function openRegularFile(file, label, options = {}) {
+  const before = validateRegularFile(await fs.promises.lstat(file), label, options);
   const handle = await fs.promises.open(file, fs.constants.O_RDONLY | NOFOLLOW | CLOEXEC);
   try {
-    const opened = validateRegularFile(await handle.stat(), label);
-    const linked = validateRegularFile(await fs.promises.lstat(file), label);
+    const opened = validateRegularFile(await handle.stat(), label, options);
+    const linked = validateRegularFile(await fs.promises.lstat(file), label, options);
     if (!sameFileSnapshot(before, opened) || !sameFileSnapshot(opened, linked)) throw boundaryError(`${label} changed while it was opened.`);
     return { handle, identity: opened };
   } catch (error) { await handle.close(); throw error; }
@@ -127,9 +130,9 @@ async function hashHandle(handle, signal) {
   return hash.digest('hex');
 }
 
-async function verifyOpenFile(handle, file, identity, label) {
-  const opened = validateRegularFile(await handle.stat(), label);
-  const linked = validateRegularFile(await fs.promises.lstat(file), label);
+async function verifyOpenFile(handle, file, identity, label, options = {}) {
+  const opened = validateRegularFile(await handle.stat(), label, options);
+  const linked = validateRegularFile(await fs.promises.lstat(file), label, options);
   if (!sameFileSnapshot(identity, opened) || !sameFileSnapshot(opened, linked)) throw boundaryError(`${label} changed while it was being used.`);
 }
 
@@ -289,13 +292,18 @@ function verifyBoundary(boundary) {
 function verifyLayout(boundary, fileName, { allowMissingData = true } = {}) {
   verifyBoundary(boundary);
   const controlEntries = fs.readdirSync(boundary.directory).sort();
-  if (controlEntries.some(name => !['data', 'manifest.json'].includes(name))) throw boundaryError('The HF partial folder contains unexpected files.');
+  if (controlEntries.some(name => !['data', 'manifest.json'].includes(name) && !MANIFEST_TEMP.test(name))) throw boundaryError('The HF partial folder contains unexpected files.');
+  for (const name of controlEntries) if (MANIFEST_TEMP.test(name)) {
+    try { fs.unlinkSync(path.join(boundary.directory, name)); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  verifyBoundary(boundary);
   const dataEntries = fs.readdirSync(boundary.dataDirectory).sort();
   if (dataEntries.some(name => name !== fileName) || (!allowMissingData && dataEntries.length !== 1)) throw boundaryError('The HF partial data folder contains unexpected files.');
 }
 
-function optionalRegularFile(file, label) {
-  try { return validateRegularFile(fs.lstatSync(file), label); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+function optionalRegularFile(file, label, options = {}) {
+  try { return validateRegularFile(fs.lstatSync(file), label, options); } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
 function readBoundedDescriptor(fd, maxBytes) {
@@ -346,19 +354,39 @@ function writeManifest(file, value, boundary, expected) {
     fs.fsyncSync(fd);
     const opened = validateRegularFile(fs.fstatSync(fd), 'The temporary HF partial manifest');
     verifyBoundary(boundary);
-    const beforeRename = optionalRegularFile(file, 'The saved HF partial manifest');
-    if ((expected && (!beforeRename || !sameObject(expected, beforeRename))) || (!expected && beforeRename)) throw boundaryError('The saved HF partial manifest changed while it was saved.');
+    const beforePublish = optionalRegularFile(file, 'The saved HF partial manifest');
+    if ((expected && (!beforePublish || !sameObject(expected, beforePublish))) || (!expected && beforePublish)) throw boundaryError('The saved HF partial manifest changed while it was saved.');
     fs.closeSync(fd);
     fd = undefined;
-    fs.renameSync(temporary, file);
-    const written = validateRegularFile(fs.lstatSync(file), 'The saved HF partial manifest');
-    if (!sameObject(opened, written)) throw boundaryError('The saved HF partial manifest changed during finalization.');
+    // Remove the exact expected manifest we verified, then publish the new one
+    // with no-replace semantics (EEXIST preserves any concurrently created file).
+    if (expected) fs.unlinkSync(file);
+    let linked = false;
+    try {
+      fs.linkSync(temporary, file);
+      linked = true;
+    } catch (error) {
+      if (error.code === 'EEXIST') throw boundaryError('The saved HF partial manifest changed while it was saved.');
+      if (!NO_HARDLINK_CODES.has(error?.code)) throw error;
+      try { fs.copyFileSync(temporary, file, fs.constants.COPYFILE_EXCL); }
+      catch (copyError) {
+        if (copyError.code === 'EEXIST') throw boundaryError('The saved HF partial manifest changed while it was saved.');
+        throw copyError;
+      }
+    }
+    const written = validateRegularFile(fs.lstatSync(file), 'The saved HF partial manifest', { links: linked ? [1, 2] : 1 });
+    if ((linked ? !sameObject(opened, written) : written.size !== opened.size) || written.size !== opened.size) {
+      throw boundaryError('The saved HF partial manifest changed during finalization.');
+    }
+    fs.unlinkSync(temporary);
+    const final = validateRegularFile(fs.lstatSync(file), 'The saved HF partial manifest');
+    if ((linked && !sameObject(opened, final)) || final.size !== opened.size) throw boundaryError('The saved HF partial manifest changed during finalization.');
     verifyBoundary(boundary);
     try {
       const directoryFd = fs.openSync(boundary.directory, fs.constants.O_RDONLY | CLOEXEC);
       try { fs.fsyncSync(directoryFd); } finally { fs.closeSync(directoryFd); }
     } catch { /* directory fsync is not available on every supported filesystem */ }
-    return written;
+    return final;
   } catch (error) {
     if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
     try { fs.unlinkSync(temporary); } catch (cleanupError) { if (cleanupError.code !== 'ENOENT') throw cleanupError; }
@@ -430,30 +458,130 @@ async function openCompletedFile(file, boundary, expectedSize) {
   return opened;
 }
 
-async function publishCompleted(file, dest, opened, boundary) {
+async function hashPath(file) {
+  const opened = await openRegularFile(file, 'The completed HF file');
+  try { return await hashHandle(opened.handle); }
+  finally { await opened.handle.close(); }
+}
+
+async function publishCompleted(file, dest, opened, boundary, expectedSha256) {
   await verifyOpenFile(opened.handle, file, opened.identity, 'The completed HF partial file');
   verifyBoundary(boundary);
   ensureAbsent(dest, 'The HF destination');
   let linked = false;
+  let copied = false;
   let sourceRemoved = false;
+  let published;
   try {
-    fs.linkSync(file, dest); // atomic no-replace publication: EEXIST preserves the partial
-    linked = true;
-    const published = validateRegularFile(fs.lstatSync(dest), 'The completed HF file', { links: 2 });
-    if (!sameObject(opened.identity, published) || published.size !== opened.identity.size) throw boundaryError('The completed HF file changed during publication.');
+    try {
+      fs.linkSync(file, dest); // atomic no-replace publication: EEXIST preserves the partial
+      linked = true;
+    } catch (error) {
+      if (!NO_HARDLINK_CODES.has(error?.code)) throw error;
+      if (Number.isSafeInteger(opened.identity.size)) {
+        try {
+          const space = await fs.promises.statfs(path.dirname(dest));
+          const available = BigInt(space.bavail) * BigInt(space.bsize);
+          if (BigInt(opened.identity.size) > available) throw new Error('There is not enough free space to finalize this HuggingFace file. Free disk space and retry.');
+        } catch (spaceError) {
+          if (/not enough free space/.test(spaceError.message)) throw spaceError;
+        }
+      }
+      await fs.promises.copyFile(file, dest, fs.constants.COPYFILE_EXCL);
+      copied = true;
+    }
+    if (linked) {
+      published = validateRegularFile(fs.lstatSync(dest), 'The completed HF file', { links: 2 });
+      if (!sameObject(opened.identity, published) || published.size !== opened.identity.size) throw boundaryError('The completed HF file changed during publication.');
+    } else {
+      published = validateRegularFile(fs.lstatSync(dest), 'The completed HF file');
+      if (published.size !== opened.identity.size) throw boundaryError('The completed HF file changed during publication.');
+      await verifyOpenFile(opened.handle, file, opened.identity, 'The completed HF partial file');
+      const sourceHash = await hashHandle(opened.handle);
+      if (expectedSha256 && sourceHash !== expectedSha256) throw new Error('Downloaded bytes do not match HuggingFace. The file was not added to My Models.');
+      if (await hashPath(dest) !== sourceHash) throw boundaryError('The completed HF copy did not match the downloaded bytes.');
+      await verifyOpenFile(opened.handle, file, opened.identity, 'The completed HF partial file');
+    }
     verifyBoundary(boundary);
     fs.unlinkSync(file);
     sourceRemoved = true;
     const final = validateRegularFile(fs.lstatSync(dest), 'The completed HF file');
-    const held = validateRegularFile(await opened.handle.stat(), 'The completed HF file');
-    if (!sameObject(opened.identity, final) || !sameObject(held, final) || final.size !== opened.identity.size) throw boundaryError('The completed HF file changed during finalization.');
+    if (linked) {
+      const held = validateRegularFile(await opened.handle.stat(), 'The completed HF file');
+      if (!sameObject(opened.identity, final) || !sameObject(held, final) || final.size !== opened.identity.size) throw boundaryError('The completed HF file changed during finalization.');
+    } else if (!sameObject(published, final) || final.size !== opened.identity.size) {
+      throw boundaryError('The completed HF file changed during finalization.');
+    }
     verifyBoundary(boundary);
   } catch (error) {
-    if (linked && !sourceRemoved) {
-      try { const current = fs.lstatSync(dest); if (sameObject(opened.identity, current)) fs.unlinkSync(dest); } catch {}
+    if ((linked || copied) && !sourceRemoved) {
+      try {
+        const current = fs.lstatSync(dest);
+        if (linked ? sameObject(opened.identity, current) : (published && sameObject(published, current))) fs.unlinkSync(dest);
+      } catch {}
     }
     throw error;
   }
+}
+
+/** Adopt a completed hybrid download left behind by a crash between
+ * publishCompleted() and removal of the `.frosthybrid` control folder. */
+async function adoptCompletedHybrid({ identity, approvedRoot, requestedDest }) {
+  const requestedRoot = validateLocalStorageRoot(approvedRoot);
+  if (typeof requestedDest !== 'string' || !requestedDest || requestedDest.length > 32_768 || /[\0\r\n]/.test(requestedDest) || !path.isAbsolute(requestedDest)) return false;
+  const dest = path.resolve(requestedDest);
+  const requestedRelative = path.relative(requestedRoot, dest);
+  if (!requestedRelative || path.isAbsolute(requestedRelative) || requestedRelative === '..' || requestedRelative.startsWith(`..${path.sep}`)) return false;
+  const rootLink = fs.lstatSync(requestedRoot);
+  if (rootLink.isSymbolicLink() || !rootLink.isDirectory()) return false;
+  const root = fs.realpathSync(requestedRoot);
+  const rootStat = safeDirectory(root, 'The approved download folder');
+  const canonicalDest = path.resolve(root, requestedRelative);
+  if (!beneath(root, canonicalDest)) return false;
+  const parent = path.dirname(canonicalDest);
+  if (!beneath(root, parent)) return false;
+  const directory = `${canonicalDest}.frosthybrid`;
+  if (!fs.existsSync(directory)) return false;
+  const parentStat = safeDirectory(parent, 'The HF destination folder');
+  const directoryStat = safeDirectory(directory, 'The HF partial folder');
+  const dataDirectory = path.join(directory, 'data');
+  const dataDirectoryStat = safeDirectory(dataDirectory, 'The HF partial data folder');
+  const boundary = { root, rootStat, parent, parentStat, dest: canonicalDest, directory, directoryStat, dataDirectory, dataDirectoryStat };
+  verifyBoundary(boundary);
+  const destination = optionalRegularFile(canonicalDest, 'The HF destination');
+  if (!destination) return false;
+  if (destination.size !== identity.size) return false;
+  const opened = await openRegularFile(canonicalDest, 'The HF destination');
+  try {
+    if (opened.identity.size !== identity.size || await hashHandle(opened.handle) !== identity.sha256) return false;
+    await verifyOpenFile(opened.handle, canonicalDest, opened.identity, 'The HF destination');
+  } finally { await opened.handle.close(); }
+  const fileName = path.basename(identity.filePath);
+  verifyLayout(boundary, fileName, { allowMissingData: true });
+  const manifestFile = path.join(directory, 'manifest.json');
+  const manifestRead = readSavedManifest(manifestFile, boundary);
+  if (manifestRead) {
+    const saved = validateSaved(manifestRead.value, identity);
+    if (saved.key !== identityKey(identity)) return false;
+  }
+  const dataFile = path.join(dataDirectory, fileName);
+  const controlEntries = fs.readdirSync(directory).sort();
+  if (controlEntries.some(name => !['data', 'manifest.json'].includes(name) && !MANIFEST_TEMP.test(name))) return false;
+  const dataEntries = fs.readdirSync(dataDirectory).sort();
+  if (dataEntries.some(name => name !== fileName)) return false;
+  const partial = optionalRegularFile(dataFile, 'The HF partial data file');
+  if (partial) {
+    if (partial.size !== identity.size) return false;
+    if (await hashPath(dataFile) !== identity.sha256) return false;
+  }
+  verifyBoundary(boundary);
+  for (const name of controlEntries) if (MANIFEST_TEMP.test(name)) fs.unlinkSync(path.join(directory, name));
+  if (partial) fs.unlinkSync(dataFile);
+  if (manifestRead) fs.unlinkSync(manifestFile);
+  fs.rmdirSync(dataDirectory);
+  fs.rmdirSync(directory);
+  sameDirectory(boundary.parent, boundary.parentStat, 'The HF destination folder');
+  return { bytes: identity.size, hfBytes: 0, peerBytes: 0, resumedBytes: identity.size, sourceMode: 'hybrid', adopted: true };
 }
 
 /** A single WebTorrent scheduler owns each partial file. Metadata comes only
@@ -476,6 +604,8 @@ export async function downloadHybrid({ identity: identityValue, plan: planValue,
     if (approved !== true) throw new Error('HF device peer connections were not approved.');
     signal.throwIfAborted();
   }
+  const adopted = await adoptCompletedHybrid({ identity, approvedRoot, requestedDest });
+  if (adopted) return adopted;
   const boundary = prepareBoundary(approvedRoot, requestedDest);
   const dest = boundary.dest;
   const activeKey = process.platform === 'win32' ? dest.toLowerCase() : dest;
@@ -605,7 +735,10 @@ export async function downloadHybrid({ identity: identityValue, plan: planValue,
           else if (!slowTailSince) slowTailSince = Date.now();
           if (!tailHandoff && slowTailSince && Date.now() - slowTailSince >= 8000 && webSeed?.lastSuccess > Date.now() - 60_000) {
             tailHandoff = Date.now();
-            for (const wire of [...torrent.wires]) if (wire.type !== 'webSeed') torrent.removePeer(`${wire.remoteAddress}:${wire.remotePort}`);
+            for (const wire of [...torrent.wires]) if (wire.type !== 'webSeed') {
+              const key = wire.remoteAddress?.includes(':') ? `[${wire.remoteAddress}]:${wire.remotePort}` : `${wire.remoteAddress}:${wire.remotePort}`;
+              torrent.removePeer(key);
+            }
           }
           if (tailHandoff > 0 && Date.now() - tailHandoff >= 15_000) {
             for (const address of peerAddresses) torrent.addPairedPeer(address);
@@ -639,7 +772,7 @@ export async function downloadHybrid({ identity: identityValue, plan: planValue,
     try {
       if (await hashHandle(opened.handle, signal) !== identity.sha256) throw new Error('Downloaded bytes do not match HuggingFace. The file was not added to My Models.');
       signal.throwIfAborted();
-      await publishCompleted(file, dest, opened, boundary);
+      await publishCompleted(file, dest, opened, boundary, identity.sha256);
     } finally { await opened.handle.close(); }
     const currentManifest = optionalRegularFile(manifestFile, 'The saved HF partial manifest');
     if (!manifestIdentity || !currentManifest || !sameObject(manifestIdentity, currentManifest)) throw boundaryError('The saved HF partial manifest changed before cleanup.');

@@ -225,22 +225,30 @@ async function main() {
   for await (const line of rl) {
     let msg;
     try { msg = JSON.parse(line); } catch { continue; }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+      send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } });
+      continue;
+    }
     const { id, method, params } = msg;
-    if (method === 'initialize') {
-      send({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'frostbyte-mcp', version: SERVER_VERSION } } });
-    } else if (method === 'tools/list') {
-      send({ jsonrpc: '2.0', id, result: { tools } });
-    } else if (method === 'tools/call') {
-      try {
-        const result = await handleTool(params?.name, params?.arguments || {});
-        send({ jsonrpc: '2.0', id, result });
-      } catch (err) {
-        send({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message } });
+    try {
+      if (method === 'initialize') {
+        send({ jsonrpc: '2.0', id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'frostbyte-mcp', version: SERVER_VERSION } } });
+      } else if (method === 'tools/list') {
+        send({ jsonrpc: '2.0', id, result: { tools } });
+      } else if (method === 'tools/call') {
+        try {
+          const result = await handleTool(params?.name, params?.arguments || {});
+          send({ jsonrpc: '2.0', id, result });
+        } catch (err) {
+          send({ jsonrpc: '2.0', id, error: { code: -32603, message: err.message } });
+        }
+      } else if (method === 'ping' || method === 'notifications/initialized') {
+        if (id != null) send({ jsonrpc: '2.0', id, result: {} });
+      } else if (id != null) {
+        send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
       }
-    } else if (method === 'ping' || method === 'notifications/initialized') {
-      if (id != null) send({ jsonrpc: '2.0', id, result: {} });
-    } else if (id != null) {
-      send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+    } catch (err) {
+      if (id != null) send({ jsonrpc: '2.0', id, error: { code: -32603, message: err?.message || 'Internal error' } });
     }
   }
 }

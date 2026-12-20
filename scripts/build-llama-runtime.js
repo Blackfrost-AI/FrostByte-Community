@@ -18,30 +18,27 @@ const out = path.join(root, 'build/llama-runtime', target);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const names = Object.keys(entry.files);
 if (names.length > 512 || names.some(name => !/^[A-Za-z0-9._-]+$/.test(name))) throw new Error('Invalid llama.cpp file inventory.');
-let ready = false;
-try {
-  const saved = JSON.parse(await fs.readFile(path.join(out, 'runtime.json')));
-  ready = saved.archiveSha256 === entry.archiveSha256 && saved.tag === manifest.tag;
-  if (ready) {
+async function verifyStaged() {
+  try {
+    const saved = JSON.parse(await fs.readFile(path.join(out, 'runtime.json')));
+    if (saved.archiveSha256 !== entry.archiveSha256 || saved.tag !== manifest.tag) return false;
     // Mirror the runtime verifier: exact inventory, pinned symlinks, hashes.
     const links = entry.links || {};
     const present = (await fs.readdir(out)).sort();
     const expected = [...names, ...Object.keys(links), 'runtime.json'].sort();
-    if (present.length !== expected.length || present.some((name, index) => name !== expected[index])) ready = false;
-  }
-  if (ready) {
+    if (present.length !== expected.length || present.some((name, index) => name !== expected[index])) return false;
     for (const name of names) {
       const stat = await fs.lstat(path.join(out, name));
-      if (!stat.isFile() || digest(await fs.readFile(path.join(out, name))) !== entry.files[name]) { ready = false; break; }
+      if (!stat.isFile() || digest(await fs.readFile(path.join(out, name))) !== entry.files[name]) return false;
     }
-  }
-  if (ready) {
-    for (const [name, targetName] of Object.entries(entry.links || {})) {
+    for (const [name, targetName] of Object.entries(links)) {
       const stat = await fs.lstat(path.join(out, name));
-      if (!stat.isSymbolicLink() || await fs.readlink(path.join(out, name)) !== targetName) { ready = false; break; }
+      if (!stat.isSymbolicLink() || await fs.readlink(path.join(out, name)) !== targetName) return false;
     }
-  }
-} catch { /* first build */ }
+    return true;
+  } catch { return false; }
+}
+const ready = await verifyStaged();
 if (ready) { process.stdout.write(`llama.cpp ${manifest.tag} for ${target} already verified.\n`); }
 else {
   // Reuse a checksum-verified cached archive when present; otherwise download it.
@@ -80,6 +77,8 @@ else {
     await fs.mkdir(extract);
     await run('tar', ['-xzf', archive, '-C', extract]);
     const source = path.join(extract, `llama-${manifest.tag}`);
+    // Clear stale/unreviewed files so the shipped directory is exactly the manifest inventory.
+    await fs.rm(out, { recursive: true, force: true });
     await fs.mkdir(out, { recursive: true });
     // Regular files: exact byte copies with reviewed hashes.
     for (const name of names) {
@@ -99,6 +98,7 @@ else {
       await fs.symlink(targetName, path.join(out, name));
     }
     await fs.writeFile(path.join(out, 'runtime.json'), JSON.stringify({ schemaVersion: 1, tag: manifest.tag, archiveSha256: entry.archiveSha256 }, null, 2) + '\n');
+    if (!await verifyStaged()) throw new Error('Staged llama.cpp runtime failed post-staging verification.');
     process.stdout.write(`Verified llama.cpp ${manifest.tag} staged for ${target}.\n`);
   } finally { await fs.rm(temp, { recursive: true, force: true }); }
 }

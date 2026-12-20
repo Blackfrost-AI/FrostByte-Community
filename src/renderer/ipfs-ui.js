@@ -136,7 +136,10 @@ export function createIpfsUi({ api, getState, openModal, refresh, controlsChange
       onDismiss: () => { closed = true; generation++; onDismiss?.(); },
       onMount: () => {
         $('#ipfs-source').oninput = reset; $('#ipfs-device').onchange = pickDevice; $('#ipfs-preview').onclick = inspect;
-        $('#ipfs-pick-folder').onclick = async () => { const folder = await api.pickSaveDir(); if (folder && !closed) { localDestination = folder; $('#ipfs-folder-label').textContent = folder; summary(); } };
+        $('#ipfs-pick-folder').onclick = async () => {
+          try { const folder = await api.pickSaveDir(); if (folder && !closed) { localDestination = folder; $('#ipfs-folder-label').textContent = folder; summary(); } }
+          catch (error) { toast(error?.message || 'Could not choose a folder.', 'error'); }
+        };
         $('#ipfs-all').onclick = () => { selected = new Set(preview?.files.map(f => f.path)); renderFiles(); };
         $('#ipfs-none').onclick = () => { selected.clear(); renderFiles(); };
         $('#ipfs-remote-folder').onchange = summary;

@@ -14,6 +14,7 @@ import { writeJson } from '../main/store.js';
 import { contentKind, validContentKind } from '../shared/content-kind.js';
 import { getDeviceInfo } from '../main/device-info.js';
 import { IpfsTransfers } from '../main/ipfs.js';
+import { IntegrityRegistry, integrityBlocksSharing, INTEGRITY_SHARE_BLOCKED, listFolderFiles } from '../main/integrity-service.js';
 import { DownloadInventory } from '../main/inventory.js';
 import { inventoryProofText } from '../shared/inventory-proof.js';
 import { readAeonCapabilities } from '../main/aeon-device.js';
@@ -416,6 +417,7 @@ function persist(downloadRecords = downloads, { commitTorrentTransaction = false
     storageIdentities: [...identities.values()].slice(0, MAX_STORAGE_ROOTS),
     itemKinds: Object.fromEntries([...itemKinds].slice(-MAX_ITEM_KINDS)),
     inventory: [...inventory.values()].slice(-MAX_INVENTORY_ROWS),
+    ...(saved.aeonIntegrity && typeof saved.aeonIntegrity === 'object' ? { aeonIntegrity: saved.aeonIntegrity } : {}),
     entryRemovals: [...entryRemovalIntents.values()],
     torrents,
     downloads: [...downloadRecords.values()].slice(-MAX_SAVED_DOWNLOADS).map(publicDownload),
@@ -929,6 +931,10 @@ async function dispatchAction(request, client) {
           const available = listInventory().find(item => item.id === entry.id);
           if (!available?.available) throw new Error(available?.error || 'Restore the missing files before sharing.');
           if ([...downloads.values()].some(record => ['active', 'queued'].includes(record.status) && beneath(entry.path, record.dest))) throw new Error('Finish downloads in this model before sharing it.');
+          // File-integrity gate: a risky format is never seeded onward.
+          const shareItem = await resolveIntegrityItem(entry.id);
+          if (!shareItem) throw new Error('The files to share could not be verified. ' + INTEGRITY_SHARE_BLOCKED);
+          if (integrityBlocksSharing(await integrity.ensure(entry.id, { item: shareItem }))) throw new Error(INTEGRITY_SHARE_BLOCKED);
           if (live.length) {
             for (const torrent of live) { await validateTorrent(torrent); await engine.setSharing(torrent.infoHash, true); }
           } else {
@@ -948,6 +954,9 @@ async function dispatchAction(request, client) {
       const target = inside(request.relative, request.root || downloadDir);
       if ([...downloads.values()].some(record => record.status !== 'done' && (record.dest === target || record.dest.startsWith(target + path.sep)))) throw new Error('Finish downloads in this folder before sharing it.');
       if (engine.list().some(torrent => !torrent.done && !torrent.explicitShare && torrent.dataPath && (torrent.dataPath === target || torrent.dataPath.startsWith(target + path.sep)))) throw new Error('Finish this download before sharing it.');
+      const shareItem = await localShareItem(target);
+      const shareId = 'folder:' + crypto.createHash('sha256').update(target).digest('hex');
+      if (integrityBlocksSharing(await integrity.ensure(shareId, { item: shareItem }))) throw new Error(INTEGRITY_SHARE_BLOCKED);
       const priorTorrents = snapshotTorrentIntents(), priorInventory = new Map(inventory);
       try {
         const torrent = await engine.seed(target);
@@ -1094,6 +1103,57 @@ async function dispatchAction(request, client) {
   }
 }
 
+// Companion file-integrity gate: every share path (IPFS sharing, torrent seed,
+// inventory sharing) scans the exact finished files through this persisted
+// registry and refuses risky formats. Mirrors the host's IntegrityRegistry.
+const integrityStore = {
+  get state() { return { aeonIntegrity: saved.aeonIntegrity }; },
+  _commitStateFields(patch) {
+    if (patch && Object.hasOwn(patch, 'aeonIntegrity')) saved.aeonIntegrity = patch.aeonIntegrity;
+    persist();
+  },
+};
+async function resolveIntegrityItem(id) {
+  if (typeof id !== 'string') return null;
+  if (id.startsWith('ipfs:')) {
+    let job; try { job = ipfs.record(id); } catch { return null; }
+    if (job.status !== 'done' || !job.destination || !job.folder) return null;
+    return { path: path.join(job.destination, job.folder), files: job.files.map(file => ({ path: file.path, size: file.size })) };
+  }
+  const entry = inventory.get(id);
+  if (!entry) return null;
+  if (!entry.directory) {
+    const file = entry.files[0];
+    if (!file) return null;
+    try {
+      const target = safeTarget(entry.destination, inventoryFilePath(entry, file), { mustExist: true });
+      const stat = fs.statSync(target);
+      if (!stat.isFile()) return null;
+      return { path: path.dirname(target), files: [{ path: path.basename(target), size: stat.size }] };
+    } catch { return null; }
+  }
+  const files = [];
+  for (const file of entry.files) {
+    try {
+      const target = safeTarget(entry.destination, inventoryFilePath(entry, file), { mustExist: true });
+      const stat = fs.statSync(target);
+      if (!stat.isFile()) return null;
+      files.push({ path: file.path, size: stat.size });
+    } catch { return null; }
+  }
+  return files.length ? { path: entry.path, files } : null;
+}
+async function localShareItem(target) {
+  let stat;
+  try { stat = fs.lstatSync(target); } catch { throw new Error('The selected folder or file is unavailable.'); }
+  if (stat.isSymbolicLink()) throw new Error('This folder contains a symbolic link; review it before sharing.');
+  if (stat.isFile()) return { path: path.dirname(target), files: [{ path: path.basename(target), size: stat.size }] };
+  if (stat.isDirectory()) return { path: target, files: await listFolderFiles(target) };
+  throw new Error('Choose a file or folder to share.');
+}
+const integrity = new IntegrityRegistry(integrityStore, { resolveItem: resolveIntegrityItem });
+ipfs.integrity = integrity;
+
 const STATE_MUTATION_ACTIONS = new Set([
   'torrent:add', 'torrent:pause', 'torrent:resume', 'torrent:remove',
   'inventory:kind', 'inventory:sharing', 'inventory:remove', 'seed', 'hf:peer',
@@ -1181,7 +1241,7 @@ async function settleWork(set) {
 // reply still reaches it.
 const server = net.createServer({ allowHalfOpen: true }, socket => {
   acceptedSockets.add(socket);
-  let input = '', handled = false, streaming = false;
+  let input = Buffer.alloc(0), handled = false, streaming = false;
   socket.setTimeout(30000, () => socket.destroy());
   socket.on('error', () => {});
   socket.once('close', () => { acceptedSockets.delete(socket); runningSockets.delete(socket); });
@@ -1190,16 +1250,20 @@ const server = net.createServer({ allowHalfOpen: true }, socket => {
   socket.on('end', () => { if (!handled || streaming) socket.destroy(); });
   socket.on('data', chunk => {
     if (handled) return;
-    input += chunk;
-    if (input.length > 12 * 1024 ** 2) { socket.destroy(); return; }
-    const end = input.indexOf('\n'); if (end === -1) return;
+    // Accumulate raw bytes so a multi-byte UTF-8 sequence split across TCP
+    // chunks is decoded once instead of becoming replacement characters.
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (input.length + bytes.length > 12 * 1024 ** 2) { socket.destroy(); return; }
+    input = input.length ? Buffer.concat([input, bytes]) : bytes;
+    const end = input.indexOf(0x0a); if (end === -1) return;
     handled = true;
+    const line = input.subarray(0, end).toString('utf8');
     if (stopping) {
       void finishSocket(socket, { ok: false, error: 'Spark is shutting down and is not accepting new requests.' });
       return;
     }
     const requestWork = Promise.resolve().then(() => {
-      const request = JSON.parse(input.slice(0, end));
+      const request = JSON.parse(line);
       const action = request.action;
       if (action === 'assistant:chat:start') {
         streaming = true;

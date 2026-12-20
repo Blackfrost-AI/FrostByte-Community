@@ -114,3 +114,31 @@ test('verifyAndBenchmarkQuant signs hash-pinned Ed25519 attestation and offline 
   const wrongHash = verifyAttestationEnvelope(att, { expectedSha256: '0'.repeat(64) });
   assert.equal(wrongHash.valid, false);
 });
+
+test('verifyAndBenchmarkQuant reports smokeEvalPass false when smoke evaluation fails', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'fb-att-fail-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const ggufPath = path.join(dir, 'Qwen3-8B-Q4_K_M.gguf');
+  await fs.writeFile(ggufPath, buildTestGguf({
+    name: 'Qwen3-8B',
+    template: '{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>{% endfor %}',
+  }));
+  const att = await verifyAndBenchmarkQuant({
+    targetPath: ggufPath,
+    hardwareLabel: 'Apple M4',
+    runtimeVerify: () => ({ available: true, server: '/fake/llama-server', bench: '/fake/llama-bench', directory: dir, tag: 'b12584' }),
+    smokeRunner: async () => ({
+      ran: true,
+      pass: false,
+      checks: [
+        { id: 'smoke-math', pass: false, detail: 'wrong answer' },
+        { id: 'smoke-json', pass: true, detail: 'json ok' },
+        { id: 'smoke-coherence', pass: true, detail: 'coherent' },
+      ],
+    }),
+  });
+  assert.equal(att.smokeEvalPass, false);
+  assert.equal(att.signed, false);
+  assert.match(att.summary, /flagged template or smoke issues/i);
+  assert.equal(att.checks.find(check => check.id === 'smoke-math').pass, false);
+});

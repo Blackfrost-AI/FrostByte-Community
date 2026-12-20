@@ -9,34 +9,43 @@ const repo = path.resolve(import.meta.dirname, '../..');
 
 test('automatic discovery, streaming, history, clear and sandbox isolation', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'fb-assistant-ui-'));
-  const server = createServer((req, res) => {
-    if (req.url === '/api/tags') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ models: [{ name: 'test-local:8b' }] })); return; }
-    if (req.url === '/api/ps') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ models: [] })); return; }
-    if (req.url === '/api/chat') {
-      let body = ''; req.on('data', chunk => { body += chunk; });
-      req.on('end', () => {
-      if (String(JSON.parse(body).messages.at(-1)?.content || '').includes('Stop this')) {
-        // Hold the connection open until the desktop cancels it.
+  let server, app;
+  try {
+    server = createServer((req, res) => {
+      if (req.url === '/api/tags') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ models: [{ name: 'test-local:8b' }] })); return; }
+      if (req.url === '/api/ps') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ models: [] })); return; }
+      if (req.url === '/api/chat') {
+        let body = ''; req.on('data', chunk => { body += chunk; });
+        req.on('end', () => {
+        if (String(JSON.parse(body).messages.at(-1)?.content || '').includes('Stop this')) {
+          // Hold the connection open until the desktop cancels it.
+          res.setHeader('Content-Type', 'application/x-ndjson');
+          res.write(JSON.stringify({ message: { content: 'Working…' } }) + '\n');
+          const drip = setInterval(() => { try { res.write(JSON.stringify({ message: { content: '.' } }) + '\n'); } catch { clearInterval(drip); } }, 500);
+          res.on('close', () => clearInterval(drip));
+          return;
+        }
         res.setHeader('Content-Type', 'application/x-ndjson');
-        res.write(JSON.stringify({ message: { content: 'Working…' } }) + '\n');
-        const drip = setInterval(() => { try { res.write(JSON.stringify({ message: { content: '.' } }) + '\n'); } catch { clearInterval(drip); } }, 500);
-        res.on('close', () => clearInterval(drip));
+        res.write(JSON.stringify({ message: { content: 'Hello from your device. ' } }) + '\n');
+        setTimeout(() => res.end(JSON.stringify({ message: { content: '<img src=x onerror=window.__modelExecuted=true>Done.' }, done: true }) + '\n'), 100);
+        });
         return;
       }
-      res.setHeader('Content-Type', 'application/x-ndjson');
-      res.write(JSON.stringify({ message: { content: 'Hello from your device. ' } }) + '\n');
-      setTimeout(() => res.end(JSON.stringify({ message: { content: '<img src=x onerror=window.__modelExecuted=true>Done.' }, done: true }) + '\n'), 100);
-      });
-      return;
+      res.statusCode = 404; res.end();
+    });
+    try {
+      await new Promise((resolve, reject) => { server.once('error', reject); server.listen(11434, '127.0.0.1', resolve); });
+    } catch (error) {
+      if (error?.code === 'EADDRINUSE') {
+        test.skip(true, 'Port 11434 is occupied by a local Ollama-compatible runtime on this host.');
+        return;
+      }
+      throw error;
     }
-    res.statusCode = 404; res.end();
-  });
-  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(11434, '127.0.0.1', resolve); });
-  const app = await electron.launch({ args: [repo, '--dev'], env: { ...process.env, HOME: home, FROSTBYTE_HOME: home } });
-  const window = await app.firstWindow();
-  window.on('console', message => console.error('[renderer]', message.text()));
-  window.on('pageerror', error => console.error('[pageerror]', error.message));
-  try {
+    app = await electron.launch({ args: [repo, '--dev'], env: { ...process.env, HOME: home, FROSTBYTE_HOME: home } });
+    const window = await app.firstWindow();
+    window.on('console', message => console.error('[renderer]', message.text()));
+    window.on('pageerror', error => console.error('[pageerror]', error.message));
     await acceptBetaTerms(window, app);
     await window.locator('#assistant-toggle').click();
     await expect(window.locator('#assistant-panel')).toBeVisible();
@@ -66,5 +75,12 @@ test('automatic discovery, streaming, history, clear and sandbox isolation', asy
     await expect(window.locator('.assistant-message')).toHaveCount(0);
     const stored = await window.evaluate(() => window.frostbyte.runtimeConversations());
     expect(stored).toHaveLength(1);
-  } finally { await app.close(); await new Promise(resolve => server.close(resolve)); }
+  } finally {
+    await app?.close().catch(() => {});
+    if (server) {
+      server.closeAllConnections?.();
+      await new Promise(resolve => server.close(resolve));
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

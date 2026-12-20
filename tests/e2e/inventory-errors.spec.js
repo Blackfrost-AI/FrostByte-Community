@@ -40,6 +40,27 @@ async function launch() {
     window.inventoryFailureNotices = [];
     window.frostbyte.onNotice(notice => window.inventoryFailureNotices.push(notice));
   });
+  // Flush startup-buffered notices through the same IPC path the renderer
+  // uses, so any later negative notice assertion cannot race delivery.
+  await page.evaluate(async () => { await window.frostbyte.pendingSources(); });
+}
+
+async function closeApp() {
+  if (!app) { page = undefined; return; }
+  const proc = app.process?.();
+  const exited = proc ? new Promise(resolve => {
+    if (proc.exitCode !== null || proc.signalCode !== null) resolve(); else proc.once('exit', resolve);
+  }) : Promise.resolve();
+  await app.close().catch(() => {});
+  await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 5000))]);
+  app = page = undefined;
+}
+
+async function expectNoCompletionErrorNotice() {
+  // Let any queued engine:notice IPC frames already flushed by main deliver.
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 0)));
+  expect(await page.evaluate(() => window.inventoryFailureNotices.some(notice =>
+    /Could not finish|already exists at destination/i.test(notice.message)))).toBe(false);
 }
 
 async function failRegistration(method) {
@@ -220,8 +241,7 @@ test('HF persistence failures never leave rejected or active work hidden in memo
 });
 
 test('restart preserves the original when a published completion destination was replaced', async () => {
-  await app.close(); app = page = undefined;
-  await new Promise(resolve => setTimeout(resolve, 500));
+  await closeApp();
   const sourceRoot = path.join(home, 'completion-source');
   const destinationRoot = path.join(home, 'completion-destination');
   const source = path.join(sourceRoot, 'model.bin');
@@ -258,8 +278,7 @@ test('restart preserves the original when a published completion destination was
 });
 
 test('an independent published copy stays in manual resolution across restarts without completion errors', async () => {
-  await app.close(); app = page = undefined;
-  await new Promise(resolve => setTimeout(resolve, 500));
+  await closeApp();
   const sourceRoot = path.join(home, 'manual-completion-source');
   const destinationRoot = path.join(home, 'manual-completion-destination');
   const source = path.join(sourceRoot, 'model.bin');
@@ -296,24 +315,20 @@ test('an independent published copy stays in manual resolution across restarts w
     await expect.poll(() => JSON.parse(fs.readFileSync(stateFile, 'utf8')).completionMoves?.[0]).toMatchObject({
       phase: 'published', manualResolution: true, source, destination,
     });
-    await new Promise(resolve => setTimeout(resolve, 400));
     const recovered = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     expect(recovered.transfers[0].path).toBe(sourceRoot);
     expect(recovered.completionMoves).toHaveLength(1);
     expect(fs.readFileSync(source)).toEqual(bytes);
     expect(fs.readFileSync(destination)).toEqual(bytes);
-    expect(await page.evaluate(() => window.inventoryFailureNotices.some(notice =>
-      /Could not finish|already exists at destination/i.test(notice.message)))).toBe(false);
+    await expectNoCompletionErrorNotice();
     if (launchNumber === 1) {
-      await app.close(); app = page = undefined;
-      await new Promise(resolve => setTimeout(resolve, 500));
+      await closeApp();
     }
   }
 });
 
 test('restart preserves a sole exact publishing hard link and promotes it to published', async () => {
-  await app.close(); app = page = undefined;
-  await new Promise(resolve => setTimeout(resolve, 500));
+  await closeApp();
   const sourceRoot = path.join(home, 'sole-link-source');
   const destinationRoot = path.join(home, 'sole-link-destination');
   const source = path.join(sourceRoot, 'model.bin');
@@ -353,8 +368,7 @@ test('restart preserves a sole exact publishing hard link and promotes it to pub
 });
 
 test('restart removes only the staging name that proves a published hard link', async () => {
-  await app.close(); app = page = undefined;
-  await new Promise(resolve => setTimeout(resolve, 500));
+  await closeApp();
   const sourceRoot = path.join(home, 'staged-completion-source');
   const destinationRoot = path.join(home, 'staged-completion-destination');
   const source = path.join(sourceRoot, 'model.bin');
@@ -398,8 +412,7 @@ test('restart removes only the staging name that proves a published hard link', 
 });
 
 test('hard-link recovery journals destination proof before source cleanup and survives another restart', async () => {
-  await app.close(); app = page = undefined;
-  await new Promise(resolve => setTimeout(resolve, 500));
+  await closeApp();
   const sourceRoot = path.join(home, 'direct-completion-source');
   const destinationRoot = path.join(home, 'direct-completion-destination');
   const source = path.join(sourceRoot, 'model.bin');
@@ -438,7 +451,6 @@ test('hard-link recovery journals destination proof before source cleanup and su
   const crashed = app.process();
   await new Promise(resolve => { crashed.once('exit', resolve); crashed.kill('SIGKILL'); });
   app = page = undefined;
-  await new Promise(resolve => setTimeout(resolve, 500));
   await launch();
   expect(fs.readFileSync(destination)).toEqual(bytes);
   const secondRecovery = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
@@ -448,8 +460,7 @@ test('hard-link recovery journals destination proof before source cleanup and su
 });
 
 test('restart preserves unrelated children in an exact journaled publishing directory', async () => {
-  await app.close(); app = page = undefined;
-  await new Promise(resolve => setTimeout(resolve, 500));
+  await closeApp();
   const sourceRoot = path.join(home, 'directory-completion-source');
   const destinationRoot = path.join(home, 'directory-completion-destination');
   const source = path.join(sourceRoot, 'model-directory');

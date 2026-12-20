@@ -79,15 +79,20 @@ export class PublishingService {
   }
   async preview(request) {
     if (this.verification) throw new Error('A release is already being verified.');
-    const copyRequest = { device: 'local', id: request.id };
-    const local = await this.resolve(copyRequest), owned = this.inventory.rows.find(row => row.id === request.id);
-    const link = (this.store.state.savedShareLinks || []).find(row => sameEntryCopy(row, { path: local.path, device: 'local' }));
-    const metadata = this.metainfo(link?.infohash || owned?.infoHash);
-    const revisions = new Set((owned?.files || []).map(file => file.revision));
-    const upstream = owned?.repoId ? revisions.size === 1 && [...revisions][0] ? { repo: owned.repoId, revision: [...revisions][0] } : (() => { throw new Error('This copy has mixed or missing upstream revisions. Publish one pinned revision at a time.'); })() : null;
-    const controller = new AbortController(); this.verification = { name: local.name, controller };
+    // Reserve the guard synchronously before the first await so concurrent
+    // previews cannot both start or clear each other's reservation (S09-05).
+    const controller = new AbortController();
+    const reservation = { name: '', controller };
+    this.verification = reservation;
     try {
-      const verified = await verifyShareFiles(local.path, local.files, metadata, { signal: controller.signal, onProgress: (completed, total) => Object.assign(this.verification, { completed, total }) });
+      const copyRequest = { device: 'local', id: request.id };
+      const local = await this.resolve(copyRequest), owned = this.inventory.rows.find(row => row.id === request.id);
+      const link = (this.store.state.savedShareLinks || []).find(row => sameEntryCopy(row, { path: local.path, device: 'local' }));
+      const metadata = this.metainfo(link?.infohash || owned?.infoHash);
+      const revisions = new Set((owned?.files || []).map(file => file.revision));
+      const upstream = owned?.repoId ? revisions.size === 1 && [...revisions][0] ? { repo: owned.repoId, revision: [...revisions][0] } : (() => { throw new Error('This copy has mixed or missing upstream revisions. Publish one pinned revision at a time.'); })() : null;
+      reservation.name = local.name;
+      const verified = await verifyShareFiles(local.path, local.files, metadata, { signal: controller.signal, onProgress: (completed, total) => { if (this.verification === reservation) Object.assign(reservation, { completed, total }); } });
       // Recorded only while these exact files are being shared over IPFS from
       // this computer; a release never enables or implies IPFS sharing.
       const cid = this.sharedCid(verified.files);
@@ -96,7 +101,9 @@ export class PublishingService {
         ...verified, ...(cid ? { cid } : {}), verified_at: new Date().toISOString(), redistribution_confirmed: request.redistribution_confirmed === true });
       const result = this.queue.draft(manifest, { request: copyRequest, path: local.path, verifiedAt: Date.now() });
       return { ...result, state: this.state() };
-    } finally { this.verification = null; }
+    } finally {
+      if (this.verification === reservation) this.verification = null;
+    }
   }
   stop() { clearInterval(this.timer); this.verification?.controller.abort(); }
 }

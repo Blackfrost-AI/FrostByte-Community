@@ -18,9 +18,13 @@
  *   behaviour: billing is 503 until configured rather than half-working.
  */
 
-import { HubError, badRequest, unauthorized, unavailable } from './http.js';
+import { HubError, badRequest, conflict, unauthorized, unavailable } from './http.js';
 
 const STRIPE_API = 'https://api.stripe.com/v1';
+// Pin the Stripe API version so webhook/checkout payload shapes are known
+// (basil moved current_period_end onto subscription items; billing.js handles
+// both shapes, but pinning prevents silent future drift).
+const STRIPE_API_VERSION = '2025-03-31.basil';
 
 /** Plan name → env var holding the Stripe price ID. */
 const PLAN_PRICE_ENV = {
@@ -87,13 +91,16 @@ function encodeForm(pairs, prefix = '', out = []) {
   return out;
 }
 
-async function stripeRequest(path, body, { fetcher = fetch, env = process.env } = {}) {
+async function stripeRequest(path, body, { fetcher = fetch, env = process.env, idempotencyKey } = {}) {
+  const headers = {
+    Authorization: `Bearer ${stripeKey(env)}`,
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'Stripe-Version': STRIPE_API_VERSION,
+  };
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
   const response = await fetcher(`${STRIPE_API}${path}`, {
     method: 'POST',
-    headers: {
-      Authorization: `Bearer ${stripeKey(env)}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
+    headers,
     body: encodeForm(body).join('&'),
   });
 
@@ -131,11 +138,14 @@ async function stripeRequest(path, body, { fetcher = fetch, env = process.env } 
  * creating a new one each time (which would fragment billing history and make
  * the portal confusing).
  */
-async function ensureCustomer({ store, uid, email, now, fetcher, env }) {
+async function ensureCustomer({ store, uid, email, now, fetcher, env, identity }) {
   const user = await store.getUser(uid);
   const existing = user?.stripeCustomerId;
   if (typeof existing === 'string' && existing.startsWith('cus_')) return existing;
 
+  // Idempotency key derived from the uid collapses concurrent double-click
+  // requests into one Stripe customer instead of creating duplicate/orphan
+  // customers racing on `users/{uid}.stripeCustomerId`.
   const customer = await stripeRequest(
     '/customers',
     {
@@ -143,22 +153,69 @@ async function ensureCustomer({ store, uid, email, now, fetcher, env }) {
       metadata: { uid },
       description: `FrostByte account ${uid}`,
     },
-    { fetcher, env },
+    { fetcher, env, idempotencyKey: `frostbyte-customer-${uid}` },
   );
 
   if (!customer?.id?.startsWith('cus_')) {
     throw new HubError(502, 'stripe_bad_response', 'Stripe did not return a customer id.');
   }
 
-  // `setUser` replaces the record, so merge rather than overwrite — otherwise a
-  // display name or locale set earlier would be silently dropped.
-  if (user) {
+  // Re-read: a concurrent request may have persisted a different id while the
+  // Stripe call was in flight. Prefer the persisted id and keep ours only if
+  // none was stored.
+  const fresh = await store.getUser(uid);
+  if (typeof fresh?.stripeCustomerId === 'string' && fresh.stripeCustomerId.startsWith('cus_')) {
+    return fresh.stripeCustomerId;
+  }
+
+  // Standard profile fields so a billing-first profile matches ensureProfile
+  // (tenantId, createdAt, tier, disabled) instead of a minimal partial doc.
+  if (user || fresh) {
     await store.updateUser(uid, { stripeCustomerId: customer.id });
   } else {
-    await store.setUser(uid, { email: email || '', stripeCustomerId: customer.id });
+    const stamp = new Date(now()).toISOString();
+    const safeEmail = typeof email === 'string' ? email : '';
+    const record = {
+      uid,
+      email: safeEmail,
+      emailLower: safeEmail.toLowerCase(),
+      tenantId: identity?.tenantId || '',
+      displayName: '',
+      photoUrl: '',
+      tier: 'free',
+      subscription: null,
+      stripeCustomerId: customer.id,
+      roles: [],
+      disabled: false,
+      createdAt: stamp,
+      updatedAt: stamp,
+      lastSeenAt: stamp,
+    };
+    if (typeof store.createUserIfAbsent === 'function') {
+      const result = await store.createUserIfAbsent(uid, record);
+      if (result?.created === false) await store.updateUser(uid, { stripeCustomerId: customer.id });
+    } else {
+      await store.setUser(uid, record);
+    }
   }
 
   return customer.id;
+}
+
+/** True when the account already has a live paid subscription. */
+function hasActivePaidSubscription(subscription, nowMs) {
+  if (!subscription || typeof subscription !== 'object') return false;
+  if (subscription.tier !== 'plus' && subscription.tier !== 'pro') return false;
+  const status = typeof subscription.status === 'string' ? subscription.status : '';
+  if (status === 'active' || status === 'trialing' || status === 'past_due') {
+    return true;
+  }
+  if (status === 'canceled') {
+    const end = Date.parse(subscription.currentPeriodEnd);
+    if (!Number.isFinite(end)) return false;
+    return end > nowMs;
+  }
+  return false;
 }
 
 function siteUrl(env = process.env) {
@@ -178,10 +235,28 @@ export async function createCheckoutSession({
   fetcher,
   now = () => Date.now(),
   env = process.env,
+  ensureProfile,
 }) {
   if (!identity?.uid) throw unauthorized('Sign in to start a checkout.');
 
   const priceId = resolvePriceId(plan, interval, env);
+
+  // Provision the standard profile first (never a minimal billing-only doc).
+  if (typeof ensureProfile === 'function') {
+    await ensureProfile(identity);
+  }
+
+  // S17-02: never create a second parallel Stripe subscription for an account
+  // that already has a live paid one — route the client to the portal instead.
+  if (typeof store.getSubscription === 'function') {
+    const existing = await store.getSubscription(identity.uid);
+    if (hasActivePaidSubscription(existing, now())) {
+      throw conflict(
+        'This account already has an active subscription. Manage it in the billing portal instead of starting a second checkout.',
+        'existing_subscription',
+      );
+    }
+  }
 
   const customerId = await ensureCustomer({
     store,
@@ -190,6 +265,7 @@ export async function createCheckoutSession({
     now,
     fetcher,
     env,
+    identity,
   });
 
   const session = await stripeRequest(
@@ -229,8 +305,13 @@ export async function createPortalSession({
   fetcher,
   now = () => Date.now(),
   env = process.env,
+  ensureProfile,
 }) {
   if (!identity?.uid) throw unauthorized('Sign in to manage billing.');
+
+  if (typeof ensureProfile === 'function') {
+    await ensureProfile(identity);
+  }
 
   const customerId = await ensureCustomer({
     store,
@@ -239,6 +320,7 @@ export async function createPortalSession({
     now,
     fetcher,
     env,
+    identity,
   });
 
   const session = await stripeRequest(

@@ -273,7 +273,7 @@ test('P0 nav honesty: Search label, FrostNet community home, no duplicate search
   // both update handlers must route through verifiedUpdateFeed, and the
   // preload must not forward a renderer-supplied feed argument.
   const checkUpdateHandler = mainJs.slice(mainJs.indexOf("handle('hub:check-update'"), mainJs.indexOf("handle('hub:config'"));
-  assert.ok(checkUpdateHandler.includes('verifiedUpdateFeed(res?.data)'), 'hub:check-update must verify the fetched feed');
+  assert.ok(checkUpdateHandler.includes('if (!res) throw') && checkUpdateHandler.includes('verifiedUpdateFeed(res.data)'), 'hub:check-update must verify the fetched feed');
   assert.ok(!/handle\('hub:check-update', async \([^)]*feed/.test(mainJs), 'hub:check-update must not accept a feed argument');
   const updatesHandler = mainJs.slice(mainJs.indexOf("handle('hub:updates'"), mainJs.indexOf("handle('hub:check-update'"));
   assert.ok(updatesHandler.includes('verifiedUpdateFeed(res.data)'), 'hub:updates must verify the fetched feed');

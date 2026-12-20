@@ -22,6 +22,7 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { ipKey } from './client-ip.js';
 import { requireIdentity } from './auth.js';
 import { consume } from './rate-limit.js';
 import { badRequest, forbidden, readJsonBody, unauthorized, unavailable } from './http.js';
@@ -51,20 +52,9 @@ function safeEqualStrings(a, b) {
 }
 
 function clientIpKey(req) {
-  const appEngineIp = typeof req?.headers?.['x-appengine-user-ip'] === 'string'
-    ? req.headers['x-appengine-user-ip'].trim()
-    : '';
-  // On Cloud Functions v2 / Cloud Run direct endpoints, client-supplied
-  // X-Forwarded-For entries appear on the left and Google's router appends the
-  // immediate client IP as the rightmost hop. Read the rightmost non-empty hop
-  // when x-appengine-user-ip is absent so a spoofed leading XFF entry cannot
-  // evade the per-IP rate limit.
-  const xffParts = typeof req?.headers?.['x-forwarded-for'] === 'string'
-    ? req.headers['x-forwarded-for'].split(',').map((s) => s.trim()).filter(Boolean)
-    : [];
-  const xffClient = xffParts[xffParts.length - 1] || '';
-  const rawIp = appEngineIp || xffClient || req?.socket?.remoteAddress || 'unknown';
-  return `ip:${sha256Hex(rawIp).slice(0, 24)}`;
+  // Rightmost XFF hop first (proxy-appended), validated as an IP; the
+  // client-spoofable x-appengine-user-ip header is only a last-resort source.
+  return ipKey(req);
 }
 
 export function createDesktopAuthRoutes({

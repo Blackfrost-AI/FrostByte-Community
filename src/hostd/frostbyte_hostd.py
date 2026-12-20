@@ -302,15 +302,21 @@ def validate_recipes(doc):
     for entry in items:
         try:
             recipe = _validate_recipe(entry)
-        except ValueError as error:
+        except (ValueError, TypeError) as error:
             warnings.append(f'Recipe {entry.get("id", "?") if isinstance(entry, dict) else "?"} rejected: {error}')
             continue
         if recipe['id'] in seen:
             warnings.append(f'Recipe {recipe["id"]} rejected: duplicate id.')
             continue
         seen.add(recipe['id'])
+        if recipe['kind'] in ('compose', 'native'):
+            warnings.append(f'Recipe {recipe["id"]} lists kind {recipe["kind"]}, which hostd cannot control yet (tmux/docker only).')
         recipes.append(recipe)
     return recipes, warnings
+
+
+RE_COMPOSE_ENGINE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}')
+RE_COMPOSE_FILE = re.compile(r'[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*')
 
 
 def _validate_recipe_v2(entry):
@@ -335,13 +341,23 @@ def _validate_recipe_v2(entry):
             dg = entry.get('imageDigest')
             if not isinstance(dg, str) or not re.fullmatch(r'[a-f0-9]{64}', dg):
                 raise ValueError('imageDigest must be 64 hex characters.')
+        engine = entry.get('engine')
+        if engine is not None and engine != '':
+            if not isinstance(engine, str) or not RE_COMPOSE_ENGINE.fullmatch(engine):
+                raise ValueError('engine must be 1-32 characters matching [A-Za-z0-9._-].')
+        compose_file = entry.get('composeFile')
+        if compose_file is not None and compose_file != '':
+            if (not isinstance(compose_file, str) or len(compose_file) > 200
+                    or compose_file.startswith('/') or '..' in compose_file.split('/')
+                    or not RE_COMPOSE_FILE.fullmatch(compose_file)):
+                raise ValueError('composeFile must be a bounded workspace-relative path.')
         base = {'id': rid, 'title': title, 'kind': kind, 'healthPort': int(entry.get('healthPort') or ENDPOINT_PORT),
                 'stopGraceSec': int(entry.get('stopGraceSec') or 20),
                 'modelFolder': _validate_model_folder(entry.get('modelFolder'))}
         if entry.get('publisher'): base['publisher'] = entry['publisher'].lower()
         if entry.get('imageDigest'): base['imageDigest'] = entry['imageDigest'].lower()
-        if entry.get('engine'): base['engine'] = entry['engine']
-        if entry.get('composeFile'): base['composeFile'] = entry['composeFile']
+        if engine: base['engine'] = engine
+        if compose_file: base['composeFile'] = compose_file
         if not (1024 <= base['healthPort'] <= 65535): raise ValueError('healthPort must be between 1024 and 65535.')
         if not (1 <= base['stopGraceSec'] <= 120): raise ValueError('stopGraceSec must be between 1 and 120.')
         return base
@@ -639,9 +655,13 @@ def token_fingerprint(token):
 
 def check_auth(headers, token):
     header = headers.get('Authorization', '')
-    if not header.startswith('Bearer '):
+    if not isinstance(header, str) or not header.startswith('Bearer '):
         return False
-    return hmac.compare_digest(header[7:].strip(), token)
+    # HTTP headers are latin-1 decoded and may carry non-ASCII bytes;
+    # compare_digest(str, str) raises TypeError on non-ASCII. Compare bytes so
+    # any malformed header yields a clean 401 instead of dropping the socket.
+    candidate = header[7:].strip().encode('utf-8', 'surrogateescape')
+    return hmac.compare_digest(candidate, token.encode('utf-8'))
 
 
 def host_ok(headers, port=None):
@@ -688,17 +708,34 @@ def append_receipt(receipts_path, record):
 
 @contextlib.contextmanager
 def control_locks(lock_paths):
-    """Non-blocking flock over every path; BlockingIOError propagates to caller."""
+    """Non-blocking flock over every path; BlockingIOError propagates to caller.
+
+    A lock location whose directory cannot be prepared is reported instead of
+    silently skipped, and if no lock location can be used the operation fails
+    closed (RuntimeError) rather than running unlocked.
+    """
     fds = []
+    skipped = []
     try:
+        if not lock_paths:
+            yield
+            return
         for path in lock_paths:
             try:
                 Path(path).parent.mkdir(parents=True, exist_ok=True)
-            except Exception:
+            except OSError as error:
+                skipped.append(f'{path}: {error}')
                 continue
-            fd = os.open(str(path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            except OSError as error:
+                raise RuntimeError(f'Host control lock could not be opened: {error}') from None
             fds.append(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not fds:
+            raise RuntimeError('No host control lock location is available: ' + '; '.join(skipped))
+        for detail in skipped:
+            sys.stderr.write(f'{DAEMON_NAME}: control lock unavailable: {detail}\n')
         yield
     finally:
         for fd in fds:
@@ -706,7 +743,10 @@ def control_locks(lock_paths):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             except Exception:
                 pass
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -817,21 +857,25 @@ def docker_control(recipe, action, runner, expected_id=None):
             raise ValueError('Container is transitioning or paused. Refresh and review it first.')
         # Port/GPU preflight: one batched inspect for every other container —
         # the previous per-container loop cost N sequential subprocess calls.
+        # Fail closed: an unverifiable container inventory must not skip the
+        # collision guard.
         rc, raw = run_rc(['docker', 'ps', '-q', '--no-trunc'], timeout=5, runner=runner)
-        if rc == 0:
-            others = [oid for oid in raw.split() if oid != target['id']][:100]
-            if others:
-                rc_inspect, raw_inspect = run_rc(
-                    ['docker', 'inspect', '--format', DOCKER_FORMAT, *others], timeout=15, runner=runner)
-                if rc_inspect == 0:
-                    for line in raw_inspect.splitlines():
-                        try:
-                            info = json.loads(line)
-                        except Exception:
-                            continue
-                        if container_conflict(info, recipe['healthPort']):
-                            raise ValueError('Another GPU or serving-port container is running. Stop it explicitly '
-                                             'first; FrostByte will not switch it automatically.')
+        if rc != 0:
+            raise ValueError('Docker container state could not be verified; refusing to start.')
+        others = [oid for oid in raw.split() if oid != target['id']][:100]
+        if others:
+            rc_inspect, raw_inspect = run_rc(
+                ['docker', 'inspect', '--format', DOCKER_FORMAT, *others], timeout=15, runner=runner)
+            if rc_inspect != 0:
+                raise ValueError('Docker container state could not be verified; refusing to start.')
+            for line in raw_inspect.splitlines():
+                try:
+                    info = json.loads(line)
+                except Exception:
+                    continue
+                if container_conflict(info, recipe['healthPort']):
+                    raise ValueError('Another GPU or serving-port container is running. Stop it explicitly '
+                                     'first; FrostByte will not switch it automatically.')
         gpu_preflight(runner, recipe['healthPort'])
         if action == 'check':
             return {'ok': True, 'state': state,
@@ -1170,6 +1214,8 @@ def workspace_safe(handler):
             return handler(ctx, *args)
         except ValueError as error:
             return workspace_error(str(error))
+        except TypeError as error:
+            return workspace_error(f'Invalid argument: {error}')
         except OSError as error:
             return workspace_error(f'Filesystem error: {error}')
     return wrapped
@@ -1209,8 +1255,12 @@ def handle_fs_list(ctx, query):
     if not target.is_dir():
         return workspace_error('Not a directory.')
     entries = []
+    root = ctx.workspace.resolve()
     for entry in sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name))[:2000]:
         try:
+            # Never stat through a symlink that resolves outside the jail.
+            if entry.is_symlink() and not _within_workspace(root, entry):
+                continue
             stat = entry.stat()
             entries.append({'name': entry.name, 'dir': entry.is_dir(),
                             'size': stat.st_size, 'mtime': stat.st_mtime})
@@ -1433,18 +1483,35 @@ def require_workspace(ctx):
     return ctx.workspace
 
 
+def _within_workspace(root, candidate):
+    """True when candidate's real path stays inside the resolved jail root."""
+    try:
+        real = candidate.resolve()
+    except OSError:
+        return False
+    return real == root or root in real.parents
+
+
 def _walk_workspace(ctx, rel, limit=20000):
-    """Yield files under rel, skipping VCS/build noise. Bounded."""
+    """Yield files under rel, skipping VCS/build noise. Bounded.
+
+    Symlinks that resolve outside the workspace are skipped so directory walks
+    cannot leak outside files through a link placed inside the jail.
+    """
     root = workspace_resolve(ctx, rel) if rel else ctx.workspace
+    jail = ctx.workspace.resolve()
     skip = {'.git', 'node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', '.build'}
     count = 0
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith('.')]
         for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_symlink() and not _within_workspace(jail, path):
+                continue
             count += 1
             if count > limit:
                 return
-            yield Path(dirpath) / name
+            yield path
 
 @workspace_safe
 def handle_search(ctx, query):
@@ -1454,16 +1521,22 @@ def handle_search(ctx, query):
     needle = (query.get('q') or '').strip()
     if not needle or len(needle) > 400:
         return workspace_error('q must be 1-400 characters.')
+    if needle.startswith('-'):
+        return workspace_error('q must not start with "-".')
     rel = (query.get('path') or '').strip()
     glob = (query.get('glob') or '').strip()
+    if glob and (glob.startswith('-') or len(glob) > 200 or any(ord(c) < 0x20 for c in glob)):
+        return workspace_error('glob must be 1-200 characters and must not start with "-".')
     limit = min(SEARCH_LIMIT, max(1, int(query.get('limit', SEARCH_LIMIT))))
 
     rg = shutil.which('ripgrep') or shutil.which('rg')
     if rg:
-        argv = [rg, '--json', '--max-count', str(limit), '--max-filesize', '2M', needle]
+        # Pass the pattern with -e and terminate options with -- so a query
+        # whose first character is "-" can never become a ripgrep flag.
+        argv = [rg, '--json', '--max-count', str(limit), '--max-filesize', '2M', '-e', needle]
         if glob:
             argv += ['--glob', glob]
-        argv.append(str(workspace_resolve(ctx, rel) if rel else ctx.workspace))
+        argv += ['--', str(workspace_resolve(ctx, rel) if rel else ctx.workspace)]
         rc, raw = run_rc(argv, timeout=20, runner=ctx.runner)
         if rc == 0 or raw:
             hits = []
@@ -1514,7 +1587,9 @@ def handle_search(ctx, query):
 
 def _git(ctx, rel, args, timeout=15):
     cwd = workspace_resolve(ctx, rel) if rel else ctx.workspace
-    rc, raw = run_rc(['git', '-C', str(cwd), *args], timeout=timeout, runner=ctx.runner)
+    # Literal pathspecs: git pathspec magic (e.g. :(top)) must not re-anchor
+    # outside the requested workspace subdirectory.
+    rc, raw = run_rc(['git', '--literal-pathspecs', '-C', str(cwd), *args], timeout=timeout, runner=ctx.runner)
     return rc, raw, cwd
 
 @workspace_safe
@@ -1523,7 +1598,7 @@ def handle_git_status(ctx, query):
     rc, raw, cwd = _git(ctx, query.get('path', ''), ['rev-parse', '--is-inside-work-tree'])
     if rc != 0 or 'true' not in raw:
         return {'ok': False, 'isRepo': False, 'error': 'Not a git repository.'}
-    rc, raw, _ = _git(ctx, query.get('path', ''), ['status', '--porcelain=v1', '--branch'])
+    rc, raw, _ = _git(ctx, query.get('path', ''), ['status', '--porcelain=v1', '--branch', '--', '.'])
     if rc != 0:
         return workspace_error('git status failed.')
     branch = ''
@@ -1545,10 +1620,20 @@ def handle_git_diff(ctx, query):
     args = ['diff', '--no-color', '--unified=3']
     if query.get('staged') == '1':
         args.append('--cached')
+    path_arg = query.get('path', '') if isinstance(query.get('path'), str) else ''
+    cwd = workspace_resolve(ctx, path_arg) if path_arg.strip() else ctx.workspace
     file = (query.get('file') or '').strip()
     if file:
+        target = workspace_resolve(ctx, file)
+        real, base_real = target.resolve(), cwd.resolve()
+        if real != base_real and base_real not in real.parents:
+            raise ValueError('Use workspace-relative paths inside this workspace folder.')
+        try:
+            file = str(target.relative_to(cwd))
+        except ValueError:
+            file = str(target.relative_to(ctx.workspace))
         args += ['--', file]
-    rc, raw, _ = _git(ctx, query.get('path', ''), args, timeout=20)
+    rc, raw, _ = _git(ctx, path_arg, args, timeout=20)
     if rc != 0:
         return workspace_error('git diff failed.')
     if len(raw) > 512 * 1024:
@@ -1561,10 +1646,22 @@ def handle_git_stage(ctx, request):
     files = request.get('files')
     if not isinstance(files, list) or not files or len(files) > 200:
         return workspace_error('files must be a non-empty list (max 200).')
+    path_arg = request.get('path', '') if isinstance(request.get('path'), str) else ''
+    cwd = workspace_resolve(ctx, path_arg) if path_arg.strip() else ctx.workspace
+    base_real = cwd.resolve()
+    resolved_files = []
     for entry in files:
         if not isinstance(entry, str) or entry.startswith('/') or '..' in entry.split('/'):
             return workspace_error('Use workspace-relative paths.')
-    rc, raw, _ = _git(ctx, request.get('path', ''), ['add', '--', *files])
+        target = workspace_resolve(ctx, entry)
+        real = target.resolve()
+        if real != base_real and base_real not in real.parents:
+            return workspace_error('Use workspace-relative paths inside this workspace folder.')
+        try:
+            resolved_files.append(str(target.relative_to(cwd)))
+        except ValueError:
+            resolved_files.append(str(target.relative_to(ctx.workspace)))
+    rc, raw, _ = _git(ctx, path_arg, ['add', '--', *resolved_files])
     if rc != 0:
         return {'ok': False, 'error': raw.strip()[:400] or 'git add failed.'}
     return {'ok': True, 'message': f'Staged {len(files)} path(s).'}
@@ -1703,6 +1800,23 @@ class PtySession:
         except Exception:
             pass
 
+def _pty_dimension(request, name, default):
+    value = request.get(name)
+    if value is None or value == '':
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f'{name} must be an integer.')
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip().isdigit():
+        number = int(value.strip())
+    else:
+        raise ValueError(f'{name} must be an integer.')
+    if not 1 <= number <= 2000:
+        raise ValueError(f'{name} must be between 1 and 2000.')
+    return number
+
+
 @workspace_safe
 def handle_pty_open(ctx, request):
     require_workspace(ctx)
@@ -1713,7 +1827,7 @@ def handle_pty_open(ctx, request):
         session_id = secrets.token_hex(8)
         cwd = ctx.workspace if not (request.get('cwd') or '').strip() else workspace_resolve(ctx, request['cwd'])
         session = PtySession(session_id, cwd,
-                             cols=int(request.get('cols') or 80), rows=int(request.get('rows') or 24))
+                             cols=_pty_dimension(request, 'cols', 80), rows=_pty_dimension(request, 'rows', 24))
         ctx.ptys[session_id] = session
         # Reap dead sessions so the cap does not leak.
         for key, value in list(ctx.ptys.items()):
@@ -1749,7 +1863,7 @@ def handle_pty_input(ctx, request):
 @workspace_safe
 def handle_pty_resize(ctx, request):
     session = _pty(ctx, str(request.get('id', '')))
-    session.resize(int(request.get('cols') or 80), int(request.get('rows') or 24))
+    session.resize(_pty_dimension(request, 'cols', 80), _pty_dimension(request, 'rows', 24))
     return {'ok': True}
 
 @workspace_safe
@@ -2146,6 +2260,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            '/v1/fs/delete', '/v1/exec', '/v1/git/stage',
                            '/v1/git/commit', '/v1/pty/open', '/v1/pty/input',
                            '/v1/pty/resize', '/v1/pty/close'}
+        if path in workspace_paths and not isinstance(request, dict):
+            self._json({'ok': False, 'message': 'Body must be a JSON object.'}, 400)
+            return
         if path in workspace_paths:
             try:
                 ctx = workspace_context(ctx, request.get('root') if isinstance(request, dict) else None)
@@ -2371,8 +2488,13 @@ def build_ctx(args):
     state_dir = Path(args.state_dir).expanduser()
     token = load_token(args.token_file)
     recipe_book = RecipeBook(args.recipes)
-    lock_paths = [str(state_dir / 'controls.lock'),
-                  f'/run/user/{os.getuid()}/frostbyte-hostd-controls.lock']
+    lock_paths = [str(state_dir / 'controls.lock')]
+    run_dir = f'/run/user/{os.getuid()}'
+    xdg_runtime = os.environ.get('XDG_RUNTIME_DIR')
+    if os.path.isdir(run_dir):
+        lock_paths.append(f'{run_dir}/frostbyte-hostd-controls.lock')
+    elif xdg_runtime and os.path.isdir(xdg_runtime):
+        lock_paths.append(f'{xdg_runtime}/frostbyte-hostd-controls.lock')
     receipts_path = Path(args.receipts) if args.receipts else Path(args.token_file).expanduser().parent / 'receipts.jsonl'
     sampler = Sampler(recipe_book, proc_root=Path(args.proc_root), endpoint_port=args.endpoint_port,
                       interval=args.interval)

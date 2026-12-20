@@ -101,7 +101,7 @@ const LICENSE_NOTE = (lic) => {
 
 // Product identity fallback for the short window before the first IPC state
 // snapshot arrives. app.getVersion() is authoritative once state is available.
-const PACKAGE_VERSION = '3.3.3';
+const PACKAGE_VERSION = '3.3.4';
 let state = {
   version: PACKAGE_VERSION,
   torrents: [], catalog: [], library: [], inventory: [], settings: {},
@@ -160,7 +160,7 @@ const store = {
     openRecipeInSearch: (id) => {
       goTab('hf');
       setModelsProvider('frostnet');
-      frostnetUi?.openRecipe(id);
+      Promise.resolve(frostnetUi?.openRecipe(id)).catch(() => toast('Could not load this recipe.', 'error'));
     },
     memoryBytes: () => hfTargetMemory(),
   });
@@ -203,6 +203,12 @@ const store = {
 })();
 
 function applyState(next, { render = true } = {}) {
+  const previousAccount = state.hubAccount;
+  if (next?.hubAccount && next.hubAccount.signedIn && !Array.isArray(next.hubAccount.publisherKeys)
+    && Array.isArray(previousAccount?.publisherKeys)
+    && (previousAccount.uid || '') === (next.hubAccount.uid || '')) {
+    next = { ...next, hubAccount: { ...next.hubAccount, publisherKeys: previousAccount.publisherKeys } };
+  }
   state = { ...state, ...next };
   syncSelectedDevice();
   if (render) {
@@ -1107,44 +1113,16 @@ function bindTransfersView() {
   $('#btn-openfolder').addEventListener('click', () => api.reveal(state.settings?.downloadDir ?? '.'));
 }
 
-function confirmRemove(hash, initialDeleteFiles = null) {
-  const t = findTorrent(hash);
-  if (initialDeleteFiles !== null) {
-    void (async () => {
-      try {
-        const result = await api.remove(hash, initialDeleteFiles);
-        if (!result.ok) throw new Error(result.error);
-        if (result.data?.torrents?.some(item => item.infoHash === hash)) return;
-        applyState(result.data);
-        toast(initialDeleteFiles ? 'Transfer and downloaded files deleted.' : 'Transfer removed. Files kept.');
-      } catch (problem) { toast(problem.message || 'Could not remove this transfer.', 'error'); }
-    })();
-    return;
-  }
-  const remove = async deleteData => {
-    const error = $('#remove-error');
-    error.hidden = true;
+function confirmRemove(hash, deleteFiles = false) {
+  void (async () => {
     try {
-      const result = await api.remove(hash, deleteData);
+      const result = await api.remove(hash, deleteFiles === true);
       if (!result.ok) throw new Error(result.error);
-      // Cancelling the native delete confirmation leaves the transfer present.
       if (result.data?.torrents?.some(item => item.infoHash === hash)) return;
-      applyState(result.data); closeModal();
-    } catch (problem) {
-      error.textContent = problem.message || 'Could not remove this transfer. Try again.';
-      error.hidden = false;
-    }
-  };
-  openModal({
-    title: `Remove ${t?.name ?? 'transfer'}?`,
-    sub: 'You can keep the files on disk, or delete them too. Keeping them does not keep you serving — removing the torrent stops this box from sharing.',
-    body: '<p id="remove-error" class="inventory-error" role="alert" hidden></p>',
-    actions: [
-      { label: 'Cancel', kind: 'btn' },
-      { label: 'Keep files', kind: 'btn primary', onClick: () => remove(false) },
-      { label: 'Delete files', kind: 'btn danger', onClick: () => remove(true) },
-    ],
-  });
+      applyState(result.data);
+      toast(deleteFiles ? 'Transfer and downloaded files deleted.' : 'Transfer removed. Files kept.');
+    } catch (problem) { toast(problem.message || 'Could not remove this transfer.', 'error'); }
+  })();
 }
 
 /* =============================== LIBRARY ================================= */
@@ -1325,6 +1303,7 @@ async function handleInventoryAction(event) {
     const rev = button.dataset.repairRev || 'main';
     if (repoId) {
       goTab('hf');
+      setModelsProvider('hf');
       try { await hfSelect(repoId, rev); }
       catch { toast('Could not load model details from Hugging Face.', 'error'); }
     }
@@ -2016,7 +1995,7 @@ function showSettingsSection(section) {
   settingsSection = SETTINGS_SECTIONS.has(section) ? section : 'connection';
   $$('#settings-nav .snav').forEach(button => button.classList.toggle('on', button.dataset.sec === settingsSection));
   $$('.ssec').forEach(panel => { panel.hidden = panel.id !== 'sec-' + settingsSection; });
-  if (settingsSection === 'hub') renderHubProfile();
+  if (settingsSection === 'hub') { hubPublisherKeysKey = ''; renderHubProfile(); }
 }
 
 function renderConfirmations() {
@@ -2898,6 +2877,7 @@ const hfUi = {
   geometryLoading: false,
   starting: false,
   target: 'mac',
+  deviceId: '', peerDeviceId: '', selectedDeviceId: null, sparkDestination: '',
   sortKey: null, sortDir: -1,
   hubSort: 'downloads', hubDirection: -1, cursor: null, query: '', searchOptions: {}, request: 0, searched: false,
   searching: false,
@@ -3131,7 +3111,7 @@ function closeHfDetail() {
 }
 
 async function hfSelect(repoId, revision = 'main', refs = null) {
-  if (hfUi.provider !== 'hf') return;
+  if (hfUi.provider !== 'hf') setModelsProvider('hf');
   const request = ++hfSelectionRequest;
   hfUi.selected = null;
   hfUi.fileFilter = '';
@@ -3384,8 +3364,15 @@ function wireHfCardLinks() {
 
 function renderHfDetail() {
   wireHfCardLinks();
-  hfUi.deviceId ||= selectedDeviceId();
-  hfUi.peerDeviceId ||= selectedDeviceId();
+  const currentSelected = selectedDeviceId() || '';
+  const knownDevice = id => Boolean(id) && remoteDevices().some(device => device.id === id);
+  if (!knownDevice(hfUi.deviceId)) {
+    hfUi.deviceId = hfUi.target === 'spark'
+      ? (knownDevice(currentSelected) ? currentSelected : (remoteDevices().find(device => device.id === currentSelected) || remoteDevices()[0])?.id || '')
+      : currentSelected;
+    if (hfUi.target === 'spark' && !hfUi.deviceId) hfUi.target = 'mac';
+  }
+  if (!knownDevice(hfUi.peerDeviceId)) hfUi.peerDeviceId = currentSelected;
   if (!['card', 'serve'].includes(hfUi.detailTab)) hfUi.detailTab = 'download';
   hfUi.sparkDestination = sparkDownloadRoot(hfUi.sparkDestination, hfUi.deviceId);
   const m = hfUi.selected;
@@ -3771,7 +3758,8 @@ async function hfStartDownload(m) {
     }
     // A saved credential is useful for public files too: authenticated Hub
     // downloads receive the account's rate limits instead of anonymous ones.
-    const payload = { repoId: m.id, revision: m.sha || 'main', files: sel, ...(target === 'spark' ? { destination, deviceId, requiresToken: Boolean(state.hfToken?.present) } : { source: $('#hf-download-sources').value, peerDeviceId: hfUi.peerDeviceId || selectedDeviceId() }) };
+    const peerDeviceId = deviceById(hfUi.peerDeviceId) ? hfUi.peerDeviceId : selectedDeviceId();
+    const payload = { repoId: m.id, revision: m.sha || 'main', files: sel, ...(target === 'spark' ? { destination, deviceId, requiresToken: Boolean(state.hfToken?.present) } : { source: $('#hf-download-sources').value, peerDeviceId }) };
     const r = target === 'spark' ? await api.sparkHfDownload(payload) : await api.hfDownload(payload);
     if (r.ok && r.data?.cancelled) return;
     if (r.ok) {
@@ -4340,6 +4328,18 @@ function telemetryFor(id) {
 function syncSelectedDevice() {
   if (!Array.isArray(state.devices)) return;
   const device = deviceById();
+  const selectedId = device?.id || '';
+  if (hfUi.selectedDeviceId !== selectedId) {
+    hfUi.selectedDeviceId = selectedId;
+    hfUi.peerDeviceId = selectedId;
+    if (hfUi.target === 'spark') {
+      hfUi.deviceId = selectedId;
+      hfUi.sparkDestination = selectedId ? sparkDownloadRoot('', selectedId) : '';
+      if (!selectedId) hfUi.target = 'mac';
+    } else {
+      hfUi.deviceId = selectedId;
+    }
+  }
   if (sparkUi.deviceId !== device?.id) {
     sparkUi.filesRequest++; sparkUi.entries = []; sparkUi.filesLoadedKey = ''; sparkUi.root = ''; sparkUi.relative = '';
     sparkUi.deviceId = device?.id;
@@ -4783,7 +4783,6 @@ function renderSpark() {
   $('#spark-connect').disabled = sparkUi.storageBusy || sparkUi.destinationBusy || sparkUi.connecting;
   $('#spark-saved-connection').hidden = !state.settings.sparkHost || sparkSetup.active || devicesUi.local;
   $('#spark-content').hidden = !sparkUi.status || sparkSetup.active || devicesUi.local;
-  $('#spark-stats').hidden = true;
   if (document.activeElement !== $('#spark-host')) $('#spark-host').value = state.settings.sparkHost || '';
   $('#spark-message').textContent = sparkUi.error || (sparkUi.connected ? `Connected to ${sparkUi.status.hostname} · downloads run on the device` : 'Connect your device to download and share files directly from it.');
   $('#spark-message').classList.toggle('error', Boolean(sparkUi.error));
@@ -5214,12 +5213,14 @@ function requestLaunchSource() {
   if (launchSourceRequest || dropDialogOpen || !$('#modal').hidden || droppedSources.length) return launchSourceRequest;
   launchSourceWakePending = false;
   launchSourceRequest = api.pendingSources().then(result => {
-    if (result.ok && Array.isArray(result.data)) {
+    if (result?.ok && Array.isArray(result.data)) {
       for (const delivery of result.data) {
         if (delivery && typeof delivery === 'object' && typeof delivery.id === 'string'
           && typeof delivery.source === 'string' && droppedSources.length < 20) droppedSources.push(delivery);
       }
     }
+  }).catch(() => {
+    // The launch request stays queued in main; the next app:source push retries.
   }).finally(() => {
     launchSourceRequest = null;
     if (droppedSources.length) showNextDrop();
@@ -5752,6 +5753,7 @@ function renderHubProfile() {
   const signedIn = Boolean(acct.signedIn);
   card.hidden = !signedIn;
   if (!signedIn) return;
+  refreshHubPublisherKeys(acct);
   const handleInput = $('#set-hub-handle');
   const nameInput = $('#set-hub-displayname');
   const bioInput = $('#set-hub-bio');
@@ -5790,8 +5792,35 @@ function renderHubProfile() {
   }
 }
 
+let hubPublisherKeysKey = '';
+let hubPublisherKeysRequest = null;
+function refreshHubPublisherKeys(acct) {
+  if (!acct?.signedIn || Array.isArray(acct.publisherKeys)) return;
+  const key = acct.uid || acct.email || '';
+  if (!key || hubPublisherKeysKey === key || hubPublisherKeysRequest) return;
+  hubPublisherKeysKey = key;
+  hubPublisherKeysRequest = api.hubPublisherKeys().then(res => {
+    if (!res?.ok) return; // keep the key so the 1.5s poll does not re-prompt the review
+    const current = state.hubAccount || {};
+    if (!current.signedIn || (current.uid || current.email || '') !== key) return;
+    current.publisherKeys = Array.isArray(res.data?.keys) ? res.data.keys : [];
+    renderHubProfile();
+  }).catch(() => {}).finally(() => { hubPublisherKeysRequest = null; });
+}
+
 function applyProfileResult(res, statusEl) {
-  if (res?.data?.account) state.hubAccount = res.data.account;
+  if (res?.data?.account) {
+    const nextAccount = { ...res.data.account };
+    const previousKeys = Array.isArray(state.hubAccount?.publisherKeys) ? state.hubAccount.publisherKeys : null;
+    if (!Array.isArray(nextAccount.publisherKeys) && previousKeys) nextAccount.publisherKeys = previousKeys;
+    if (typeof res.data.pubKey === 'string') {
+      const keys = Array.isArray(nextAccount.publisherKeys) ? nextAccount.publisherKeys : [];
+      nextAccount.publisherKeys = [...keys.filter(k => k && k.pubKey !== res.data.pubKey),
+        { pubKey: res.data.pubKey, boundAt: res.data.boundAt || new Date().toISOString() }];
+    }
+    state.hubAccount = nextAccount;
+    hubPublisherKeysKey = '';
+  }
   if (res?.data?.entitlement) { state.hubEntitlement = res.data.entitlement; hubState.tier = res.data.entitlement.tier || 'free'; }
   renderAccountChrome();
   renderHubTier();
@@ -5848,6 +5877,10 @@ async function unbindPublisherKey(pubKey) {
   if (statusEl) statusEl.textContent = 'Unbinding…';
   const res = await api.hubUnbindPublisher(pubKey);
   if (!res?.ok) { if (statusEl) statusEl.textContent = res?.error || 'Could not unbind key.'; return; }
+  if (Array.isArray(state.hubAccount?.publisherKeys)) {
+    state.hubAccount = { ...state.hubAccount, publisherKeys: state.hubAccount.publisherKeys.filter(k => k && k.pubKey !== pubKey) };
+  }
+  hubPublisherKeysKey = '';
   applyProfileResult(res, null);
   if (statusEl) statusEl.textContent = 'Key unbound. Attribution history is preserved.';
 }
@@ -6165,7 +6198,7 @@ async function openSafetyPassportModal(entry) {
           else { toast(v.data?.summary || 'Verified.'); await refresh(); await loadAndShow(false); }
         } },
       ],
-      onOpen: () => {
+      onMount: () => {
         $('#passport-copy-att')?.addEventListener('click', async () => {
           try { if (attJson && await api.copyText(attJson)) toast('Attestation JSON copied.'); }
           catch { toast('Could not copy attestation.', 'error'); }

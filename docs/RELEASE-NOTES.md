@@ -1,3 +1,39 @@
+# FrostByte 3.3.4 — Reliability, Security & Integrity Hardening
+
+FrostByte 3.3.4 is a comprehensive hardening release addressing a full review of
+the desktop app, companion services, Hub API, cloud backend, website, and release
+tooling. It keeps local discovery, P2P sharing, Hardware-Fit, Safety Passports,
+Personal Mesh, and Preservation free.
+
+## Fixed
+
+- **Desktop reliability:** repaired store persistence for benchmarks, exports,
+  verification, attestation import, and update-feed pinning; restored publisher-key
+  binding, local model resolution, folder import, FrostNet publishing, recipe
+  detail, retry after cancelled file picks, Spark storage setup, and assistant
+  history/path handling.
+- **Security & integrity:** fail-closed attestation policy with hash binding,
+  Safety Passport unknown/mismatch states, stricter OMS certificate validation,
+  companion IPFS integrity gating, symlink and git pathspec confinement in Spark
+  hostd, ripgrep option-injection protection, aligned Spark hostd port (8758),
+  canonical-base64url JWT revocation, cross-publisher recipe-id protection, and
+  hardened post-sign-in redirects.
+- **Platform & release tooling:** dynamic version synchronization, signed-macOS
+  staging support, legacy-import failure accounting, runtime staging cleanup,
+  renewed dependency-audit review, Windows `ipfs://` protocol registration,
+  workflow build-receipt steps, and admin, billing, rate-limit, and moderation
+  fixes.
+- **Tests:** removed the port-8000 test collision, wired previously orphaned test
+  files into the suite, replaced weak assertions, and added regression coverage.
+
+## Verification
+
+- Root `npm test`, `platform/functions` tests, Hub/Python shim tests, and site
+  tests, typecheck, lint, and build pass.
+- Packaged macOS, Windows, and Linux artifacts are built from one frozen source
+  commit and verified against `SHA256SUMS-3.3.4` and its detached publisher
+  signature before the website is updated.
+
 # FrostByte 3.3.3 — Hardware-Fit Engine, Model Safety Passport, Open-AI Preservation & Team Governance
 
 FrostByte 3.3.3 delivers a major leap for local open-source AI discovery,

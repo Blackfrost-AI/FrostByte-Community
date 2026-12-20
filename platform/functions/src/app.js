@@ -30,6 +30,7 @@ import {
 import { discover, applyFrostNetModeration } from './discovery.js';
 import { PROVIDERS } from './providers/model.js';
 import { consume } from './rate-limit.js';
+import { ipKey } from './client-ip.js';
 import { applyCors, parseAllowedOrigins, sendPreflight } from './cors.js';
 import { CLIENT_WRITABLE_USER_FIELDS, FOLLOW_CAP } from './store/contract.js';
 import { validateHandle, validateBio, validatePubKey, validateDisplayName, validatePhotoUrl, publicCreatorProjection } from './identity.js';
@@ -343,6 +344,7 @@ export function createApp({
   router.post('/v1/me/handle', async ({ req, identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller); // session-only: API keys must not set handles
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const body = await readJsonBody(req, MAX_BODY_BYTES);
     const check = validateHandle(body?.handle);
     if (!check.ok) throw badRequest(check.message, check.code);
@@ -361,6 +363,7 @@ export function createApp({
   router.delete('/v1/me/handle', async ({ identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller); // session-only: API keys must not release handles
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const result = await store.setHandle(caller.uid, '', { nowMs: now(), graceMs: HANDLE_GRACE_MS });
     if (!result.ok) throw notFound('No profile for this account yet.');
     await store.appendAudit({ action: 'user.handle.release', uid: caller.uid, actor: caller.authType });
@@ -376,6 +379,7 @@ export function createApp({
   router.post('/v1/me/publisher-key/challenge', async ({ req, identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller); // session-only: binding needs an interactive session
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const body = await readJsonBody(req, MAX_BODY_BYTES);
     const check = validatePubKey(body?.pubKey);
     if (!check.ok) throw badRequest(check.message, check.code);
@@ -403,6 +407,7 @@ export function createApp({
   router.post('/v1/me/publisher-key', async ({ req, identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller); // session-only: identity binding needs an interactive session
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const body = await readJsonBody(req, MAX_BODY_BYTES);
     const keyCheck = validatePubKey(body?.pubKey);
     if (!keyCheck.ok) throw badRequest(keyCheck.message, keyCheck.code);
@@ -447,6 +452,7 @@ export function createApp({
   router.delete('/v1/me/publisher-key/:pubKey', async ({ params, identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller); // session-only: unbinding identity needs an interactive session
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const check = validatePubKey(params.pubKey);
     if (!check.ok) throw badRequest(check.message, check.code);
     const result = await store.deletePublisherKey(check.pubKey, caller.uid, { nowMs: now() });
@@ -492,6 +498,9 @@ export function createApp({
       throw notFound('No creator with that handle.', 'creator_not_found');
     }
     const user = await store.getUser(reservation.uid);
+    // S13-15: a reservation without a live user (deleted account) must not
+    // project a ghost creator — same guard as GET /v1/creators/:pubKey.
+    if (!user) throw notFound('No creator with that handle.', 'creator_not_found');
     const keys = await store.listPublisherKeysForUser(reservation.uid);
     const active = keys.find(k => !k.unboundAt);
     if (!active) throw notFound('That creator has no bound publisher key yet.', 'creator_not_found');
@@ -512,6 +521,10 @@ export function createApp({
     if (!identity?.uid) throw unauthorized('Sign in to follow creators.');
     if (identity.authType !== 'firebase') {
       throw forbidden('API keys cannot manage follows; sign in with your account.', 'profile_required');
+    }
+    // S13-06: capabilities.follows is false for free/offline — enforce it.
+    if (!capabilitiesFor(identity.tier).follows) {
+      throw forbidden('Following requires a Plus or Pro plan.', 'upgrade_required');
     }
     return identity;
   }
@@ -629,6 +642,7 @@ export function createApp({
   router.delete('/v1/api-keys/:prefix', async ({ params, identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller); // session-only: keys never revoke keys
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     if (!/^[a-z0-9]{8}$/.test(params.prefix)) throw badRequest('Malformed key prefix.');
 
     const keys = await store.listApiKeysForUser(caller.uid);
@@ -646,6 +660,7 @@ export function createApp({
 
   router.get('/v1/orgs', async ({ identity }) => {
     const caller = requireIdentity(identity);
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'discovery', now });
     const orgs = await store.listOrgsForUser(caller.uid);
     return {
       orgs: orgs.map((org) => ({
@@ -661,6 +676,7 @@ export function createApp({
   router.post('/v1/orgs', async ({ req, identity }) => {
     const caller = requireIdentity(identity);
     if (!capabilitiesFor(caller.tier).orgs) throw forbidden('Organizations require a Pro plan.');
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
 
     const body = await readJsonBody(req, MAX_BODY_BYTES);
     const name = typeof body.name === 'string' ? body.name.trim() : '';
@@ -741,6 +757,7 @@ export function createApp({
   router.delete('/v1/me/hardware-profiles/:id', async ({ params, identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller);
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const removed = await store.deleteHardwareProfile(caller.uid, params.id);
     if (!removed) throw notFound('No such hardware profile.');
     return { ok: true };
@@ -792,6 +809,7 @@ export function createApp({
   router.delete('/v1/me/saved-models/:modelKey', async ({ params, identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller);
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     if (!/^[a-f0-9]{32}$/.test(params.modelKey)) throw badRequest('Malformed model key.');
     const removed = await store.deleteSavedModel(caller.uid, params.modelKey);
     if (!removed) throw notFound('No such saved model.');
@@ -806,6 +824,8 @@ export function createApp({
    * itself lives in billing.js and is exercised by the test suite.
    */
   router.post('/v1/billing/webhook', async ({ req }) => {
+    // Per-IP budget before reading the 256 KiB body / computing HMAC.
+    await consume({ store, uid: ipKey(req), tier: 'free', bucket: 'anonReads', now });
     const { handleStripeWebhook } = await import('./billing.js');
     return handleStripeWebhook({ req, store, now });
   });
@@ -818,6 +838,7 @@ export function createApp({
    */
   router.post('/v1/billing/checkout', async ({ req, identity }) => {
     const caller = requireIdentity(identity);
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const body = await readJsonBody(req, 8 * 1024);
     const { createCheckoutSession } = await import('./billing-checkout.js');
     return createCheckoutSession({
@@ -827,6 +848,7 @@ export function createApp({
       interval: String(body?.interval || 'monthly'),
       fetcher,
       now,
+      ensureProfile,
     });
   });
 
@@ -834,8 +856,9 @@ export function createApp({
   router.post('/v1/billing/portal', async ({ identity }) => {
     const caller = requireIdentity(identity);
     requireFirebaseSession(caller); // session-only: billing portal needs an interactive session
+    await consume({ store, uid: caller.uid, tier: caller.tier, bucket: 'writes', now });
     const { createPortalSession } = await import('./billing-checkout.js');
-    return createPortalSession({ store, identity: caller, fetcher, now });
+    return createPortalSession({ store, identity: caller, fetcher, now, ensureProfile });
   });
 
   return async function handler(req, res) {

@@ -42,7 +42,7 @@ test('metadata preview and selective generic downloads preserve selection after 
     await waitFor(()=>pull.list()[0]?.done);
     const transfer = pull.list()[0];
     assert.equal(transfer.partial,true); assert.equal(transfer.progress,1);
-    assert.equal(transfer.seeding,false,'partial transfer must not claim to be a full seed');
+    assert.equal(transfer.seeding,true,'completed partial transfer seeds its selected files');
     assert.equal(transfer.length,config.length+128*1024);
     assert.equal(completed,1);
     assert.deepEqual(fs.readFileSync(path.join(root,'download','update','config.json')),config);
@@ -64,7 +64,9 @@ test('metadata preview and selective generic downloads preserve selection after 
 
 test('closing a metadata preview cancels promptly', async () => {
   const controller = new AbortController();
-  const pending = inspectTorrent('magnet:?xt=urn:btih:'+'e'.repeat(40),{signal:controller.signal});
-  setTimeout(()=>controller.abort(),100);
-  await assert.rejects(pending,/cancelled/);
+  const pending = inspectTorrent('magnet:?xt=urn:btih:' + 'e'.repeat(40), { signal: controller.signal });
+  const rejected = assert.rejects(pending, /cancelled/);
+  // Abort synchronously after the preview starts; no timer races settlement.
+  controller.abort();
+  await rejected;
 });

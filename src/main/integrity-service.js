@@ -185,14 +185,23 @@ export class IntegrityRegistry {
     if (!item && this.#resolve) { try { item = await this.#resolve(id); } catch { item = null; } }
     if (!item?.path) return null;
     const files = Array.isArray(item?.files) ? item.files : [];
+    const cached = this.#cache.get(id);
+    // A prior confirmed risky verdict keeps blocking even when a later scan
+    // cannot complete (unreadable file, over-cap manifest, transient I/O).
+    const keepPriorRisky = (fingerprint = null) => (
+      cached?.status === 'done'
+      && cached?.format?.verdict === 'risky-format'
+      && (!fingerprint || cached.fingerprint === fingerprint)
+    ) ? cached : null;
     // Bounded work per scan: a hostile manifest must not queue unbounded I/O.
-    if (files.length > MAX_SCAN_FILES) return this.#fail(id, null, new Error(`Too many files to scan (${files.length}); review this collection manually.`));
+    if (files.length > MAX_SCAN_FILES) {
+      return keepPriorRisky() ?? this.#fail(id, null, new Error(`Too many files to scan (${files.length}); review this collection manually.`));
+    }
     // An empty library has nothing to vouch for: deterministic fingerprint,
     // verdict unknown (never safe). originFingerprint rejects empty lists.
     let fingerprint;
     try { fingerprint = files.length ? await integrityFingerprint(item.path, files, { signal }) : createHash('sha256').update('frostbyte-integrity-empty').digest('hex'); }
-    catch (error) { return this.#fail(id, null, error); }
-    const cached = this.#cache.get(id);
+    catch (error) { return keepPriorRisky() ?? this.#fail(id, null, error); }
     if (!force && cached?.status === 'done' && cached.fingerprint === fingerprint && (!upstream || cached.upstream)) return cached;
     try {
       const risky = [], unknown = [], pythonFiles = [];
@@ -246,7 +255,11 @@ export class IntegrityRegistry {
       };
       this.#persist(id, result);
       return result;
-    } catch (error) { return this.#fail(id, fingerprint, error); }
+    } catch (error) {
+      const prior = keepPriorRisky(fingerprint);
+      if (prior) return prior;
+      return this.#fail(id, fingerprint, error);
+    }
   }
 
   #fail(id, fingerprint, error) {

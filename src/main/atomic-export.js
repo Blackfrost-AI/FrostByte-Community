@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 export function atomicExport(target, data) {
   const temporary = path.join(path.dirname(target), '.' + path.basename(target) + '.' + randomUUID() + '.tmp');
   let fd;
+  let primaryError;
   try {
     fd = fs.openSync(temporary, 'wx', 0o600); fs.writeFileSync(fd, data); fs.fsyncSync(fd); fs.closeSync(fd); fd = undefined;
     fs.renameSync(temporary, target);
@@ -20,5 +21,17 @@ export function atomicExport(target, data) {
       catch { /* durability best-effort after a successful atomic rename */ }
       finally { if (directory !== undefined) { try { fs.closeSync(directory); } catch { /* ignore */ } } }
     }
-  } finally { if (fd !== undefined) fs.closeSync(fd); try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== 'ENOENT') throw error; } }
+  } catch (error) {
+    primaryError = error;
+    throw error;
+  } finally {
+    // Always attempt both cleanup steps; one failing must not skip the other.
+    let cleanupError = null;
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch (error) { cleanupError = error; }
+    }
+    try { fs.unlinkSync(temporary); }
+    catch (error) { if (error.code !== 'ENOENT' && !cleanupError) cleanupError = error; }
+    if (cleanupError && !primaryError) throw cleanupError;
+  }
 }

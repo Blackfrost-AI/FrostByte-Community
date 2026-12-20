@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 
-import { harness, FIXED_NOW, userFixture } from './harness.js';
+import { harness, FIXED_NOW, userFixture, subscriptionFixture } from './harness.js';
 import { generateApiKey } from '../src/auth.js';
 import { FOLLOW_CAP } from '../src/store/contract.js';
 
@@ -64,6 +64,7 @@ async function secondAccountHarness(base) {
 async function seededCreator() {
   const h = await harness({ tier: 'pro' });
   await h.store.setUser(OTHER_UID, userFixture({ uid: OTHER_UID, email: 'other@example.com' }));
+  await h.store.setSubscription(OTHER_UID, subscriptionFixture('pro'));
   const other = await secondAccountHarness(h);
   // Set the handle through the REAL route so the handles reservation exists
   // (a direct setUser with handle fields skips the reservation table).
@@ -95,6 +96,18 @@ test('follow: happy path + idempotent; me/follows lists; unfollow idempotent', a
   assert.equal(repeat.statusCode, 200);
   assert.equal(repeat.json().removed, false);
   assert.equal((await h.request({ url: '/v1/me/follows' })).json().follows.length, 0);
+});
+
+test('follow: free tier is refused upgrade_required on follow routes', async () => {
+  const h = await harness({ tier: 'free' });
+  const own = makePublisherIdentity();
+  await bindKey(h.request, own);
+  const res = await h.request({ method: 'POST', url: `/v1/follows/${own.pubKey}` });
+  assert.equal(res.statusCode, 403);
+  assert.equal(res.json().error.code, 'upgrade_required');
+  const list = await h.request({ url: '/v1/me/follows' });
+  assert.equal(list.statusCode, 403);
+  assert.equal(list.json().error.code, 'upgrade_required');
 });
 
 test('follow: anonymous 401; API keys 403 profile_required on all three routes', async () => {

@@ -89,8 +89,10 @@ export function applyFrostNetModeration(items, { blockedRules = [], featuredEntr
     kept.push(pin ? { ...base, featured: pin } : base);
   }
 
-  if (featuredByKey.size > 0 && (sort === 'downloads' || sort === 'trending')) {
-    // Featured first (by rank asc, then the normal ordering within each group).
+  if (sort === 'downloads' || sort === 'trending') {
+    // Always re-sort on the ranked sorts — even with zero featured pins — so a
+    // cached page cannot retain stale featured-first ordering after the last
+    // pin is removed. Featured first (rank asc), then the normal ordering.
     kept.sort((a, b) => {
       const aRank = a.featured ? a.featured.rank : Infinity;
       const bRank = b.featured ? b.featured.rank : Infinity;
@@ -121,8 +123,15 @@ function cursorSecret() {
 }
 
 /** Stable digest of the parts of a request a cursor is bound to. */
-function bindContext({ query, tier, providers }) {
-  return JSON.stringify([CURSOR_VERSION, query || '', tier || '', [...(providers || [])].sort()]);
+function bindContext({ query, tier, providers, sort, limit }) {
+  return JSON.stringify([
+    CURSOR_VERSION,
+    query || '',
+    tier || '',
+    [...(providers || [])].sort(),
+    sort || 'downloads',
+    Number.isFinite(Number(limit)) ? Number(limit) : '',
+  ]);
 }
 
 /** Encode unified pagination state as a signed, URL-safe cursor. */
@@ -239,6 +248,8 @@ export async function discover({
     query: cleanQuery,
     tier,
     providers: allowed,
+    sort,
+    limit: pageSize,
   });
 
   const settled = await Promise.all(
@@ -337,7 +348,7 @@ export async function discover({
     items: items.slice(0, pageSize),
     pageSize,
     nextCursor: hasMore
-      ? encodeCursor({ offsets: nextOffsets, cursors: nextCursors }, { query: cleanQuery, tier, providers: allowed })
+      ? encodeCursor({ offsets: nextOffsets, cursors: nextCursors }, { query: cleanQuery, tier, providers: allowed, sort, limit: pageSize })
       : null,
     providers: providerReports,
     generatedAt: new Date(typeof now === 'function' ? now() : now).toISOString(),

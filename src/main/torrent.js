@@ -1029,6 +1029,9 @@ export class TorrentEngine extends EventEmitter {
   constructor(opts = {}) {
     super();
     this._allowPeerAddresses = opts.allowPeerAddresses === true;
+    this._hfWebSeedToken = typeof opts.hfWebSeedToken === 'string' ? opts.hfWebSeedToken
+      : typeof opts.hfToken === 'string' ? opts.hfToken : '';
+    this._hfWebSeedSignal = opts.hfWebSeedSignal ?? null;
     this.client = new WebTorrent({
       dht: opts.dht !== false,
       maxConns: opts.maxConns ?? 55,
@@ -1079,6 +1082,7 @@ export class TorrentEngine extends EventEmitter {
 
     this._destroyed = false;
     this._pendingAdds = new Map();
+    this._pendingHashAdds = new Map();
     this._pendingSeeds = new Map();
     this._pendingRemovals = new Map();
     this._shareLeases = new Set();
@@ -1219,7 +1223,7 @@ export class TorrentEngine extends EventEmitter {
       timeRemaining: selected ? (t.downloadSpeed ? (total - done) / t.downloadSpeed * 1000 : 0) : t.timeRemaining || 0,
       done: selectionComplete,
       partial: !!t._selectedPaths && selected.length < (t.files?.length || 0),
-      seeding: !!t.done && !t.paused,
+      seeding: selectionComplete && !t.paused,
       explicitShare: !!t._explicitShare,
       inventoryId: t._inventoryId || undefined,
       hfSource: t._hfSource || undefined,
@@ -1266,12 +1270,30 @@ export class TorrentEngine extends EventEmitter {
       if (!extractInfoHash(source)) throw new Error('Pass a magnet link, infohash, or validated torrent metadata.');
     }
     const selectedPaths = normalizeTorrentSelection(opts.selectedPaths);
-    const key = extractInfoHash(source) || source;
+    const key = extractInfoHash(source) || (Buffer.isBuffer(source) || source instanceof Uint8Array
+      ? 'bytes:' + crypto.createHash('sha256').update(source).digest('hex')
+      : source);
     if (this._pendingAdds.has(key)) return this._pendingAdds.get(key);
     const existing = this._find(source);
     if (existing) return this._additionResult(existing);
+    let registeredHash = null;
     const pending = (async () => {
       const input = await sanitizeTorrentDiscovery(source, { allowPeerAddresses: this._allowPeerAddresses });
+      let hash = extractInfoHash(input);
+      if (!hash) {
+        try { hash = (await parseTorrent(input)).infoHash ?? null; } catch { hash = null; }
+      }
+      if (hash) {
+        this._pendingHashAdds ??= new Map();
+        if (this._pendingHashAdds.has(hash)) {
+          this._pendingHashAdds.get(hash).catch(() => {});
+          return await this._pendingHashAdds.get(hash);
+        }
+        this._pendingHashAdds.set(hash, pending);
+        registeredHash = hash;
+        const found = this._find(hash);
+        if (found) return this._additionResult(found);
+      }
       const duplicate = await this.client.get(input);
       if (duplicate) return this._additionResult(duplicate);
       const destination = opts.path ?? this._downloadPath;
@@ -1279,6 +1301,7 @@ export class TorrentEngine extends EventEmitter {
         rejectExistingTorrentTargets(destination, (await parseTorrent(input)).files);
       }
       let t;
+      let created = false;
       try {
         const verifiedWebSeed = opts.hfWebSeed ? validateHfWebSeedSpec(opts.hfWebSeed) : null;
         t = this.client.add(input, {
@@ -1303,6 +1326,8 @@ export class TorrentEngine extends EventEmitter {
         t._hfSource = !!opts.hfSource;
         t._hfWebSeed = verifiedWebSeed;
         t._hfWebSeedFetch = opts.hfWebSeedFetch;
+        t._hfWebSeedToken = typeof opts.hfWebSeedToken === 'string' ? opts.hfWebSeedToken : this._hfWebSeedToken;
+        t._hfWebSeedSignal = opts.hfWebSeedSignal ?? this._hfWebSeedSignal;
         t._hfWebSeedBytes = 0;
         this._wire(t);
         await new Promise((resolve, reject) => {
@@ -1320,7 +1345,17 @@ export class TorrentEngine extends EventEmitter {
             callback(value);
           };
           const ready = () => settle(resolve);
-          const fail = err => settle(reject, err instanceof Error ? err : new Error(String(err ?? 'Transfer failed to start.')));
+          const fail = err => {
+            const message = String(err?.message ?? err ?? '');
+            // WebTorrent destroys a duplicate Torrent and reports it as an
+            // error even though the surviving torrent for this infohash is
+            // usable. Treat that specific case as ready and adopt it below.
+            if (t.destroyed && /Cannot add duplicate torrent/i.test(message)
+                && this.client.torrents.some(current => current !== t && current.infoHash === t.infoHash)) {
+              return settle(resolve);
+            }
+            settle(reject, err instanceof Error ? err : new Error(String(err ?? 'Transfer failed to start.')));
+          };
           // A fatal WebTorrent listener/DHT error destroys torrents first, then
           // emits the useful client error in the same turn. Defer the generic
           // close failure so callers receive the original cause when available.
@@ -1331,12 +1366,32 @@ export class TorrentEngine extends EventEmitter {
           if (t.destroyed || this.client.destroyed) closed();
           else if (t.infoHash) ready();
         });
+        if (!this.client.torrents.includes(t) || t.destroyed) {
+          const survivor = this.client.torrents.find(current => current !== t && current.infoHash === t.infoHash && !current.destroyed);
+          if (!survivor) throw new Error('The torrent was replaced before it could start.');
+          t = survivor;
+          created = false;
+          if (opts.hfSource && !t[PAIRED_DISCOVERY] && !t.discovery) usePairedDiscovery(t);
+          if (t._selectedPaths === undefined || t._selectedPaths === null) t._selectedPaths = selectedPaths ? new Set(selectedPaths) : null;
+          if (t._contentKind === undefined) t._contentKind = validContentKind(opts.kind) ? opts.kind : undefined;
+          if (t._inventoryId === undefined) t._inventoryId = opts.inventoryId;
+          if (t._explicitShare === undefined) t._explicitShare = !!opts.explicitShare;
+          if (t._hfSource === undefined) t._hfSource = !!opts.hfSource;
+          if (verifiedWebSeed && !t._hfWebSeed) {
+            t._hfWebSeed = verifiedWebSeed;
+            t._hfWebSeedFetch = opts.hfWebSeedFetch;
+            t._hfWebSeedToken = typeof opts.hfWebSeedToken === 'string' ? opts.hfWebSeedToken : this._hfWebSeedToken;
+            t._hfWebSeedSignal = opts.hfWebSeedSignal ?? this._hfWebSeedSignal;
+          }
+        } else {
+          created = true;
+        }
         this.addedAt.set(t.infoHash, Date.now());
         if (opts.paused) await this.pause(t.infoHash);
         this.emit('updated', this._shape(t));
-        return this._additionResult(t, { created: true });
+        return this._additionResult(t, { created });
       } catch (error) {
-        if (t) {
+        if (created && t) {
           try { await this._rollbackCreatedTorrent(t); }
           catch (rollbackError) { throw new AggregateError([error, rollbackError], 'The transfer failed and its created torrent could not be closed safely.'); }
         }
@@ -1344,7 +1399,11 @@ export class TorrentEngine extends EventEmitter {
       }
     })();
     this._pendingAdds.set(key, pending);
-    try { return await pending; } finally { this._pendingAdds.delete(key); }
+    try { return await pending; }
+    finally {
+      this._pendingAdds.delete(key);
+      if (registeredHash && this._pendingHashAdds?.get(registeredHash) === pending) this._pendingHashAdds.delete(registeredHash);
+    }
   }
 
   async _awaitTorrentReady(torrent, label) {
@@ -1492,37 +1551,69 @@ export class TorrentEngine extends EventEmitter {
   /** Reopen the original metadata after a move/restart, preserving its infohash. */
   async restore(record) {
     const clean = await validateTorrentSessionRecord(record, { allowPeerAddresses: this._allowPeerAddresses });
+    const apply = t => {
+      if (clean.hfSource && !t[PAIRED_DISCOVERY] && !t.discovery) usePairedDiscovery(t);
+      t._selectedPaths = clean.selectedPaths ? new Set(clean.selectedPaths) : null;
+      t._explicitShare = clean.explicitShare;
+      t._inventoryId = clean.inventoryId;
+      t._hfSource = clean.hfSource;
+      t._contentKind = clean.kind;
+      t._completionHandled = clean.completionHandled;
+      const restoreAccounting = () => {
+        this.seededMs.set(t.infoHash, clean.seededMs);
+        this.uploadedBytes.set(t.infoHash, clean.uploadedBytes);
+        // Offline time is not seeding time. Any synchronous complete signal from
+        // WebTorrent starts this process's contribution at the restore boundary.
+        if ((t.done || t._selectionDone) && !this.doneAt.has(t.infoHash)) this.doneAt.set(t.infoHash, Date.now());
+      };
+      if (t.infoHash) restoreAccounting();
+      if (clean.paused) t.pause();
+      this._wire(t);
+      const mark = () => {
+        restoreAccounting();
+        this.addedAt.set(t.infoHash, clean.addedAt ?? Date.now());
+        if (clean.paused) { this._pause(t); this.userPaused.add(t.infoHash); }
+        this.emit('updated', this._shape(t));
+      };
+      if (t.infoHash) mark();
+      else t.once('infoHash', mark);
+      return t;
+    };
+    // A concurrent add of the same identity may still be resolving its hash.
+    if (this._pendingHashAdds?.has(clean.infohash)) {
+      try { await this._pendingHashAdds.get(clean.infohash); } catch { /* re-checked below */ }
+    }
+    const existing = await this.client.get(clean.source);
+    if (existing && !existing.destroyed) return apply(existing);
+    if (this.client.destroyed) throw new Error('Torrent client stopped before the transfer could be restored.');
     const t = this.client.add(clean.source, {
       path: clean.path,
       ...protectedStore(clean.path, true, clean.selectedPaths),
       deselect: !!clean.selectedPaths,
     });
-    if (clean.hfSource) usePairedDiscovery(t);
-    t._selectedPaths = clean.selectedPaths ? new Set(clean.selectedPaths) : null;
-    t._explicitShare = clean.explicitShare;
-    t._inventoryId = clean.inventoryId;
-    t._hfSource = clean.hfSource;
-    t._contentKind = clean.kind;
-    t._completionHandled = clean.completionHandled;
-    const restoreAccounting = () => {
-      this.seededMs.set(t.infoHash, clean.seededMs);
-      this.uploadedBytes.set(t.infoHash, clean.uploadedBytes);
-      // Offline time is not seeding time. Any synchronous complete signal from
-      // WebTorrent starts this process's contribution at the restore boundary.
-      if ((t.done || t._selectionDone) && !this.doneAt.has(t.infoHash)) this.doneAt.set(t.infoHash, Date.now());
+    let duplicate = false;
+    const onDuplicateError = error => {
+      if (t.destroyed && /Cannot add duplicate torrent/i.test(String(error?.message ?? error))) duplicate = true;
     };
-    if (t.infoHash) restoreAccounting();
-    if (clean.paused) t.pause();
-    this._wire(t);
-    const mark = () => {
-      restoreAccounting();
-      this.addedAt.set(t.infoHash, clean.addedAt ?? Date.now());
-      if (clean.paused) { this._pause(t); this.userPaused.add(t.infoHash); }
-      this.emit('updated', this._shape(t));
-    };
-    t.once('infoHash', mark);
-    if (t.infoHash) mark();
-    return t;
+    // Attach a temporary listener so WebTorrent's duplicate-destroy error is
+    // delivered to this restore rather than as a global client error.
+    t.on('error', onDuplicateError);
+    await new Promise(resolve => {
+      let settled = false;
+      const finish = () => { if (settled) return; settled = true; t.off('infoHash', onHash); t.off('close', onClose); resolve(); };
+      const onHash = () => finish();
+      const onClose = () => finish();
+      t.once('infoHash', onHash);
+      t.once('close', onClose);
+      if (t.infoHash || t.destroyed) finish();
+    });
+    t.off('error', onDuplicateError);
+    if (duplicate) {
+      const survivor = this.client.torrents.find(current => current !== t && current.infoHash === t.infoHash && !current.destroyed);
+      if (survivor) return apply(survivor);
+    }
+    if (t.destroyed) throw new Error('The restored torrent was replaced before it could start.');
+    return apply(t);
   }
 
   sessions() {
@@ -1845,6 +1936,8 @@ export class TorrentEngine extends EventEmitter {
           const webSeed = new VerifiedHfWebSeed(t, t._hfWebSeed, {
             fetchImpl: t._hfWebSeedFetch,
             acquireBytes: (bytes, sig) => this.acquireDownloadBytes(bytes, sig),
+            token: t._hfWebSeedToken || '',
+            signal: t._hfWebSeedSignal ?? null,
           });
           t._hfWebSeedAttached = webSeed;
           t.addWebSeed(webSeed);

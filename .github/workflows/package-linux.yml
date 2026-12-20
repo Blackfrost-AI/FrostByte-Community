@@ -158,6 +158,9 @@ jobs:
           sha256sum ${{ steps.release.outputs.artifact_prefix }}-*-linux-x64.AppImage ${{ steps.release.outputs.artifact_prefix }}-*-linux-x64.deb > SHA256SUMS-linux
           test "$(wc -l < SHA256SUMS-linux)" -eq 2
           sha256sum --check SHA256SUMS-linux
+      - name: Write native build provenance receipt
+        shell: bash
+        run: node scripts/release.mjs receipt linux-x64 "${{ steps.release.outputs.directory }}"
       - name: Save private Linux packages
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

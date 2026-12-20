@@ -11,6 +11,7 @@ import hashlib
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,8 @@ import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / 'licenses/ipfs/modules'
+IPFS_MANIFEST = json.loads((ROOT / 'build/ipfs-runtime.json').read_text())
+KUBO_VERSION = IPFS_MANIFEST['version']
 NOTICE = re.compile(r'^(licen[sc]e|copying|notice|copyright)([._-]|$)', re.I)
 
 
@@ -97,10 +100,10 @@ def main():
         file = pathlib.Path(binary).resolve()
         receipt = json.loads((file.parent / 'runtime.json').read_text())
         digest = hashlib.sha256(file.read_bytes()).hexdigest()
-        if digest != receipt['binarySha256'] or receipt['version'] != '0.43.0':
+        if digest != receipt['binarySha256'] or receipt['version'] != KUBO_VERSION:
             raise ValueError('Build a pinned, verified Kubo runtime first.')
         metadata = subprocess.check_output(['go', 'version', '-m', str(file)], text=True)
-        if '\tmod\tgithub.com/ipfs/kubo\tv0.43.0\t' not in metadata or '\t=>\t' in metadata:
+        if f'\tmod\tgithub.com/ipfs/kubo\tv{KUBO_VERSION}\t' not in metadata or '\t=>\t' in metadata:
             raise ValueError('Unexpected Kubo module identity or replacements.')
         for line in metadata.splitlines():
             parts = line.split()
@@ -112,10 +115,15 @@ def main():
                     raise ValueError('Inconsistent module checksums.')
                 modules[key] = parts[3]
         binaries.append({'platform': file.parent.name, 'binarySha256': digest})
+    # Start from a clean directory so removed/renamed modules cannot leave
+    # stale notice files that would ship inside the app's legal resources.
+    if OUTPUT.exists():
+        shutil.rmtree(OUTPUT)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as workers:
         rows = list(workers.map(collect, [(name, version, checksum) for (name, version), checksum in sorted(modules.items())]))
     missing = [row['module'] for row in rows if not row['notices']]
-    (ROOT / 'licenses/ipfs/go-inventory.json').write_text(json.dumps({'kuboVersion': '0.43.0', 'binaries': binaries, 'modules': rows}, indent=2) + '\n')
+    (ROOT / 'licenses/ipfs/go-inventory.json').write_text(json.dumps({'kuboVersion': KUBO_VERSION, 'binaries': binaries, 'modules': rows, 'missing': missing}, indent=2) + '\n')
     print('Collected verified notice files for', len(rows), 'Go modules.')
     if missing:
         raise SystemExit('Upstream notice review required: ' + ', '.join(missing))

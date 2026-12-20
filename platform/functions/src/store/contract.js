@@ -38,6 +38,7 @@ export const COLLECTIONS = Object.freeze({
   frostnetFeatured: 'frostnetFeatured',
   systemConfig: 'systemConfig',
   stripeEvents: 'stripeEvents',
+  stripeEventClaims: 'stripeEventClaims',
   quarantinePreTenant: 'quarantinePreTenant',
   desktopAuthCodes: 'desktopAuthCodes',
   desktopSessions: 'desktopSessions',
@@ -98,8 +99,8 @@ export function feedCreatorProjection({ pubKey, user, binding }) {
  * under `publishedAt DESC, id ASC`. Shared by both stores so the wire format
  * can never drift between backends.
  */
-export function encodeRecipeCursor(head) {
-  return Buffer.from(JSON.stringify({ p: head.publishedAt, i: head.id }), 'utf8').toString('base64url');
+export function encodeRecipeCursor(head, bind = '') {
+  return Buffer.from(JSON.stringify({ p: head.publishedAt, i: head.id, f: bind || '' }), 'utf8').toString('base64url');
 }
 
 export function decodeRecipeCursor(cursor) {
@@ -107,7 +108,8 @@ export function decodeRecipeCursor(cursor) {
   try {
     const parsed = JSON.parse(Buffer.from(String(cursor), 'base64url').toString('utf8'));
     if (typeof parsed?.p !== 'string' || typeof parsed?.i !== 'string') return null;
-    return { publishedAt: parsed.p, id: parsed.i };
+    if (parsed.f !== undefined && typeof parsed.f !== 'string') return null;
+    return { publishedAt: parsed.p, id: parsed.i, filter: parsed.f || '' };
   } catch {
     return null;
   }
@@ -266,6 +268,8 @@ export const REQUIRED_STORE_METHODS = Object.freeze([
   'countActiveSubscriptions',
   'recordStripeEvent',
   'listStripeEvents',
+  'claimStripeEvent',
+  'releaseStripeEventClaim',
   // Orgs
   'getOrg',
   'setOrg',
@@ -281,6 +285,8 @@ export const REQUIRED_STORE_METHODS = Object.freeze([
   // Usage / cache
   'getUsage',
   'incrementUsage',
+  'consumeFixedWindow',
+  'consumeRateLimit',
   'getCache',
   'setCache',
   'clearDiscoveryCache',

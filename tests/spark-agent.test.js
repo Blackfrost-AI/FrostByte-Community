@@ -646,7 +646,6 @@ test('companion assistant stream aborts when the client disconnects and on expli
     }
     res.statusCode = 404; res.end();
   });
-  await new Promise(resolve => runtime.listen(8000, '127.0.0.1', resolve));
   let child, log = '';
   const waitFor = async check => { for (let i = 0; i < 400; i++) { if (await check()) return; await delay(25); } throw new Error('Assistant companion fixture timed out: ' + log); };
   const start = async () => {
@@ -666,7 +665,36 @@ test('companion assistant stream aborts when the client disconnects and on expli
     const timer = setTimeout(() => child.kill('SIGKILL'), 15000);
     try { await closed; } finally { clearTimeout(timer); }
   };
-  t.after(async () => { await stop(); runtime.closeAllConnections(); await new Promise(resolve => runtime.close(resolve)); fs.rmSync(home, { recursive: true, force: true }); });
+  let runtimeClosed = false;
+  const closeRuntime = async () => {
+    if (runtimeClosed) return;
+    runtimeClosed = true;
+    runtime.closeAllConnections();
+    if (runtime.listening) await new Promise(resolve => runtime.close(resolve));
+  };
+  // Register cleanup before binding the listener so a failed listen still
+  // removes the temp home and closes any partially bound server.
+  t.after(async () => {
+    try { await stop(); } finally {
+      await closeRuntime().catch(() => {});
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      const onError = error => { runtime.removeListener('listening', onListening); reject(error); };
+      const onListening = () => { runtime.removeListener('error', onError); resolve(); };
+      runtime.once('error', onError);
+      runtime.once('listening', onListening);
+      runtime.listen(8000, '127.0.0.1');
+    });
+  } catch (error) {
+    if (error?.code === 'EADDRINUSE') {
+      t.skip('Port 8000 is occupied on this host; the companion probes the fixed vLLM endpoint.');
+      return;
+    }
+    throw error;
+  }
   const streamRequest = stream => ({ action: 'assistant:chat:start', stream, model: { deviceId: 'paired-device', provider: 'vllm', name: 'fixture-chat' }, messages: [{ role: 'user', content: 'Hello' }] });
   await start();
   const catalog = await new Promise((resolve, reject) => {

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createPublisherAccount, importPublisherAccount, unlockPublisherAccount, exportMnemonic, fingerprint, signPublication, signChallenge, signRecipe, signPeerBinding, signAttestation, signMeshInvite } from './publisher.js';
+import { createPublisherAccount, importPublisherAccount, unlockPublisherAccount, exportMnemonic, fingerprint, signPublication, signChallenge, signRecipe, signPeerBinding, signAttestation, signMeshInvite, bindChallengeMessage as buildBindChallengeMessage } from './publisher.js';
 import { normalizePublisherRecord } from './publisher-record.js';
 
 export const PUBLISHER_REVEAL_MS = 60_000;
@@ -132,6 +132,11 @@ export class PublisherManager {
   bindPeer(peerId) {
     if (!this.status().unlocked) throw new Error('Finish backup and unlock your publisher identity before signing.');
     return signPeerBinding(this.session, peerId);
+  }
+
+  /** ADR 003: build the domain-separated bind-challenge frame (S03-02). */
+  bindChallengeMessage(pubKey, nonce) {
+    return buildBindChallengeMessage(pubKey, nonce);
   }
 
   /** ADR 003: sign the Hub's account-binding challenge nonce (raw UTF-8, hex sig). */

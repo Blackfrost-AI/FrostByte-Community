@@ -110,9 +110,36 @@ export class GovernanceService {
 
   readEntries({ limit = 200 } = {}) {
     if (!this.auditFile || !fs.existsSync(this.auditFile)) return [];
-    const stat = fs.lstatSync(this.auditFile);
+    let stat;
+    try { stat = fs.lstatSync(this.auditFile); } catch { return []; }
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_AUDIT_READ_BYTES) return [];
-    const lines = fs.readFileSync(this.auditFile, 'utf8').split('\n').filter(Boolean);
+    // A large but regular log can still answer a bounded "recent entries"
+    // request from its tail instead of silently returning an empty list.
+    let text;
+    try {
+      if (stat.size > MAX_AUDIT_READ_BYTES && limit > 0) {
+        const len = Math.min(stat.size, MAX_AUDIT_READ_BYTES);
+        const start = stat.size - len;
+        const fd = fs.openSync(this.auditFile, 'r');
+        try {
+          const buf = Buffer.alloc(len);
+          let off = 0;
+          while (off < len) {
+            const n = fs.readSync(fd, buf, off, len - off, start + off);
+            if (!n) break;
+            off += n;
+          }
+          text = buf.subarray(0, off).toString('utf8');
+          if (start > 0) {
+            const nl = text.indexOf('\n');
+            text = nl === -1 ? '' : text.slice(nl + 1);
+          }
+        } finally { fs.closeSync(fd); }
+      } else {
+        text = fs.readFileSync(this.auditFile, 'utf8');
+      }
+    } catch { return []; }
+    const lines = text.split('\n').filter(Boolean);
     const out = [];
     for (const line of lines) {
       try { out.push(JSON.parse(line)); } catch { out.push({ corrupt: true, raw: line.slice(0, 120) }); }
@@ -125,28 +152,79 @@ export class GovernanceService {
     if (!this.auditFile || !fs.existsSync(this.auditFile)) {
       return { valid: true, count: 0, headHash: GENESIS_HASH, detail: 'Audit log is empty (valid genesis state).' };
     }
-    const entries = this.readEntries({ limit: 0 });
+    let stat;
+    try { stat = fs.lstatSync(this.auditFile); }
+    catch (err) {
+      return { valid: false, count: 0, headHash: GENESIS_HASH, detail: `Audit log could not be inspected: ${err.message}` };
+    }
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return { valid: false, count: 0, headHash: GENESIS_HASH, detail: 'Audit log is not a regular file.' };
+    }
+    let fd;
+    try { fd = fs.openSync(this.auditFile, 'r'); }
+    catch (err) {
+      return { valid: false, count: 0, headHash: GENESIS_HASH, detail: `Audit log could not be opened: ${err.message}` };
+    }
     let expectedPrev = GENESIS_HASH;
     let expectedSeq = 1;
-    for (const entry of entries) {
-      if (entry.corrupt) {
-        return { valid: false, count: entries.length, brokenAt: expectedSeq, detail: `Corrupt JSON line at sequence #${expectedSeq}.` };
-      }
-      if (entry.seq !== expectedSeq || entry.prevHash !== expectedPrev) {
-        return { valid: false, count: entries.length, brokenAt: expectedSeq, detail: `Audit chain discontinuity at sequence #${expectedSeq}.` };
+    let count = 0;
+    let pending = Buffer.alloc(0);
+    const chunk = Buffer.alloc(64 * 1024);
+    const MAX_LINE_BYTES = 4 * 1024 * 1024;
+    const verifyLine = line => {
+      let entry;
+      try { entry = JSON.parse(line); }
+      catch { return { ok: false, detail: `Corrupt JSON line at sequence #${expectedSeq}.` }; }
+      if (!entry || typeof entry !== 'object' || entry.seq !== expectedSeq || entry.prevHash !== expectedPrev) {
+        return { ok: false, detail: `Audit chain discontinuity at sequence #${expectedSeq}.` };
       }
       const recomputed = computeEntryHash(expectedPrev, entry);
       if (recomputed !== entry.entryHash) {
-        return { valid: false, count: entries.length, brokenAt: expectedSeq, detail: `Tampered audit entry detected at sequence #${expectedSeq}.` };
+        return { ok: false, detail: `Tampered audit entry detected at sequence #${expectedSeq}.` };
       }
       expectedPrev = entry.entryHash;
       expectedSeq += 1;
+      count += 1;
+      return { ok: true };
+    };
+    try {
+      // Stream the whole log so a >16 MiB file is verified instead of being
+      // mistaken for an empty chain.
+      while (true) {
+        const bytesRead = fs.readSync(fd, chunk, 0, chunk.length, null);
+        if (!bytesRead) break;
+        pending = pending.length
+          ? Buffer.concat([pending, chunk.subarray(0, bytesRead)])
+          : Buffer.from(chunk.subarray(0, bytesRead));
+        let idx;
+        while ((idx = pending.indexOf(0x0a)) !== -1) {
+          const line = pending.subarray(0, idx).toString('utf8');
+          pending = pending.subarray(idx + 1);
+          if (!line) continue;
+          const res = verifyLine(line);
+          if (!res.ok) return { valid: false, count, brokenAt: expectedSeq, detail: res.detail };
+        }
+        if (pending.length > MAX_LINE_BYTES) {
+          return { valid: false, count, brokenAt: expectedSeq, detail: `Audit line at sequence #${expectedSeq} exceeds the ${MAX_LINE_BYTES}-byte bound.` };
+        }
+      }
+      if (pending.length) {
+        const line = pending.toString('utf8');
+        if (line) {
+          const res = verifyLine(line);
+          if (!res.ok) return { valid: false, count, brokenAt: expectedSeq, detail: res.detail };
+        }
+      }
+    } catch (err) {
+      return { valid: false, count, headHash: expectedPrev, detail: `Audit log read failed: ${err.message}` };
+    } finally {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
     }
     return {
       valid: true,
-      count: entries.length,
+      count,
       headHash: expectedPrev,
-      detail: `Verified ${entries.length} hash-chained compliance audit entr${entries.length === 1 ? 'y' : 'ies'}.`,
+      detail: `Verified ${count} hash-chained compliance audit entr${count === 1 ? 'y' : 'ies'}.`,
     };
   }
 
@@ -177,11 +255,37 @@ export class GovernanceService {
 
   #readTail() {
     if (!this.auditFile || !fs.existsSync(this.auditFile)) return { seq: 0, hash: GENESIS_HASH };
-    const entries = this.readEntries({ limit: 1 });
-    const last = entries[entries.length - 1];
-    if (last && !last.corrupt && Number.isSafeInteger(last.seq) && /^[a-f0-9]{64}$/.test(last.entryHash || '')) {
-      return { seq: last.seq, hash: last.entryHash };
-    }
+    let stat;
+    try { stat = fs.lstatSync(this.auditFile); } catch { return { seq: 0, hash: GENESIS_HASH }; }
+    if (stat.isSymbolicLink() || !stat.isFile() || !stat.size) return { seq: 0, hash: GENESIS_HASH };
+    try {
+      const len = Math.min(stat.size, 256 * 1024);
+      const start = stat.size - len;
+      const fd = fs.openSync(this.auditFile, 'r');
+      let text = '';
+      try {
+        const buf = Buffer.alloc(len);
+        let off = 0;
+        while (off < len) {
+          const n = fs.readSync(fd, buf, off, len - off, start + off);
+          if (!n) break;
+          off += n;
+        }
+        text = buf.subarray(0, off).toString('utf8');
+      } finally { fs.closeSync(fd); }
+      if (start > 0) {
+        const nl = text.indexOf('\n');
+        text = nl === -1 ? '' : text.slice(nl + 1);
+      }
+      const lines = text.split('\n').filter(Boolean);
+      const lastLine = lines[lines.length - 1];
+      if (lastLine) {
+        const last = JSON.parse(lastLine);
+        if (last && !last.corrupt && Number.isSafeInteger(last.seq) && /^[a-f0-9]{64}$/.test(last.entryHash || '')) {
+          return { seq: last.seq, hash: last.entryHash };
+        }
+      }
+    } catch { /* fall through to genesis */ }
     return { seq: 0, hash: GENESIS_HASH };
   }
 

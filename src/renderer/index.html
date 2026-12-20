@@ -392,7 +392,7 @@
                 <p class="hint">Leave the address blank to check up to one local /24 for SSH and file sharing. WireGuard always requires an exact peer address; overlay ranges are never swept.</p>
                 <div class="headacts"><button class="btn primary" id="network-scan" disabled>Review and scan</button><button class="btn" id="network-cancel" hidden>Stop scan</button></div>
                 <p id="network-scan-progress" role="status">No scan has run. Nothing is scanned automatically.</p>
-                <div id="network-results" aria-live="polite"></div>
+                <div id="network-results"></div>
               </div>
             </div>
             <div class="ssec" id="sec-updates" hidden>
@@ -888,7 +888,7 @@
 
 <aside class="assistant-panel" id="assistant-panel" aria-label="AI assistant" hidden>
   <header class="assistant-header"><div><h2>AI Assistant <span class="assistant-beta">Beta Testing</span></h2><p>General chat · runs on your devices</p></div><button type="button" class="btn sm ghost" id="assistant-close" aria-label="Close assistant">×</button></header>
-  <div class="assistant-runtime"><label for="assistant-model-select">Model</label><select id="assistant-model-select"><option>Discovering local models…</option></select><div class="assistant-runtime-meta"><span id="assistant-model-state" role="status">Looking for runtimes on this computer and paired devices…</span><button type="button" class="btn sm ghost" id="assistant-refresh" title="Refresh model discovery">↻</button></div></div>
+  <div class="assistant-runtime"><label for="assistant-model-select">Model</label><select id="assistant-model-select"><option value="">Discovering local models…</option></select><div class="assistant-runtime-meta"><span id="assistant-model-state" role="status">Looking for runtimes on this computer and paired devices…</span><button type="button" class="btn sm ghost" id="assistant-refresh" title="Refresh model discovery">↻</button></div></div>
   <div class="assistant-body"><div class="assistant-messages" id="assistant-messages" aria-live="polite"><div class="assistant-empty"><span class="assistant-empty-icon">✦</span><h3>Your local AI, ready to chat.</h3><p>Models are found automatically. Choose one to start a general conversation.</p><p class="assistant-caveat">AI can make mistakes. Check important information.</p></div></div><aside class="assistant-history-panel"><h3>On this computer</h3><div id="assistant-history"></div><button type="button" class="btn sm" id="assistant-new">New conversation</button></aside></div>
   <footer class="assistant-compose"><div id="assistant-error" class="assistant-error" role="alert" hidden></div><textarea id="assistant-input" maxlength="8192" rows="3" placeholder="Ask a local model…" aria-label="Message to local model"></textarea><div class="assistant-compose-actions"><span id="assistant-conversation-label">Local only · no cloud account</span><button type="button" class="btn sm danger" id="assistant-stop" hidden>Stop</button><button type="button" class="btn sm" id="assistant-clear">Clear</button><button type="button" class="btn sm primary" id="assistant-send">Send ↑</button></div></footer>
 </aside>

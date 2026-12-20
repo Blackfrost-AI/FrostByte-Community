@@ -212,6 +212,14 @@ test.describe.serial('FrostNet: settings and trust boundaries', () => {
     }
   });
 
+  test('foreign Hub URLs never override the canonical API base even when no token is stored', async () => {
+    // Attempting to inject a foreign HTTPS Hub URL via settings leaves canonical HUB_API_BASE intact.
+    await page.evaluate(() => window.frostbyte.setSettings({ hubUrl: 'https://hub.example.org' }));
+    const afterAttempt = await page.evaluate(() => window.frostbyte.hubConfig());
+    expect(afterAttempt.ok).toBe(true);
+    expect(afterAttempt.data.hubUrl).toBe(HUB_API_BASE);
+  });
+
   test('a saved API token is pinned to the canonical FrostNet origin and never exposed to the renderer', async () => {
     await stubDialogs(app, { saveToken: 1 });
     await nav('settings');
@@ -224,6 +232,8 @@ test.describe.serial('FrostNet: settings and trust boundaries', () => {
     const withToken = await page.evaluate(() => window.frostbyte.hubConfig());
     expect(JSON.stringify(withToken)).not.toContain('hub_test_token_value');
 
+    // Keychain-less CI cannot store a token; only the keychain-dependent
+    // assertions skip, while the origin-pin/foreign-URL test above always runs.
     if (!withToken.data.hasToken) {
       expect(status).toMatch(/secure token storage is unavailable/i);
       test.skip(true, 'No OS keychain in this environment, so no token can be stored.');
@@ -231,11 +241,11 @@ test.describe.serial('FrostNet: settings and trust boundaries', () => {
     }
     expect(status).toBe('Token saved.');
     expect(withToken.data.tokenOrigin).toBe(HUB_API_BASE);
-
-    // Attempting to inject a foreign HTTPS Hub URL via settings leaves canonical HUB_API_BASE intact.
+    // A foreign Hub URL cannot inherit or redirect a saved token.
     await page.evaluate(() => window.frostbyte.setSettings({ hubUrl: 'https://hub.example.org' }));
     const afterAttempt = await page.evaluate(() => window.frostbyte.hubConfig());
     expect(afterAttempt.data.hubUrl).toBe(HUB_API_BASE);
+    expect(afterAttempt.data.tokenOrigin).toBe(HUB_API_BASE);
   });
 
   test('bundle import records the digest locally without inventing a tier', async () => {

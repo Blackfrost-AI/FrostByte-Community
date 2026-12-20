@@ -50,6 +50,9 @@ function assertManifest(files) {
 /** aeon-origin/1 — the text an origin signs. `files` in any order. */
 export function originSigningBytes({ name, source = '', verified = false, signedMs, files }) {
   assertManifest(files);
+  const oneLine = (value, max) => typeof value === 'string' && value.length <= max && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+  if (!oneLine(name, 200)) throw new Error('Invalid origin name.');
+  if (!oneLine(source, 2048)) throw new Error('Invalid origin source.');
   if (!Number.isSafeInteger(signedMs)) throw new Error('Invalid signing time.');
   const lines = sortManifest(files).map(f => `${f.sha256.toLowerCase()} ${f.size} ${f.path}\n`).join('');
   return Buffer.from(`aeon-origin/1\n${name}\n${source}\n${verified ? 1 : 0}\n${signedMs}\n${lines}`, 'utf8');

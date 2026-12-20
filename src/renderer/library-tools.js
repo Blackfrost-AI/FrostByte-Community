@@ -10,7 +10,7 @@ export function bindLibraryTools({ api, getState, applyState, refresh, openModal
   const recover = () => {
     const state = getState();
     const rows = [
-      ...(state.hiddenItems || []).map(row => ({ name: row.name, detail: row.path, action: 'hidden', id: row, label: 'Restore listing' })),
+      ...(state.hiddenItems || []).map(row => ({ name: row.name, detail: row.path, action: 'hidden', id: row.id, selector: { id: row.id, device: row.device || 'local', deviceId: row.deviceId || '', path: row.path, directory: row.directory === true }, label: 'Restore listing' })),
       ...(state.retainedHf || []).map(row => ({ name: row.repoId + '/' + row.filePath, detail: row.dest, action: 'hf', id: row.id, label: 'Restore paused transfer' })),
       ...(state.devices || []).flatMap(device => (device.status?.downloads || []).filter(row => row.removed).map(row => ({ name: row.repoId + '/' + row.filePath, detail: device.name + ' · ' + row.dest, action: 'hf', id: row.id, deviceId: device.id, label: 'Restore paused device transfer' }))),
       ...(state.ipfs?.downloads || []).filter(row => row.removed || row.cleared).map(row => ({ name: row.name, detail: row.dest, action: 'ipfs', id: row.id, label: 'Restore transfer' })),
@@ -22,7 +22,7 @@ export function bindLibraryTools({ api, getState, applyState, refresh, openModal
       actions: [{ label: 'Done', kind: 'btn', onClick: closeModal }], onMount: () => {
         for (const button of document.querySelectorAll('[data-restore-row]')) button.onclick = async () => {
           button.disabled = true; const row = rows[Number(button.dataset.restoreRow)];
-          const result = await action(() => row.action === 'hidden' ? api.restoreItem(row.id) : row.action === 'hf' ? api.hfRestoreRetained(row.id, row.deviceId) : row.action === 'ipfs' ? api.ipfsControl({ id: row.id, deviceId: row.deviceId, action: 'restore' }) : api.controlLinks(row.id, row.operation));
+          const result = await action(() => row.action === 'hidden' ? api.restoreItem(row.selector?.path ? row.selector : row.id) : row.action === 'hf' ? api.hfRestoreRetained(row.id, row.deviceId) : row.action === 'ipfs' ? api.ipfsControl({ id: row.id, deviceId: row.deviceId, action: 'restore' }) : api.controlLinks(row.id, row.operation));
           if (result) recover(); else button.disabled = false;
         };
       } });

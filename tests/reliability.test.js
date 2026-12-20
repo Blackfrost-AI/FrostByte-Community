@@ -38,12 +38,21 @@ test('a fresh profile cannot map the router before explicit settings approval', 
 
 test('restored HF state never silently repeats active, paused, or cancelled intent', () => {
   const baseDir = path.join(root, 'hf-restore-intent');
+  const sha256 = 'c'.repeat(64);
   const record = { repoId: 'fixture/intent', revision: 'a'.repeat(40), filePath: 'model.bin', baseDir,
-    total: 10, downloaded: 4, status: 'active', error: '', startedAt: 1 };
-  assert.equal(normalizeHfTransferRecord(record, { forRestore: true }).status, 'paused');
+    total: 10, downloaded: 4, status: 'active', error: '', startedAt: 1, sha256, retryCount: 2 };
+  const restored = normalizeHfTransferRecord(record, { forRestore: true });
+  assert.equal(restored.status, 'paused');
+  assert.equal(restored.sha256, sha256, 'pinned digest survives persistence/restore');
+  assert.equal(restored.retryCount, 2, 'retry count survives persistence/restore');
   assert.equal(normalizeHfTransferRecord({ ...record, pauseRequested: true }, { forRestore: true }).status, 'paused');
   assert.equal(normalizeHfTransferRecord({ ...record, cancelled: true }, { forRestore: true }).status, 'cancelled');
   assert.equal(normalizeHfTransferRecord({ ...record, status: 'queued' }, { forRestore: true }).status, 'queued');
+  // Digest normalization and retry bounds are enforced on restore.
+  assert.equal(normalizeHfTransferRecord({ ...record, sha256: sha256.toUpperCase() }, { forRestore: true }).sha256, sha256);
+  assert.equal(normalizeHfTransferRecord({ ...record, sha256: 'not-a-digest' }, { forRestore: true }).sha256, null);
+  assert.equal(normalizeHfTransferRecord({ ...record, retryCount: 9 }, { forRestore: true }).retryCount, 3);
+  assert.equal(normalizeHfTransferRecord({ ...record, retryCount: -1 }, { forRestore: true }).retryCount, 0);
 });
 
 test('restart recovery trusts only the exact journaled completed destination', () => {

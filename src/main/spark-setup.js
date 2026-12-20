@@ -18,6 +18,14 @@ def run(args):
   r=subprocess.run(args,capture_output=True,text=True,timeout=15)
   return r.returncode,r.stdout
  except Exception: return 1,''
+def s_int(text,factory):
+ try: return int(str(text).strip())
+ except Exception:
+  try: return factory()
+  except Exception: return 0
+def s_out(args):
+ try: return run(args)[1].strip()
+ except Exception: return ''
 mac=sys.platform=='darwin'
 installed=not mac and bool(shutil.which('docker'))
 access=installed and run(['docker','info','--format','{{.ServerVersion}}'])[0]==0
@@ -25,24 +33,36 @@ agent=False
 conflict=False
 folder=os.path.join(home,'FrostByte')
 if access:
- code,out=run(['docker','inspect','frostbyte-beta'])
- if code==0:
-  container=json.loads(out)[0]
-  agent=(container.get('Config',{}).get('Labels') or {}).get('ai.blackfrost.frostbyte')=='agent'
-  conflict=not agent
-  if agent:
-   for env in container.get('Config',{}).get('Env',[]):
-    if env.startswith('FROSTBYTE_DOWNLOAD_DIR='): folder=env.split('=',1)[1]
+ try:
+  code,out=run(['docker','inspect','frostbyte-beta'])
+  if code==0 and out.strip():
+   containers=json.loads(out)
+   container=containers[0] if isinstance(containers,list) and containers else None
+   config=container.get('Config') if isinstance(container,dict) else None
+   config=config if isinstance(config,dict) else {}
+   labels=config.get('Labels') if isinstance(config.get('Labels'),dict) else {}
+   agent=labels.get('ai.blackfrost.frostbyte')=='agent'
+   conflict=not agent
+   if agent:
+    for env in (config.get('Env') if isinstance(config.get('Env'),list) else []):
+     if isinstance(env,str) and env.startswith('FROSTBYTE_DOWNLOAD_DIR='):
+      candidate=env.split('=',1)[1]
+      if candidate.startswith('/'): folder=candidate
+ except Exception: agent=False; conflict=False
 library=os.path.join(home,'model-lab','models')
-hardware={'platform':sys.platform,'architecture':platform.machine(),'memoryBytes':int(run(['/usr/sbin/sysctl','-n','hw.memsize'])[1].strip() or '0') if mac else os.sysconf('SC_PAGE_SIZE')*os.sysconf('SC_PHYS_PAGES'),'cpuCores':os.cpu_count()}
+hardware={'platform':sys.platform,'architecture':platform.machine(),'memoryBytes':s_int(run(['/usr/sbin/sysctl','-n','hw.memsize'])[1],lambda: os.sysconf('SC_PAGE_SIZE')*os.sysconf('SC_PHYS_PAGES')) if mac else s_int('',lambda: os.sysconf('SC_PAGE_SIZE')*os.sysconf('SC_PHYS_PAGES')),'cpuCores':os.cpu_count()}
 if mac:
- hardware.update({'modelIdentifier':run(['/usr/sbin/sysctl','-n','hw.model'])[1].strip(),'chip':run(['/usr/sbin/sysctl','-n','machdep.cpu.brand_string'])[1].strip(),'osVersion':run(['/usr/bin/sw_vers','-productVersion'])[1].strip()})
+ hardware.update({'modelIdentifier':s_out(['/usr/sbin/sysctl','-n','hw.model']),'chip':s_out(['/usr/sbin/sysctl','-n','machdep.cpu.brand_string']),'osVersion':s_out(['/usr/bin/sw_vers','-productVersion'])})
  managed=os.path.join(home,'.local/share/frostbyte-beta/managed.json')
  if os.path.isfile(managed):
-  with open(managed) as f: config=json.load(f)
-  agent=config.get('owner')=='ai.blackfrost.frostbyte.companion'
-  conflict=not agent
-  if agent: folder=config['downloadDir']
+  try:
+   with open(managed) as f: config=json.load(f)
+   if isinstance(config,dict):
+    agent=config.get('owner')=='ai.blackfrost.frostbyte.companion'
+    conflict=not agent
+    if agent and isinstance(config.get('downloadDir'),str) and config['downloadDir'].startswith('/'): folder=config['downloadDir']
+   else: agent=False; conflict=False
+  except Exception: agent=False; conflict=False
 else:
  for key,name in [('vendor','sys_vendor'),('modelIdentifier','product_name'),('reportedModel','product_name')]:
   try:
@@ -265,7 +285,16 @@ export class SparkSetup {
   }
   async addStorage(profile, { downloadDir } = {}, host) {
     if ([...this.sessions.values()].some(session => session.busy)) throw new Error('Another device setup is running. Finish or cancel it first.');
-    if (profile?.privateKey && !profile.password) throw new Error('Enter the device account password in Add device to update the companion or add storage. The dedicated FrostByte key can control downloads only.');
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Error('Connect to a device before updating it or adding storage.');
+    if (profile.mode !== 'ssh') {
+      // Stored app-managed keys cannot run the account-authorized installer or
+      // storage flow: that path requires a short-lived password session. Reject
+      // it up front and validate the direct profile fields actually required
+      // instead of letting a missing username surface later as a TypeError.
+      if (profile.privateKey && !profile.password) throw new Error('Enter the device account password in Add device to update the companion or add storage. The dedicated FrostByte key can control downloads only. For a paired device, use the password session flow.');
+      validateDirectProfile(profile);
+      if (!profile.privateKey && (typeof profile.password !== 'string' || !profile.password)) throw new Error('Enter your account password on the device.');
+    } else validateSparkHost(profile.host);
     const id = 'storage', controller = new AbortController();
     const session = { id, profile, controller, busy: true, expires: Date.now() + this.sessionMs };
     this.sessions.set(id, session);

@@ -9,12 +9,6 @@
  * CommonJS preload so the renderer can use Electron's process sandbox.
  */
 const { contextBridge, ipcRenderer, webUtils } = require('electron');
-const onRuntimeEvent = listener => {
-  const wrapped = (_event, payload) => listener(payload);
-  ipcRenderer.on('runtime:event', wrapped);
-  return () => ipcRenderer.removeListener('runtime:event', wrapped);
-};
-
 const invoke = (channel, ...args) => ipcRenderer.invoke(channel, ...args);
 const invokeData = async (channel, ...args) => {
   const result = await invoke(channel, ...args);
@@ -27,6 +21,7 @@ const listen = (channel, callback) => {
   ipcRenderer.on(channel, listener);
   return () => ipcRenderer.removeListener(channel, listener);
 };
+const onRuntimeEvent = listener => listen('runtime:event', listener);
 const pathGrants = new Map();
 const launchGrants = new Map();
 const rememberSelection = selected => {
@@ -36,19 +31,31 @@ const rememberSelection = selected => {
   while (pathGrants.size > 64) pathGrants.delete(pathGrants.keys().next().value);
   return selected.path;
 };
-const pathGrant = (value, purpose) => {
-  const key = `${purpose}\0${value}`;
-  const capability = pathGrants.get(key);
-  pathGrants.delete(key);
-  return capability;
+const grantKey = (value, purpose) => `${purpose}\0${value}`;
+const pathGrantsWith = (value, purpose) => {
+  if (typeof value !== 'string' || typeof purpose !== 'string') return [];
+  const key = grantKey(value, purpose);
+  return [...pathGrants.entries()].filter(([entryKey]) => entryKey === key);
 };
-const peekPathGrant = (value, purpose) => pathGrants.get(`${purpose}\0${value}`);
+// A path grant stays registered until main confirms the action succeeded.
+// Cancelled or failed attempts keep it so the same dialog can retry without
+// re-picking the folder/file.
+const settlePathGrants = (grants, result) => {
+  if (!grants?.length) return;
+  if (result?.ok !== true) return;
+  if (result.data?.cancelled === true) return;
+  for (const [key, capability] of grants) {
+    if (pathGrants.get(key) === capability) pathGrants.delete(key);
+  }
+};
+const peekPathGrant = (value, purpose) => pathGrants.get(grantKey(value, purpose));
 const isTorrentPath = value => typeof value === 'string' && /\.torrent$/i.test(value.trim());
 const rememberLaunchDelivery = delivery => {
   if (!delivery || typeof delivery !== 'object' || Array.isArray(delivery)
     || typeof delivery.id !== 'string' || !/^[a-f0-9-]{36}$/i.test(delivery.id)
     || !Object.hasOwn(delivery, 'source')) throw new Error('The application returned an invalid launch request.');
   const selected = delivery.source;
+  const remembered = rememberSelection(selected);
   if (selected && typeof selected === 'object' && !Array.isArray(selected)
     && typeof selected.path === 'string' && typeof selected.capability === 'string'
     && typeof selected.purpose === 'string') {
@@ -57,7 +64,7 @@ const rememberLaunchDelivery = delivery => {
       capability: selected.capability,
     });
   }
-  return { id: delivery.id, source: rememberSelection(selected) };
+  return { id: delivery.id, source: remembered };
 };
 const pick = async channel => {
   const result = await invoke(channel);
@@ -109,7 +116,12 @@ contextBridge.exposeInMainWorld('frostbyte', {
   onUpdates: cb => listen('updates:status', cb),
   pendingSources: async () => {
     const result = await invoke('app:sources');
-    if (result.ok && Array.isArray(result.data)) result.data = result.data.map(rememberLaunchDelivery);
+    if (result?.ok && Array.isArray(result.data)) {
+      result.data = result.data.map(delivery => {
+        try { return rememberLaunchDelivery(delivery); }
+        catch { return null; }
+      }).filter(Boolean);
+    }
     return result;
   },
   acknowledgeSource: async id => {
@@ -124,7 +136,7 @@ contextBridge.exposeInMainWorld('frostbyte', {
       if (grant && pathGrants.get(grant.key) === grant.capability) pathGrants.delete(grant.key);
     }
   },
-  onSource: (cb) => ipcRenderer.on('app:source', () => cb()),
+  onSource: (cb) => listen('app:source', () => cb()),
   sparkConnect: (host) => invoke('spark:connect', host),
   deviceStatus: (force = false) => invoke('devices:status', force === true),
   selectDevice: id => invoke('devices:select', id),
@@ -132,7 +144,7 @@ contextBridge.exposeInMainWorld('frostbyte', {
   forgetDevice: id => invoke('devices:forget', id),
   forgetDeviceLocal: id => invoke('devices:forget-local', id),
   updateDevice: id => invoke('devices:update', id),
-  onDevices: cb => ipcRenderer.on('devices:changed', (_e, value) => cb(value)),
+  onDevices: cb => listen('devices:changed', cb),
   sparkStatus: (force = false, deviceId) => invoke('spark:status', force === true, deviceId),
   sparkDeviceTelemetry: (deviceId, force = false) => invokeData('spark:device-telemetry', deviceId, force === true),
   sparkDeviceRecipes: (deviceId) => invokeData('spark:device-recipes', deviceId),
@@ -148,24 +160,42 @@ contextBridge.exposeInMainWorld('frostbyte', {
   sparkSetupInstall: (request) => invoke('spark:setup-install', request),
   sparkSetupConnect: (request) => invoke('spark:setup-connect', request),
   sparkSetupCancel: (sessionId) => invoke('spark:setup-cancel', sessionId),
-  onSparkSetupProgress: (cb) => ipcRenderer.on('spark:setup-progress', (_e, payload) => cb(payload)),
+  onSparkSetupProgress: (cb) => listen('spark:setup-progress', cb),
 
   ipfsInspect: options => invoke('ipfs:inspect', options),
-  ipfsAdd: options => invoke('ipfs:add', { ...options, ...(options.deviceId ? {} : { destinationCapability: pathGrant(options.destination, 'save') }) }),
+  ipfsAdd: async options => {
+    const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const grants = opts.deviceId ? [] : pathGrantsWith(opts.destination, 'save');
+    try {
+      const result = await invoke('ipfs:add', { ...opts, ...(grants.length ? { destinationCapability: grants.at(-1)[1] } : {}) });
+      settlePathGrants(grants, result);
+      return result;
+    } catch (error) { return { ok: false, error: error?.message || String(error) }; }
+  },
   ipfsControl: options => invoke('ipfs:control', options),
   ipfsSharing: options => invoke('ipfs:sharing', options),
   ipfsClearCache: () => invoke('ipfs:clear-cache'),
-  onIpfsProgress: cb => ipcRenderer.on('ipfs:progress', (_e, value) => cb(value)),
+  onIpfsProgress: cb => listen('ipfs:progress', cb),
   modelShareSearch: request => invoke('modelshare:search', request),
   aeonOpen: options => invoke('aeon:open', options),
   aeonIntegrityScan: options => invoke('aeon:integrity-scan', options),
 
   /* transfers */
-  add: (source, options = {}) => invoke('torrent:add', source, {
-    ...options,
-    ...(isTorrentPath(source) ? { sourceCapability: pathGrant(source, 'torrent') } : {}),
-    ...(options.target !== 'spark' && options.destination ? { destinationCapability: pathGrant(options.destination, 'save') } : {}),
-  }),
+  add: async (source, options = {}) => {
+    const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    const torrentGrants = isTorrentPath(source) ? pathGrantsWith(source, 'torrent') : [];
+    const saveGrants = opts.target !== 'spark' && opts.destination ? pathGrantsWith(opts.destination, 'save') : [];
+    try {
+      const result = await invoke('torrent:add', source, {
+        ...opts,
+        ...(torrentGrants.length ? { sourceCapability: torrentGrants.at(-1)[1] } : {}),
+        ...(saveGrants.length ? { destinationCapability: saveGrants.at(-1)[1] } : {}),
+      });
+      settlePathGrants(torrentGrants, result);
+      settlePathGrants(saveGrants, result);
+      return result;
+    } catch (error) { return { ok: false, error: error?.message || String(error) }; }
+  },
   inspectTorrent: (source, id) => invoke('torrent:inspect', { source, sourceCapability: isTorrentPath(source) ? peekPathGrant(source, 'torrent') : undefined }, id),
   cancelInspect: (id) => invoke('torrent:cancel-inspect', id),
   droppedFilePath: async (file) => {
@@ -178,7 +208,14 @@ contextBridge.exposeInMainWorld('frostbyte', {
   remove: (infoHash, deleteData = false) => invoke('torrent:remove', { infoHash, deleteData }),
 
   /* sharing what this box already holds */
-  shareFolder: (targetPath, name) => invoke('library:seed', { targetPath, name, pathCapability: pathGrant(targetPath, 'seed') }),
+  shareFolder: async (targetPath, name) => {
+    const grants = pathGrantsWith(targetPath, 'seed');
+    try {
+      const result = await invoke('library:seed', { targetPath, name, ...(grants.length ? { pathCapability: grants.at(-1)[1] } : {}) });
+      settlePathGrants(grants, result);
+      return result;
+    } catch (error) { return { ok: false, error: error?.message || String(error) }; }
+  },
   scanModels: () => invoke('library:scan'),
   cancelModelScan: () => invoke('library:scan-cancel'),
   importModelFolder: () => invoke('library:import-folder'),
@@ -238,16 +275,22 @@ contextBridge.exposeInMainWorld('frostbyte', {
   seedboxPrepare: (request) => invoke('seedbox:prepare', request),
   hfCardImage: (url) => invoke('hf:card-image', url),
   hfSetToken: (token) => invoke('hf:token:set', token),
-  hfDownload: ({ repoId, revision, files, source, peerDeviceId }) => invoke('hf:download', { repoId, revision, files, source, peerDeviceId }),
+  hfDownload: (options) => {
+    const { repoId, revision, files, source, peerDeviceId } = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    return invoke('hf:download', { repoId, revision, files, source, peerDeviceId });
+  },
   hfPause: id => invoke('hf:pause', { id }),
   hfResume: id => invoke('hf:resume', { id }),
-  hfResumeGroup: ({ ids, device, deviceId }) => invoke('hf:resume-group', { ids, device, deviceId }),
+  hfResumeGroup: (options) => {
+    const { ids, device, deviceId } = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+    return invoke('hf:resume-group', { ids, device, deviceId });
+  },
   hfCancel: (id) => invoke('hf:cancel', { id }),
   hfRemove: (ids) => invoke('hf:remove', { ids }),
   hfRestoreRetained: (id, deviceId) => invoke('hf:restore-retained', { id, deviceId }),
   hfClearFinished: (ids) => invoke('hf:clear', ids),
   hfReveal: (dest) => invoke('hf:reveal', { dest }),
-  onHfProgress: (cb) => ipcRenderer.on('hf:progress', (_e, payload) => cb(payload)),
+  onHfProgress: (cb) => listen('hf:progress', cb),
 
   /* Pirate Face (optional community torrent index) */
   pirateFaceSearch: (q, opts) => invoke('pirateface:search', q, opts),
@@ -316,10 +359,19 @@ contextBridge.exposeInMainWorld('frostbyte', {
   publisherCloseReveal: id => invoke('publisher:close-reveal', id),
 
   /* settings and native dialogs */
-  setSettings: (patch) => invoke('settings:set', patch, {
-    ...(patch?.downloadDir ? { downloadDir: pathGrant(patch.downloadDir, 'save') } : {}),
-    ...(patch?.completedDir ? { completedDir: pathGrant(patch.completedDir, 'completed') } : {}),
-  }),
+  setSettings: async (patch) => {
+    const downloadGrants = patch?.downloadDir ? pathGrantsWith(patch.downloadDir, 'save') : [];
+    const completedGrants = patch?.completedDir ? pathGrantsWith(patch.completedDir, 'completed') : [];
+    try {
+      const result = await invoke('settings:set', patch, {
+        ...(downloadGrants.length ? { downloadDir: downloadGrants.at(-1)[1] } : {}),
+        ...(completedGrants.length ? { completedDir: completedGrants.at(-1)[1] } : {}),
+      });
+      settlePathGrants(downloadGrants, result);
+      settlePathGrants(completedGrants, result);
+      return result;
+    } catch (error) { return { ok: false, error: error?.message || String(error) }; }
+  },
   pickSaveDir: () => pick('dialog:pickSaveDir'),
   pickTorrentFile: () => pick('dialog:pickTorrentFile'),
   pickModelFolder: () => pick('dialog:pickModelFolder'),

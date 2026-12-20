@@ -111,8 +111,14 @@ test('Scan control classifies formats, blocks risky sharing before any review, a
   // (the scan handler mirrors it so every gate sees the same confirmed bytes).
   expect(riskyEntries.map(([id]) => id).filter(id => id.startsWith('hf:'))).toHaveLength(1);
   expect(riskyEntries.map(([id]) => id).filter(id => id.startsWith('folder:'))).toHaveLength(1);
-  expect(safeEntries).toHaveLength(1);
-  expect(riskyEntries[0][1].risky).toContain('owner/Risky-fixture/evil.pkl');
+  // The safe share attempt pre-scans its canonical folder key too, so both the
+  // inventory id and its folder mirror carry the same safe verdict.
+  expect(safeEntries.map(([id]) => id).filter(id => id.startsWith('hf:'))).toHaveLength(1);
+  expect(safeEntries.map(([id]) => id).filter(id => id.startsWith('folder:'))).toHaveLength(1);
+  // The hf: entry names files relative to its model folder; the folder: entry
+  // names them relative to the download root. Assert by key, not array order.
+  expect(riskyEntries.find(([id]) => id.startsWith('hf:'))[1].risky).toContain('evil.pkl');
+  expect(riskyEntries.find(([id]) => id.startsWith('folder:'))[1].risky).toContain('owner/Risky-fixture/evil.pkl');
 });
 
 test('IPFS pre-download review lists formats and warns about code-executing files before confirm', async () => {
@@ -397,8 +403,10 @@ test('a folder that changes while the share review is open is refused after appr
         globalThis.integrityShareReviews.push(structuredClone(options));
         // Hold the review open until the test process has mutated the folder,
         // then approve — the post-dialog recheck sees the changed bytes.
-        while (!globalThis.toctouMutationApplied) await new Promise(resolve => setTimeout(resolve, 25));
-        return { response: options.buttons.indexOf('Share with peers') };
+        for (let i = 0; i < 200 && !globalThis.toctouMutationApplied; i++) await new Promise(resolve => setTimeout(resolve, 25));
+        if (!globalThis.toctouMutationApplied) throw new Error('TOCTOU mutation was not applied within 5s.');
+        try { return { response: options.buttons.indexOf('Share with peers') }; }
+        finally { globalThis.toctouMutationApplied = false; }
       }
       return previousBox.call(dialog, window, options);
     };

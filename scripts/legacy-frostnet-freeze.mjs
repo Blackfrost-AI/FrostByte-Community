@@ -20,16 +20,19 @@
  *     --out .receipts/legacy-frostnet-retirement/freeze-verification.json
  */
 import path from 'node:path';
-import { getJson, writeArtifactWithReceipt } from './lib/legacy-frostnet.mjs';
+import { getJson, writeArtifactWithReceipt, redactUrl, validateBaseUrl } from './lib/legacy-frostnet.mjs';
 
 function parseArgs(argv) {
-  const args = { base: '', out: '' };
+  const args = { base: '', out: '', allowHttp: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--base') args.base = argv[++i];
     else if (argv[i] === '--out') args.out = argv[++i];
+    else if (argv[i] === '--allow-http') args.allowHttp = true;
     else throw new Error(`Unknown argument: ${argv[i]}`);
   }
-  if (!args.base || !/^https?:\/\//.test(args.base)) throw new Error('--base <legacy hub URL> is required.');
+  if (!args.base || !validateBaseUrl(args.base, args.allowHttp)) {
+    throw new Error('--base <legacy hub URL> must be https:// (or loopback http; pass --allow-http to permit other plaintext http).');
+  }
   if (!args.out) throw new Error('--out <freeze-verification.json> is required.');
   args.base = args.base.replace(/\/+$/, '');
   return args;
@@ -57,6 +60,7 @@ async function probeWrite(url) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const startedAt = new Date().toISOString();
+  const displayBase = redactUrl(args.base);
 
   const health = await getJson(`${args.base}/v1/health`);
   const search = await getJson(`${args.base}/v1/search?limit=1`);
@@ -72,12 +76,12 @@ async function main() {
   const verified = Object.values(checks).every(Boolean);
   const payload = {
     verified, startedAt, finishedAt: new Date().toISOString(),
-    base: args.base, checks,
+    base: displayBase, checks,
     observations: { health, publishProbe, followProbe, searchItemCount: search?.items?.length ?? null },
   };
   const receipt = writeArtifactWithReceipt(path.resolve(args.out), payload, {
     stage: 'freeze-verify',
-    extra: { base: args.base, verified, checks },
+    extra: { base: displayBase, verified, checks },
   });
   console.log(JSON.stringify({ ok: verified, out: path.resolve(args.out), ...receipt }, null, 2));
   if (!verified) process.exit(2);

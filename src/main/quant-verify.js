@@ -48,8 +48,15 @@ export async function inspectGgufQuality(filePath) {
     const readLen = Math.min(stat.size, MAX_HEADER_READ);
     if (readLen < 24) throw new Error('File is too small to be a valid GGUF model.');
     const buf = Buffer.alloc(readLen);
-    const { bytesRead } = await handle.read(buf, 0, readLen, 0);
-    const data = buf.subarray(0, bytesRead);
+    // A single read may return fewer bytes than requested (network/FUSE files,
+    // interrupted syscalls). Loop until the bounded header is fully read.
+    let offset = 0;
+    while (offset < readLen) {
+      const { bytesRead } = await handle.read(buf, offset, readLen - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    const data = buf.subarray(0, offset);
     if (data.toString('ascii', 0, 4) !== 'GGUF') throw new Error('File does not start with GGUF magic.');
     const version = data.readUInt32LE(4);
     const wide = version >= 2;
@@ -63,14 +70,17 @@ export async function inspectGgufQuality(filePath) {
       pos += sz;
       return n;
     };
-    const readStr = (capture = false) => {
+    const readStrInfo = (capture = false) => {
       const n = readLenField();
       if (n < 0 || pos + n > data.length) throw new Error('truncated');
-      const s = capture && n <= 256 * 1024 ? data.toString('utf8', pos, pos + n) : '';
+      const truncated = capture && n > 256 * 1024;
+      const s = capture && !truncated ? data.toString('utf8', pos, pos + n) : '';
       pos += n;
-      return s;
+      return { s, truncated };
     };
+    const readStr = (capture = false) => readStrInfo(capture).s;
     const meta = {};
+    let templateOversized = false;
     const wanted = new Set([
       'general.architecture', 'general.name', 'general.file_type', 'general.quantization_version',
       'tokenizer.chat_template', 'tokenizer.ggml.bos_token_id', 'tokenizer.ggml.eos_token_id',
@@ -84,8 +94,15 @@ export async function inspectGgufQuality(filePath) {
         pos += 4;
         const keep = wanted.has(key);
         if (type === 8) {
-          const val = readStr(keep);
-          if (keep) meta[key] = val;
+          const info = readStrInfo(keep);
+          if (keep) {
+            if (info.truncated && (key === 'tokenizer.chat_template' || key.startsWith('tokenizer.chat_template.'))) {
+              templateOversized = true;
+              meta[key] = '';
+            } else {
+              meta[key] = info.s;
+            }
+          }
         } else if (type === 9) {
           if (pos + 4 > data.length) break;
           const elem = data.readUInt32LE(pos); pos += 4;
@@ -112,7 +129,13 @@ export async function inspectGgufQuality(filePath) {
       }
     } catch { /* partial capture beyond 8 MiB header is fine — chat_template & general.* appear first */ }
 
-    const template = checkChatTemplateQuality(meta['tokenizer.chat_template'] || '');
+    const template = templateOversized
+      ? {
+          present: true,
+          ok: false,
+          issues: ['Chat template exceeds the 256 KiB static inspection bound; content was not inspected.'],
+        }
+      : checkChatTemplateQuality(meta['tokenizer.chat_template'] || '');
     const bos = meta['tokenizer.ggml.bos_token_id'];
     const eos = meta['tokenizer.ggml.eos_token_id'];
     const checks = [
@@ -189,6 +212,15 @@ async function runLiveSmokePrompts({ serverBin, serverDir, ggufPath, signal, tim
     stdio: ['ignore', 'ignore', 'pipe'],
     windowsHide: true,
   });
+  // Drain stderr so verbose llama-server logging cannot fill the pipe buffer
+  // and stall model load; keep a short tail for diagnostics.
+  let stderrTail = '';
+  child.stderr?.setEncoding?.('utf8');
+  child.stderr?.on?.('data', chunk => {
+    stderrTail = `${stderrTail}${chunk}`.slice(-2000);
+  });
+  child.stderr?.on?.('error', () => {});
+  child.on?.('error', () => {});
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -215,7 +247,11 @@ async function runLiveSmokePrompts({ serverBin, serverDir, ggufPath, signal, tim
       return {
         ran: false,
         pass: null,
-        checks: [{ id: 'smoke-boot', pass: false, detail: 'Bundled llama-server did not become ready within timeout.' }],
+        checks: [{
+          id: 'smoke-boot',
+          pass: false,
+          detail: `Bundled llama-server did not become ready within timeout.${stderrTail.trim() ? ` stderr: ${stderrTail.trim().slice(-200)}` : ''}`,
+        }],
       };
     }
 
@@ -340,7 +376,11 @@ export async function verifyAndBenchmarkQuant({
       });
       checks.push(...smoke.checks);
       if (smoke.ran) {
-        smokeEvalPass = Boolean(quality.templateOk && smoke.pass);
+        smokeEvalPass = Boolean(quality.templateOk && smoke.pass && checks.every(c => c.pass === true));
+      } else {
+        // Ran=false (e.g. boot timeout) is appended as a failing check above;
+        // never leave smokeEvalPass true from the static header checks.
+        smokeEvalPass = false;
       }
     } catch (err) {
       checks.push({ id: 'smoke-error', pass: false, detail: `Live smoke error: ${err.message}` });

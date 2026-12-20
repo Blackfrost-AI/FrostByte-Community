@@ -14,6 +14,8 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { HubError, readJsonBody, unauthorized, unavailable, badRequest } from './http.js';
 
+const GRANTING_STATUSES = new Set(['active', 'trialing', 'past_due']);
+
 const MAX_BODY_BYTES = 256 * 1024;
 const TOLERANCE_SECONDS = 300;
 
@@ -76,9 +78,10 @@ export function mapStripeSubscription(stripeSubscription, { nowMs = Date.now() }
 
   const status = typeof stripeSubscription.status === 'string' ? stripeSubscription.status : 'incomplete';
   const tier = tierFromSubscription(stripeSubscription);
-  const periodEnd = Number.isFinite(stripeSubscription.current_period_end)
-    ? stripeSubscription.current_period_end * 1000
-    : null;
+  // Stripe API >= 2025-03-31 (basil) moved current_period_end onto the
+  // subscription items. Read the legacy top-level field first, then the
+  // items-level shape (max across items for multi-item subscriptions).
+  const periodEnd = stripePeriodEndMs(stripeSubscription);
 
   return {
     provider: 'stripe',
@@ -86,26 +89,45 @@ export function mapStripeSubscription(stripeSubscription, { nowMs = Date.now() }
     providerCustomerId: String(stripeSubscription.customer || ''),
     tier,
     status,
-    currentPeriodEnd: periodEnd ? new Date(periodEnd).toISOString() : null,
+    currentPeriodEnd: periodEnd !== null ? new Date(periodEnd).toISOString() : null,
     cancelAtPeriodEnd: stripeSubscription.cancel_at_period_end === true,
     priceId: stripeSubscription.items?.data?.[0]?.price?.id || '',
     updatedAt: new Date(nowMs).toISOString(),
   };
 }
 
+/** Period end (ms) from either the legacy top-level field or items[]. */
+function stripePeriodEndMs(stripeSubscription) {
+  const finite = (value) => typeof value === 'number' && Number.isFinite(value) && value > 0;
+  if (finite(stripeSubscription?.current_period_end)) {
+    return stripeSubscription.current_period_end * 1000;
+  }
+  const items = Array.isArray(stripeSubscription?.items?.data) ? stripeSubscription.items.data : [];
+  let maxEnd = null;
+  for (const item of items) {
+    if (finite(item?.current_period_end)) {
+      const ms = item.current_period_end * 1000;
+      if (maxEnd === null || ms > maxEnd) maxEnd = ms;
+    }
+  }
+  return maxEnd;
+}
+
 /**
  * Determine the tier from a Stripe subscription.
  *
- * Prefers `metadata.tier` (set at checkout) and falls back to the price ID
- * against a configured map. Anything unrecognized resolves to `free` — never
+ * The price ID is authoritative (server-configured price map) — metadata.tier
+ * is a checkout-time snapshot that goes stale after a portal plan switch or
+ * dashboard edit. `metadata.tier` is only a fallback when the price ID is not
+ * in the configured map. Anything unrecognized resolves to `free` — never
  * guess upward.
  */
 export function tierFromSubscription(stripeSubscription, priceMap = defaultPriceMap()) {
-  const metadataTier = stripeSubscription?.metadata?.tier;
-  if (metadataTier === 'plus' || metadataTier === 'pro') return metadataTier;
-
   const priceId = stripeSubscription?.items?.data?.[0]?.price?.id;
   if (typeof priceId === 'string' && priceMap[priceId]) return priceMap[priceId];
+
+  const metadataTier = stripeSubscription?.metadata?.tier;
+  if (metadataTier === 'plus' || metadataTier === 'pro') return metadataTier;
 
   return 'free';
 }
@@ -159,16 +181,21 @@ export async function handleStripeWebhook({ req, store, now = () => Date.now() }
   const eventType = typeof event?.type === 'string' ? event.type : '';
   if (!eventId || !eventType) throw badRequest('Webhook event is missing an id or type.');
 
-  const seen = await store.getUsage(`stripeEvent:${eventId}`, 'seen');
-  if (seen) return { ok: true, duplicate: true, eventId };
-
-  // Claim the event id *before* applying the mutation. Stripe retries on
-  // timeout, and a concurrent duplicate must not double-apply. A crash between
-  // claim and apply loses that event — Stripe's retry then hits the claim and
-  // no-ops, so we record the claim only for events we are about to apply and
-  // accept that tradeoff explicitly (recoverable by replaying from the Stripe
-  // dashboard, which is the documented operational path).
-  await store.incrementUsage(`stripeEvent:${eventId}`, 'seen', 'count');
+  // Atomic claim-first idempotency. A dedicated create-if-absent claim doc
+  // (or a transactional usage claim) closes the read-then-claim race: exactly
+  // one concurrent delivery wins. A failed apply releases the claim so Stripe's
+  // retry can re-attempt instead of being silently dropped.
+  let claimed = false;
+  if (typeof store.claimStripeEvent === 'function') {
+    claimed = await store.claimStripeEvent(eventId, new Date(now()).toISOString());
+  } else {
+    const seen = await store.getUsage(`stripeEvent:${eventId}`, 'seen');
+    if (!seen) {
+      await store.incrementUsage(`stripeEvent:${eventId}`, 'seen', 'count');
+      claimed = true;
+    }
+  }
+  if (!claimed) return { ok: true, duplicate: true, eventId };
 
   const object = event.data?.object || {};
   const uid = resolveUid(object);
@@ -186,12 +213,28 @@ export async function handleStripeWebhook({ req, store, now = () => Date.now() }
       ...fields,
     });
 
+  try {
   switch (eventType) {
     case 'customer.subscription.created':
     case 'customer.subscription.updated':
     case 'customer.subscription.deleted': {
       if (!uid) throw badRequest('Subscription event has no resolvable user.');
       const record = mapStripeSubscription(object, { nowMs: now() });
+      // Event creation time (seconds → ISO) gives a secondary ordering key
+      // when period ends are equal (deleted vs delayed updated) or absent.
+      record.eventCreatedAt = Number.isFinite(event.created) && event.created > 0
+        ? new Date(event.created * 1000).toISOString()
+        : null;
+
+      // A signed paid/trialing subscription event with no period end in either
+      // Stripe shape must not overwrite a live record with null (which would
+      // resolve the paying user to free). Fall back to the existing period end
+      // when one is known; otherwise reject malformed payloads on granting
+      // statuses so Stripe retries or an operator can replay.
+      if (record.currentPeriodEnd === null && existingPeriodEnd(await store.getSubscription(uid)) === null
+        && GRANTING_STATUSES.has(record.status)) {
+        throw badRequest('Subscription event has no period end.', 'subscription_missing_period_end');
+      }
 
       // Out-of-order protection. Stripe does not guarantee delivery order, and
       // it retries. Without this, a delayed `deleted` (canceled, period ended
@@ -199,9 +242,9 @@ export async function handleStripeWebhook({ req, store, now = () => Date.now() }
       // user to free until their next event.
       //
       // Compare our record's period end against the stored one: an event
-      // describing an *older* period is stale. Equal period ends are allowed
-      // through, because that is the normal created -> updated sequence within
-      // one billing period (e.g. cancel_at_period_end flipping).
+      // describing an *older* period is stale. Equal period ends are ordered
+      // by event.created so a delayed `updated` cannot resurrect a deleted
+      // subscription; a null period end never overwrites a stored non-null one.
       const existing = await store.getSubscription(uid);
       if (existing && isStaleEvent(record, existing)) {
         await recordEvent({ tier: record.tier, status: 'stale_skipped' });
@@ -221,6 +264,9 @@ export async function handleStripeWebhook({ req, store, now = () => Date.now() }
         return { ok: true, eventId, applied: null, stale: true };
       }
 
+      if (record.currentPeriodEnd === null && existing?.currentPeriodEnd) {
+        record.currentPeriodEnd = existing.currentPeriodEnd;
+      }
       await store.setSubscription(uid, record);
       await recordEvent({ tier: record.tier, status: record.status || 'active' });
       await store.appendAudit({
@@ -252,6 +298,17 @@ export async function handleStripeWebhook({ req, store, now = () => Date.now() }
       });
       return { ok: true, eventId, applied: null };
   }
+  } catch (error) {
+    // Release the claim so Stripe's retry is not silently swallowed.
+    if (typeof store.releaseStripeEventClaim === 'function') {
+      await store.releaseStripeEventClaim(eventId).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+function existingPeriodEnd(stored) {
+  return stored ? parsePeriodEnd(stored.currentPeriodEnd) : null;
 }
 
 /**
@@ -266,8 +323,45 @@ export async function handleStripeWebhook({ req, store, now = () => Date.now() }
 function isStaleEvent(incoming, stored) {
   const incomingEnd = parsePeriodEnd(incoming.currentPeriodEnd);
   const storedEnd = parsePeriodEnd(stored.currentPeriodEnd);
-  if (incomingEnd === null || storedEnd === null) return false;
-  return incomingEnd < storedEnd;
+
+  if (incomingEnd !== null && storedEnd !== null) {
+    if (incomingEnd < storedEnd) return true;
+    if (incomingEnd === storedEnd) {
+      // Equal period: the normal created → updated sequence applies, but a
+      // delayed granting `updated` whose event.created predates the `deleted`
+      // that canceled this period must not resurrect the subscription.
+      const incomingStatus = typeof incoming.status === 'string' ? incoming.status : '';
+      const storedStatus = typeof stored.status === 'string' ? stored.status : '';
+      if (storedStatus === 'canceled' && GRANTING_STATUSES.has(incomingStatus)) {
+        const incomingCreated = parsePeriodEnd(incoming.eventCreatedAt);
+        const storedCreated = parsePeriodEnd(stored.eventCreatedAt);
+        if (incomingCreated !== null && storedCreated !== null) {
+          return incomingCreated < storedCreated;
+        }
+        // No timestamps to order by: a granting update at the same period must
+        // not resurrect a canceled/deleted subscription.
+        return true;
+      }
+      return false;
+    }
+    return false;
+  }
+
+  // No period end on the incoming event while the stored record has one: the
+  // event cannot be ordered against the stored period, so treat it as stale
+  // rather than clobbering a live paid record with null.
+  if (incomingEnd === null && storedEnd !== null) return true;
+
+  // Neither side has a period end: fall back to event creation ordering when
+  // both are known.
+  if (incomingEnd === null && storedEnd === null) {
+    const incomingCreated = parsePeriodEnd(incoming.eventCreatedAt);
+    const storedCreated = parsePeriodEnd(stored.eventCreatedAt);
+    if (incomingCreated !== null && storedCreated !== null) return incomingCreated < storedCreated;
+    return false;
+  }
+
+  return false;
 }
 
 function parsePeriodEnd(value) {

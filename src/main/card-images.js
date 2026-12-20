@@ -23,7 +23,11 @@ export function validateCardImageUrl(value) {
 
 async function pinnedAddress(hostname, resolve) {
   let records;
-  try { records = await resolve(hostname, { all: true, verbatim: true }); }
+  const bare = hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
+  const literal = hostname.startsWith('[') && hostname.endsWith(']');
+  try {
+    records = literal ? [{ address: bare, family: 6 }] : await resolve(hostname, { all: true, verbatim: true });
+  }
   catch { throw new Error('Could not resolve the image host.'); }
   if (!Array.isArray(records)) records = [records];
   if (!records.length || records.some(record => !isPublicCatalogAddress(record?.address))) {

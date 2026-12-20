@@ -146,9 +146,13 @@ function csvCell(value) {
 export function shareCsv(bundle) { return '\uFEFF' + [CSV_COLUMNS, ...bundle.links.map(row => CSV_COLUMNS.map(key => row[key]))].map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n'; }
 export function readSavedLinks(value) {
   if (value?.schema !== 'frostbyte.saved-links' || value.version !== 1 || !Array.isArray(value.links) || value.links.length > 10000) throw new Error('Choose a FrostByte saved-links v1 JSON file. Release manifests have their own importer.');
-  const entries = value.links.map(row => ({ id: 'portable:' + row.infohash_v1, name: row.name, infohash: linkHash(row.infohash_v1),
-    sizeBytes: row.size_bytes, fileCount: row.file_count, upstream_repo: row.upstream_repo, upstream_revision: row.upstream_revision,
-    format: row.format, quantization: row.quantization, license: row.license, manifest_digest: row.manifest_digest, frostnet_url: row.frostnet_url, sharingState: 'unknown', file_manifests: row.file_manifests, exportAlternatives: row.alternatives }));
+  const entries = value.links.map(rawRow => {
+    const row = rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow) ? rawRow : {};
+    const name = typeof row.name === 'string' ? row.name.replace(/\0/g, '').slice(0, 4000) : '';
+    return { id: 'portable:' + row.infohash_v1, name, infohash: linkHash(row.infohash_v1),
+      sizeBytes: row.size_bytes, fileCount: row.file_count, upstream_repo: row.upstream_repo, upstream_revision: row.upstream_revision,
+      format: row.format, quantization: row.quantization, license: row.license, manifest_digest: row.manifest_digest, frostnet_url: row.frostnet_url, sharingState: 'unknown', file_manifests: row.file_manifests, exportAlternatives: row.alternatives };
+  });
   if (entries.some(row => !row.infohash)) throw new Error('One or more saved links have an invalid identity.');
   return buildShareExport(entries);
 }

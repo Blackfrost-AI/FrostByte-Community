@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createPublicKey, randomBytes, verify as cryptoVerify } from 'node:crypto';
 import { PublisherManager, PUBLISHER_REVEAL_MS } from '../src/main/publisher-manager.js';
 import { createPublisherAccount, verifyPublication } from '../src/main/publisher.js';
 
@@ -71,6 +71,23 @@ test('unavailable or plaintext OS protection never saves a publisher', () => {
     assert.throws(() => unavailable.create({ petname: 'Test', password }), /protection is unavailable/);
     assert.equal(store.getPublisherAccount(), null);
   }
+});
+
+test('unlocked manager builds and signs the server-verifiable bind-challenge frame', async () => {
+  const reveal = create(); acknowledge(reveal); manager.unlock(password);
+  const pubKey = manager.status().pubKey;
+  const nonce = 'ef'.repeat(32);
+  const message = manager.bindChallengeMessage(pubKey, nonce);
+  assert.equal(message, `frostbyte-bind/1\n${pubKey}\n${nonce}`);
+  const signature = manager.signChallenge(message);
+  assert.match(signature, /^[a-f0-9]{128}$/);
+  // Same reconstruction the Hub server performs (fixed SPKI prefix + raw key).
+  const serverKey = createPublicKey({
+    key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(pubKey, 'hex')]),
+    format: 'der', type: 'spki',
+  });
+  assert.equal(cryptoVerify(null, Buffer.from(message, 'utf8'), serverKey, Buffer.from(signature, 'hex')), true);
+  assert.throws(() => manager.bindChallengeMessage(pubKey, 'not-hex'), /nonce/);
 });
 
 test('password-only development accounts migrate after approved recovery', async () => {

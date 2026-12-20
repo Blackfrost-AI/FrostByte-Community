@@ -23,6 +23,10 @@ import sys
 SERVICE_NAME = 'frostbyte-hostd'
 LAUNCHD_LABEL = 'com.frostbyte.hostd'
 WORKSPACE_ID = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}')
+# The Spark companion bridge (src/hostd/spark_bridge.py) dials this loopback
+# port for device management; keep in sync with SPARK_HOSTD_PORT there.
+DEFAULT_PORT = 8757
+SPARK_HOSTD_PORT = 8758
 
 
 def layout(system=None, home=None):
@@ -52,7 +56,9 @@ def layout(system=None, home=None):
 
 
 def quote_systemd(value):
-    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
+    # systemd expands $VAR/${VAR} and % specifiers in ExecStart/Environment
+    # before splitting arguments; $$ and %% are the literal escapes.
+    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
 
 
 def service_argv(paths, python, *, port, endpoint_port, bind_lan, spark_profile, workspaces):
@@ -71,7 +77,7 @@ def service_argv(paths, python, *, port, endpoint_port, bind_lan, spark_profile,
 
 def render_systemd(argv, environment_path):
     command = ' '.join(quote_systemd(value) for value in argv)
-    path = str(environment_path).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+    path = str(environment_path).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$')
     return f'''[Unit]
 Description=Private FrostByte host-management sidecar
 After=network-online.target
@@ -223,14 +229,22 @@ def install(args):
         spark_profile = previous.get('sparkProfile', False)
     if not isinstance(spark_profile, bool):
         raise ValueError('The saved Spark profile permission must be true or false.')
+    port = args.port
+    if port is None:
+        saved_port = previous.get('port')
+        if not isinstance(saved_port, int) or not 1 <= saved_port <= 65535:
+            saved_port = DEFAULT_PORT
+        # The Spark bridge dials SPARK_HOSTD_PORT; migrate a legacy Spark
+        # install still on the old default, and preserve custom ports.
+        port = SPARK_HOSTD_PORT if spark_profile and saved_port == DEFAULT_PORT else saved_port
     if getattr(args, 'clear_workspaces', False):
         workspace_values = []
     workspaces = parse_workspaces(workspace_values)
-    manifest = {'schema': 1, 'service': SERVICE_NAME, 'port': args.port,
+    manifest = {'schema': 1, 'service': SERVICE_NAME, 'port': port,
                 'endpointPort': args.endpoint_port, 'bindLan': bool(args.bind_lan),
                 'sparkProfile': spark_profile,
                 'workspaces': workspaces, 'system': paths['system']}
-    argv = service_argv(paths, python, port=args.port, endpoint_port=args.endpoint_port,
+    argv = service_argv(paths, python, port=port, endpoint_port=args.endpoint_port,
                         bind_lan=args.bind_lan, spark_profile=spark_profile, workspaces=workspaces)
     unit = (render_systemd(argv, os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'))
             if paths['system'] == 'linux'
@@ -239,7 +253,7 @@ def install(args):
     print(f'Install {SERVICE_NAME} for {paths["system"]}:')
     print(f'  daemon: {paths["daemon"]}')
     print(f'  service: {paths["unit"]}')
-    print(f'  bind: {"0.0.0.0" if args.bind_lan else "127.0.0.1"}:{args.port}')
+    print(f'  bind: {"0.0.0.0" if args.bind_lan else "127.0.0.1"}:{port}')
     print(f'  profile: {"spark" if spark_profile else "full"}')
     for workspace in workspaces:
         print(f'  workspace: {workspace}')
@@ -296,8 +310,9 @@ def main(argv=None):
     parser.add_argument('action', choices=('install', 'uninstall'))
     parser.add_argument('--bind-lan', action='store_true', help='explicitly listen on 0.0.0.0')
     parser.add_argument('--spark-profile', action='store_true', default=None,
-                        help='restrict routes to Spark device management (preserved on upgrades)')
-    parser.add_argument('--port', type=int, default=8757)
+                        help='restrict routes to Spark device management (preserved on upgrades; defaults port to 8758)')
+    parser.add_argument('--port', type=int, default=None,
+                        help=f'loopback port (default: {DEFAULT_PORT}; {SPARK_HOSTD_PORT} for --spark-profile)')
     parser.add_argument('--endpoint-port', type=int, default=30000)
     parser.add_argument('--workspace', action='append', default=None, metavar='[ID=]PATH')
     parser.add_argument('--clear-workspaces', action='store_true',
@@ -310,7 +325,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.workspace and args.clear_workspaces:
         parser.error('--workspace and --clear-workspaces cannot be combined')
-    if not 1 <= args.port <= 65535 or not 1 <= args.endpoint_port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
+        parser.error('ports must be between 1 and 65535')
+    if not 1 <= args.endpoint_port <= 65535:
         parser.error('ports must be between 1 and 65535')
     try:
         return install(args) if args.action == 'install' else uninstall(args)

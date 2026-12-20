@@ -240,3 +240,29 @@ test('buildSafetyPassport aggregates OMS, .py trust_remote_code, rescued upstrea
   assert.equal(blocked.grade, 'blocked');
   assert.equal(blocked.tone, 'danger');
 });
+
+test('buildSafetyPassport fails closed on empty, partial, and null-flag attestations', () => {
+  const base = {
+    integrity: { status: 'done', format: 'safe-format', risky: [], unknown: [],
+      upstream: { verdict: 'matches-upstream', compared: 1, missing: 0, mismatches: [], repoId: 'fixture/model' } },
+    pythonFiles: [],
+  };
+  // {} and partial objects must not be reported as passed/ok; null flags are incomplete.
+  for (const attestation of [{}, { signed: true }, { templateOk: null, smokeEvalPass: true }, { templateOk: true, smokeEvalPass: null }]) {
+    const passport = buildSafetyPassport({ ...base, attestation });
+    const check = passport.checks.find(c => c.id === 'attestation');
+    assert.ok(check, 'attestation check present');
+    assert.notEqual(check.status, 'passed', JSON.stringify(attestation));
+    assert.notEqual(check.tone, 'ok', JSON.stringify(attestation));
+  }
+  // Explicit false flags are reported as failed/warn and mark the local badge.
+  for (const attestation of [{ templateOk: false, smokeEvalPass: true }, { templateOk: true, smokeEvalPass: false }]) {
+    const local = { integrity: { status: 'done', format: 'safe-format', risky: [], unknown: [], upstream: null }, pythonFiles: [] };
+    const passport = buildSafetyPassport({ ...local, attestation });
+    const check = passport.checks.find(c => c.id === 'attestation');
+    assert.equal(check.status, 'failed');
+    assert.equal(check.tone, 'warn');
+    assert.equal(passport.tone, 'warn');
+    assert.equal(passport.badge, 'Quant Verification Issue');
+  }
+});

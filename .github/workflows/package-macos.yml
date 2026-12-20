@@ -116,6 +116,9 @@ jobs:
         run: |
           shasum -a 256 ${{ steps.release.outputs.artifact_prefix }}-*-mac-arm64.dmg ${{ steps.release.outputs.artifact_prefix }}-*-mac-arm64.zip > SHA256SUMS
           shasum -a 256 -c SHA256SUMS
+      - name: Write native build provenance receipt
+        shell: bash
+        run: node scripts/release.mjs receipt darwin-arm64 "${{ steps.release.outputs.directory }}"
       - name: Save private installers
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

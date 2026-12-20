@@ -106,6 +106,39 @@ export function isOrgPrivatePeerAddress(ip) {
  * Evaluate a model's Safety Passport, format verdict, license, and attestation
  * against the active Supply-Chain Governance Policy.
  */
+const VERIFIED_OMS_VERDICTS = new Set(['verified-key', 'verified-bundle']);
+const SHA256_RE = /^[a-f0-9]{64}$/;
+
+/** Collect any verified file SHA-256 digests carried by an integrity result. */
+function integrityHashes(integrity) {
+  const out = new Set();
+  const add = value => {
+    const hash = String(value || '').trim().toLowerCase();
+    if (SHA256_RE.test(hash)) out.add(hash);
+  };
+  if (Array.isArray(integrity?.hashes)) integrity.hashes.forEach(add);
+  if (Array.isArray(integrity?.files)) {
+    for (const f of integrity.files) {
+      if (typeof f === 'string') add(f);
+      else { add(f?.sha256); add(f?.hash); }
+    }
+  }
+  return out;
+}
+
+/** True only when the attestation is positively passing AND bound to the model
+ * bytes (expectedSha256, or one of the model's verified integrity hashes). */
+export function attestationBindsModel(attestation, { expectedSha256 = '', integrity = null } = {}) {
+  if (!attestation || typeof attestation !== 'object') return false;
+  const sha = String(attestation.sha256 || '').trim().toLowerCase();
+  if (sha && !SHA256_RE.test(sha)) return false;
+  const expected = String(expectedSha256 || '').trim().toLowerCase();
+  if (expected) return SHA256_RE.test(expected) && sha === expected;
+  const modelHashes = integrityHashes(integrity);
+  if (modelHashes.size) return Boolean(sha) && modelHashes.has(sha);
+  return Boolean(sha) && SHA256_RE.test(sha);
+}
+
 export function evaluateModelAgainstPolicy({
   modelName = '',
   passport = null,
@@ -113,6 +146,7 @@ export function evaluateModelAgainstPolicy({
   oms = null,
   attestation = null,
   license = '',
+  expectedSha256 = '',
   policy = DEFAULT_ORG_POLICY,
 } = {}) {
   const norm = normalizeOrgPolicy(policy);
@@ -147,7 +181,7 @@ export function evaluateModelAgainstPolicy({
     });
   }
 
-  const omsVerified = Boolean(passport?.omsVerified || oms?.verdict === 'verified-key' || oms?.verdict === 'verified-bundle');
+  const omsVerified = Boolean(passport?.omsVerified || VERIFIED_OMS_VERDICTS.has(oms?.verdict));
   if (norm.requireOmsSignature && !omsVerified) {
     violations.push({
       rule: 'requireOmsSignature',
@@ -156,12 +190,20 @@ export function evaluateModelAgainstPolicy({
     });
   }
 
-  const attPassed = Boolean(attestation && attestation.templateOk !== false && attestation.smokeEvalPass !== false);
+  const attPassed = Boolean(
+    attestation &&
+    typeof attestation === 'object' &&
+    attestation.templateOk === true &&
+    attestation.smokeEvalPass === true &&
+    attestationBindsModel(attestation, { expectedSha256, integrity })
+  );
   if (norm.requireAttestation && !attPassed) {
     violations.push({
       rule: 'requireAttestation',
       severity: 'block',
-      detail: 'Organization policy requires a passing hash-pinned quant verification attestation.',
+      detail: attestation && typeof attestation === 'object' && attestation.smokeEvalPass === true && attestation.templateOk === true
+        ? 'Attestation SHA-256 is not bound to this model\'s expected hash.'
+        : 'Organization policy requires a passing hash-pinned quant verification attestation (templateOk and smokeEvalPass must both be true).',
     });
   }
 

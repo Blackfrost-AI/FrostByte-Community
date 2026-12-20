@@ -89,12 +89,31 @@ test('mapStripeSubscription converts epoch seconds to ISO', () => {
   assert.equal(record.priceId, 'price_pro');
 });
 
-test('tier resolution prefers metadata over price id', () => {
+test('tier resolution prefers the authoritative price id over stale metadata', () => {
   const tier = tierFromSubscription(
     { metadata: { tier: 'plus' }, items: { data: [{ price: { id: 'price_pro' } }] } },
     { price_pro: 'pro' },
   );
+  assert.equal(tier, 'pro');
+});
+
+test('tier resolution falls back to metadata when the price id is unknown', () => {
+  const tier = tierFromSubscription(
+    { metadata: { tier: 'plus' }, items: { data: [{ price: { id: 'price_mystery' } }] } },
+    {},
+  );
   assert.equal(tier, 'plus');
+});
+
+test('mapStripeSubscription reads items-level current_period_end (basil API shape)', () => {
+  const record = mapStripeSubscription({
+    id: 'sub_items',
+    customer: 'cus_1',
+    status: 'active',
+    metadata: { tier: 'pro' },
+    items: { data: [{ price: { id: 'price_pro' }, current_period_end: 1_850_000_000 }] },
+  });
+  assert.equal(record.currentPeriodEnd, new Date(1_850_000_000_000).toISOString());
 });
 
 test('tier resolution falls back to the price map', () => {
@@ -399,6 +418,66 @@ test('a current event is still applied', async () => {
 
     assert.equal(result.applied, 'customer.subscription.updated');
     assert.equal(store.state.subscription.tier, 'pro');
+  } finally {
+    delete process.env.STRIPE_HUB_WEBHOOK_SECRET;
+  }
+});
+
+test('a null period end does not overwrite a live stored period end', async () => {
+  process.env.STRIPE_HUB_WEBHOOK_SECRET = SECRET;
+  try {
+    const { handleStripeWebhook } = await import('../src/billing.js');
+    const future = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+    const store = orderingStore({
+      tier: 'pro',
+      status: 'active',
+      currentPeriodEnd: new Date(future * 1000).toISOString(),
+    });
+    const noPeriod = JSON.stringify({
+      id: 'evt_null_end',
+      type: 'customer.subscription.updated',
+      data: {
+        object: {
+          id: 'sub_1', object: 'subscription', customer: 'cus_1', status: 'active',
+          metadata: { uid: 'user_1', tier: 'pro' }, items: { data: [{ price: { id: 'price_x' } }] },
+        },
+      },
+    });
+    const result = await handleStripeWebhook({
+      req: { headers: { 'stripe-signature': sign(noPeriod) }, rawBody: noPeriod }, store,
+    });
+    assert.equal(result.stale, true);
+    assert.equal(store.state.subscription.tier, 'pro');
+  } finally {
+    delete process.env.STRIPE_HUB_WEBHOOK_SECRET;
+  }
+});
+
+test('a delayed updated with the same period does not resurrect a deleted subscription', async () => {
+  process.env.STRIPE_HUB_WEBHOOK_SECRET = SECRET;
+  try {
+    const { handleStripeWebhook } = await import('../src/billing.js');
+    const future = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
+    const samePeriod = (id, type, created) => JSON.stringify({
+      id, type, created,
+      data: {
+        object: {
+          id: 'sub_1', object: 'subscription', customer: 'cus_1',
+          status: type === 'customer.subscription.deleted' ? 'canceled' : 'active',
+          client_reference_id: 'user_1', metadata: { uid: 'user_1', tier: 'pro' },
+          cancel_at_period_end: false, current_period_end: future,
+          items: { data: [{ price: { id: 'price_x' } }] },
+        },
+      },
+    });
+    const deleted = samePeriod('evt_del', 'customer.subscription.deleted', 100);
+    const delayed = samePeriod('evt_upd', 'customer.subscription.updated', 90);
+    const store = orderingStore(null);
+    await handleStripeWebhook({ req: { headers: { 'stripe-signature': sign(deleted) }, rawBody: deleted }, store });
+    assert.equal(store.state.subscription.status, 'canceled');
+    const result = await handleStripeWebhook({ req: { headers: { 'stripe-signature': sign(delayed) }, rawBody: delayed }, store });
+    assert.equal(result.stale, true);
+    assert.equal(store.state.subscription.status, 'canceled');
   } finally {
     delete process.env.STRIPE_HUB_WEBHOOK_SECRET;
   }

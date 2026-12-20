@@ -99,22 +99,50 @@ export function convertRecord(raw) {
   }
 }
 
-/** Convert a whole export bundle → {converted, refused, tombstones}. */
+/** Convert a whole export bundle → {converted, refused, tombstones, deduped}. */
 export function convertBundle(bundle) {
   const converted = [];
   const refused = [];
+  const deduped = [];
   const seen = new Set();
   for (const raw of bundle?.recipes || []) {
     const result = convertRecord(raw);
     if (!result.ok) { refused.push({ id: result.id, code: result.code, message: result.message }); continue; }
-    if (seen.has(result.record.digest)) continue; // dedupe by content, keep first
+    if (seen.has(result.record.digest)) {
+      // Keep first by content, but record the coalesced record explicitly so
+      // duplicate legacy instances are not silently dropped.
+      deduped.push({ id: result.record.id, digest: result.record.digest });
+      continue;
+    }
     seen.add(result.record.digest);
     converted.push(result.record);
   }
   // Withdrawn legacy ids are tombstones: carried for the operator's records,
   // NEVER imported (the new plane refuses withdrawn-id republication anyway).
   const tombstones = [...new Set((bundle?.withdrawn || []).map(String).filter(Boolean))];
-  return { converted, refused, tombstones };
+  return { converted, refused, tombstones, deduped };
+}
+
+/** Remove URL userinfo (possible credentials) before persisting/printing. */
+export function redactUrl(value) {
+  try {
+    const url = new URL(value);
+    url.username = '';
+    url.password = '';
+    return url.toString().replace(/\/+$/, '');
+  } catch { return String(value).replace(/\/\/[^/@]*@/, '//'); }
+}
+
+/** Require https:// by default, permitting plaintext http only for loopback or
+ * when the operator passes --allow-http. */
+export function validateBaseUrl(value, allowHttp = false) {
+  if (!value) return false;
+  let url;
+  try { url = new URL(value); } catch { return false; }
+  if (url.protocol === 'https:') return true;
+  if (url.protocol !== 'http:') return false;
+  if (allowHttp) return true;
+  return ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
 }
 
 /** Chunk records into import batches (route cap: 200 records / 8 MiB body). */
@@ -133,11 +161,33 @@ export function chunkRecords(records, { maxRecords = 200, maxBytes = 6 * 1024 * 
   return batches;
 }
 
+function writeFileAtomic(filePath, text) {
+  const directory = path.dirname(filePath);
+  fs.mkdirSync(directory, { recursive: true });
+  const temporary = path.join(directory,
+    `.${path.basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`);
+  try {
+    const fd = fs.openSync(temporary, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, text);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(temporary, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(temporary); } catch { /* best effort */ }
+    throw error;
+  }
+}
+
 /** Write a JSON artifact + a sibling receipt (hash of the exact bytes). */
 export function writeArtifactWithReceipt(filePath, payload, { stage, extra = {} } = {}) {
+  // Requiring .json makes the sibling receipt path unambiguous: without it,
+  // `export.json` and `export` would both derive `export.receipt.json`.
+  if (!filePath.endsWith('.json')) throw new Error('Artifact path must end with .json.');
   const text = JSON.stringify(payload, null, 2) + '\n';
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, text);
+  const receiptPath = filePath.replace(/\.json$/, '') + '.receipt.json';
+  if (path.resolve(receiptPath) === path.resolve(filePath)) throw new Error('Artifact and receipt paths must differ.');
+  writeFileAtomic(filePath, text);
   const receipt = {
     stage,
     artifact: path.basename(filePath),
@@ -146,8 +196,7 @@ export function writeArtifactWithReceipt(filePath, payload, { stage, extra = {} 
     writtenAt: new Date().toISOString(),
     ...extra,
   };
-  const receiptPath = filePath.replace(/\.json$/, '') + '.receipt.json';
-  fs.writeFileSync(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
+  writeFileAtomic(receiptPath, JSON.stringify(receipt, null, 2) + '\n');
   return receipt;
 }
 

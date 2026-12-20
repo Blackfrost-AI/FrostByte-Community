@@ -68,7 +68,12 @@ export function resolveEntitlement(subscription, nowMs, override = null, options
   if (override && typeof override === 'object' && override.status === 'active' && isPaidTier(override.tier)) {
     const expiresAt = parseTimestamp(override.expiresAt);
     const expiryKnown = override.expiresAt === null || override.expiresAt === undefined || expiresAt !== null;
-    if (expiryKnown && (expiresAt === null || expiresAt > nowMs) && rank(override.tier) >= rank(fromSubscription.tier)) {
+    // A real paid subscription wins ties: an equal-rank override only replaces
+    // a non-subscription result (free/grace/expired), never a live
+    // `source:'subscription'` grant — so the paid-through date is preserved.
+    const overrideWins = rank(override.tier) > rank(fromSubscription.tier)
+      || (rank(override.tier) === rank(fromSubscription.tier) && fromSubscription.source !== 'subscription');
+    if (expiryKnown && (expiresAt === null || expiresAt > nowMs) && overrideWins) {
       // currentPeriodEnd is epoch ms and MUST be finite for a paid tier: the
       // desktop offline lease check treats a null period end on a non-free
       // snapshot as immediately expired. Bound the lease at 30 days so a

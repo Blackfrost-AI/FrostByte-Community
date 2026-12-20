@@ -16,6 +16,15 @@ import { bearerToken, unauthorized, forbidden } from './http.js';
 import { resolveEntitlement } from './entitlements.js';
 
 const API_KEY_PREFIX = 'bfk';
+
+/** Shared active-admin predicate for both Firebase-session and API-key paths. */
+function activeAdminRecord(adminDoc) {
+  return Boolean(
+    adminDoc
+    && adminDoc.status === 'active'
+    && (adminDoc.role === 'owner' || adminDoc.role === 'admin'),
+  );
+}
 export const API_KEY_PATTERN = /^bfk_([a-z0-9]{8})_([A-Za-z0-9_-]{32,})$/;
 
 /** Hash an API key secret for storage/lookup. Never store the plaintext. */
@@ -114,7 +123,7 @@ async function resolveFirebaseIdentity({ token, store, verifyIdToken, tenantId, 
   // platform entitlement to active operators.
   const hasVerifiedAdminClaim = decoded.frostbyteAdmin === true && decoded.email_verified === true;
   const adminDoc = hasVerifiedAdminClaim && typeof store.getAdmin === 'function' ? await store.getAdmin(decoded.uid) : null;
-  const isAdmin = Boolean(hasVerifiedAdminClaim && adminDoc?.status === 'active');
+  const isAdmin = Boolean(hasVerifiedAdminClaim && activeAdminRecord(adminDoc));
 
   const subscription = await store.getSubscription(decoded.uid);
   const override = typeof store.getEntitlementOverride === 'function' ? await store.getEntitlementOverride(decoded.uid) : null;
@@ -164,7 +173,9 @@ async function resolveApiKeyIdentity({ token, store, tenantId, now }) {
   const subscription = await store.getSubscription(record.uid);
   const override = typeof store.getEntitlementOverride === 'function' ? await store.getEntitlementOverride(record.uid) : null;
   const adminDoc = typeof store.getAdmin === 'function' ? await store.getAdmin(record.uid) : null;
-  const hasActiveAdminEntitlement = Boolean(adminDoc?.status === 'active');
+  // S13-13: same active-role predicate as the Firebase path (status active AND
+  // role owner|admin), never status alone.
+  const hasActiveAdminEntitlement = activeAdminRecord(adminDoc);
   const entitlement = resolveEntitlement(subscription, now(), override, { isAdmin: hasActiveAdminEntitlement });
 
   return {

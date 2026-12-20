@@ -105,9 +105,9 @@ export function clampLimit(value, fallback = PAGINATION.DEFAULT_LIMIT) {
 
 // Tier helpers
 export function tierAtLeast(actual, required) {
-  const a = TIER_RANK[actual] ?? 0;
-  const r = TIER_RANK[required] ?? 0;
-  return a >= r;
+  if (!Object.hasOwn(TIER_RANK, required)) return false;
+  const a = Object.hasOwn(TIER_RANK, actual) ? TIER_RANK[actual] : 0;
+  return a >= TIER_RANK[required];
 }
 
 export function isPaidTier(tier) {

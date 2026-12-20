@@ -12,23 +12,41 @@ export function publicMessage(message) {
   return { role: message.role, content: message.content };
 }
 
+// Limits are expressed in UTF-8 bytes so a file written by save() can always
+// be re-read by load(). Worst case: 100 conversations x 32000 UTF-16 code
+// units x up to 3 UTF-8 bytes per unit (or 2-byte escapes), plus JSON keys.
+const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
+const MAX_CONTENT_CHARS = 32000;
+
 export class ConversationStore {
   constructor({ directory }) { this.directory = directory; this.file = path.join(directory, 'conversations.json'); this.queue = Promise.resolve(); this.records = null; }
   async load() {
     if (this.records) return this.records;
+    let unreadable = '';
     try {
-      const stat = await fs.stat(this.file);
-      if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error('Invalid assistant history.');
+      let stat;
+      try { stat = await fs.stat(this.file); }
+      catch (error) { if (error.code === 'ENOENT') { this.records = []; return this.records; } throw error; }
+      if (!stat.isFile()) { unreadable = 'corrupt'; throw new Error('Invalid assistant history.'); }
+      if (stat.size > MAX_HISTORY_BYTES) { unreadable = 'oversized'; throw new Error('Invalid assistant history.'); }
       const parsed = JSON.parse(await fs.readFile(this.file, 'utf8'));
       if (!Array.isArray(parsed) || parsed.length > 100) throw new Error('Invalid assistant history.');
       this.records = parsed.map(record => {
         const id = conversationId(record.id);
         if (!Array.isArray(record.messages) || record.messages.length > 60) throw new Error('Invalid assistant history.');
         const messages = record.messages.map(publicMessage);
-        if (messages.reduce((sum, message) => sum + message.content.length, 0) > 32000) throw new Error('Invalid assistant history.');
+        if (messages.reduce((sum, message) => sum + message.content.length, 0) > MAX_CONTENT_CHARS) throw new Error('Invalid assistant history.');
         return { id, messages, created: Number.isSafeInteger(record.created) ? record.created : Date.now(), updated: Number.isSafeInteger(record.updated) ? record.updated : Date.now(), model: typeof record.model === 'string' ? record.model.slice(0, 240) : '' };
       });
-    } catch (error) { if (error.code !== 'ENOENT') { await fs.rename(this.file, `${this.file}.corrupt-${Date.now()}`).catch(() => {}); } this.records = []; }
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        // Preserve the only copy under a visibly distinct name; distinguish an
+        // oversized file from a corrupt one so diagnosis is possible.
+        const suffix = unreadable || 'corrupt';
+        await fs.rename(this.file, `${this.file}.${suffix}-${Date.now()}`).catch(() => {});
+      }
+      this.records = [];
+    }
     return this.records;
   }
   write(work) {
@@ -37,10 +55,12 @@ export class ConversationStore {
     return result;
   }
   async save() {
+    const serialized = JSON.stringify(this.records);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_HISTORY_BYTES) throw new Error('Assistant history is too large.');
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
     if (process.platform !== 'win32') await fs.chmod(this.directory, 0o700);
     const temporary = `${this.file}.${process.pid}.tmp`;
-    await fs.writeFile(temporary, JSON.stringify(this.records), { mode: 0o600 });
+    await fs.writeFile(temporary, serialized, { mode: 0o600 });
     await fs.rename(temporary, this.file);
     if (process.platform !== 'win32') await fs.chmod(this.file, 0o600);
   }
@@ -61,7 +81,7 @@ export class ConversationStore {
       const record = (await this.load()).find(item => item.id === conversationId(id));
       if (!record) throw new Error('Conversation not found.');
       const clean = messages.map(publicMessage);
-      if (record.messages.length + clean.length > 60 || [...record.messages, ...clean].reduce((sum, message) => sum + message.content.length, 0) > 32000) throw new Error('Start a new conversation.');
+      if (record.messages.length + clean.length > 60 || [...record.messages, ...clean].reduce((sum, message) => sum + message.content.length, 0) > MAX_CONTENT_CHARS) throw new Error('Start a new conversation.');
       record.messages.push(...clean); record.updated = Date.now(); await this.save();
       return structuredClone(record);
     });

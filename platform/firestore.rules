@@ -8,9 +8,9 @@ rules_version = '2';
 // client (a client that could write `tier` could grant itself Pro).
 //
 // Tenant isolation: `blackfrost-hub` belongs exclusively to the FrostByte
-// Identity Platform tenant. The placeholder frostbyte-0ji2f is
-// substituted by scripts/stamp-firestore-rules.mjs (validated against
-// /^[A-Za-z0-9_-]{4,64}$/) before `firebase deploy --only firestore:rules`.
+// Identity Platform tenant. The stamped literal (frostbyte-0ji2f) is validated
+// by scripts/stamp-firestore-rules.mjs --check in the firebase.json
+// firestore.predeploy hook (fail-closed on tenant drift before deploy).
 // Root-pool and anonymous tokens are refused here even if they somehow obtain
 // a valid ID token for the same Firebase project.
 //
@@ -105,6 +105,10 @@ service cloud.firestore {
     }
 
     match /stripeEvents/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /stripeEventClaims/{eventId} {
       allow read, write: if false;
     }
 

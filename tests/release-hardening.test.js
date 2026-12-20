@@ -219,7 +219,7 @@ test('production audit policy permits only the reviewed WebTorrent client adviso
     ...report.vulnerabilities,
     debug: { severity: 'critical', nodes: ['node_modules/debug'], via: [{ url: 'https://github.com/advisories/GHSA-1111-2222-3333', severity: 'critical' }] },
   } }, policy, lock, '2026-09-12'), /Unexpected production dependency advisory/);
-  assert.throws(() => validateAudit(report, policy, lock, '2026-12-13'), /expired/);
+  assert.throws(() => validateAudit(report, policy, lock, '2027-04-01'), /expired/);
   assert.throws(() => validateAudit({ ...report, vulnerabilities: { ...report.vulnerabilities, debug: { severity: 'high', nodes: ['node_modules/debug'], via: ['ip'] } } }, policy, lock, '2026-09-12'), /different package chain/);
   const nestedLock = structuredClone(lock);
   nestedLock.packages['node_modules/other/node_modules/ip'] = { version: '1.1.9' };

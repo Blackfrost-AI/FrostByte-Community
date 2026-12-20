@@ -33,31 +33,43 @@ export class RemoteChatStream {
   constructor({ stream, send, maxBytes = 4 * 1024 * 1024, maxDurationMs = 600000, idleMs = 90000, onTimeout = () => {} }) {
     if (!streamId(stream) || typeof send !== 'function') throw new Error('Invalid assistant stream.');
     this.id = stream; this.send = send; this.expected = 1; this.buffer = ''; this.bytes = 0; this.maxBytes = maxBytes; this.done = false;
+    this.terminal = false; this.timedOut = false; this.cancelSent = false;
     this.decoder = new StringDecoder('utf8'); this.idleMs = idleMs; this.onTimeout = onTimeout;
-    this.totalTimer = setTimeout(() => { this.done = true; this.onTimeout('The model took too long.'); }, maxDurationMs); this.totalTimer.unref?.();
+    this.totalTimer = setTimeout(() => this.timeout('The model took too long.'), maxDurationMs); this.totalTimer.unref?.();
     this.idle();
+  }
+  timeout(message) {
+    if (this.done) return;
+    this.done = true; this.timedOut = true;
+    this.close();
+    try { this.onTimeout(message); } catch { /* renderer may be gone */ }
   }
   idle() {
     clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => { this.done = true; this.onTimeout('The model stopped responding.'); }, this.idleMs); this.idleTimer.unref?.();
+    this.idleTimer = setTimeout(() => this.timeout('The model stopped responding.'), this.idleMs); this.idleTimer.unref?.();
   }
   push(bytes, onEvent) {
-    if (this.done) return;
+    if (this.done) {
+      // A timed-out stream must fail visibly rather than silently discard the
+      // terminal frame the caller is waiting for.
+      if (this.timedOut) throw new Error('The model stopped responding.');
+      return;
+    }
     this.idle(); this.bytes += bytes.length;
-    if (this.bytes > this.maxBytes) { this.done = true; throw new Error('The model response is too large.'); }
+    if (this.bytes > this.maxBytes) { this.done = true; this.close(); throw new Error('The model response is too large.'); }
     this.buffer += this.decoder.write(bytes);
     while (this.buffer.includes('\n')) {
       const end = this.buffer.indexOf('\n'); const raw = this.buffer.slice(0, end); this.buffer = this.buffer.slice(end + 1);
       if (!raw.trim()) continue;
       let parsed;
-      try { parsed = JSON.parse(raw); } catch { this.done = true; throw new Error('Invalid assistant stream.'); }
+      try { parsed = JSON.parse(raw); } catch { this.done = true; this.close(); throw new Error('Invalid assistant stream.'); }
       const frame = validateRemoteFrame(parsed);
-      if (frame.stream !== this.id || frame.seq !== this.expected) { this.done = true; throw new Error('Assistant stream is out of order.'); }
+      if (frame.stream !== this.id || frame.seq !== this.expected) { this.done = true; this.close(); throw new Error('Assistant stream is out of order.'); }
       this.expected += 1;
       if (frame.type === 'delta' || frame.type === 'reasoning') onEvent({ type: frame.type, text: frame.text });
       else { this.done = true; this.terminal = true; this.close(); onEvent({ type: frame.type }); return; }
     }
   }
-  async cancel() { if (!this.done || !this.terminal) { this.done = true; await this.send({ action: 'assistant:chat:cancel', stream: this.id }); } this.close(); }
+  async cancel() { if (!this.done || !this.terminal) { this.done = true; if (!this.cancelSent) { this.cancelSent = true; await this.send({ action: 'assistant:chat:cancel', stream: this.id }); } } this.close(); }
   close() { clearTimeout(this.totalTimer); clearTimeout(this.idleTimer); this.buffer = ''; }
 }
